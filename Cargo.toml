@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/harness-core",
+    "crates/harness-cli",
+    "crates/harness-app",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+
+[workspace.dependencies]
+harness-core = { path = "crates/harness-core" }
+
+chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5.53", features = ["derive"] }
+regex = "1.12.2"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+wait-timeout = "0.2.1"
+
+# Rune is pre-release; pin the exact dev revision researched for this app.
+rune = { git = "https://github.com/anomalyco/rune", rev = "c56b9816d8d158be506981168018cf5421a5a4db", default-features = true }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c56b9816d8d158be506981168018cf5421a5a4db", default-features = false, features = ["markdown"] }
+
+# Cargo does not inherit dependency patches, so these must mirror Rune's root manifest at the same rev.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "c56b9816d8d158be506981168018cf5421a5a4db" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "c56b9816d8d158be506981168018cf5421a5a4db" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "c56b9816d8d158be506981168018cf5421a5a4db" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "c56b9816d8d158be506981168018cf5421a5a4db" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "c56b9816d8d158be506981168018cf5421a5a4db" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "c56b9816d8d158be506981168018cf5421a5a4db" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "c56b9816d8d158be506981168018cf5421a5a4db" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "c56b9816d8d158be506981168018cf5421a5a4db" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "c56b9816d8d158be506981168018cf5421a5a4db" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,630 @@
+//! Sandbox abstraction behind tool execution.
+//!
+//! A harness must never give a model ambient authority: tools run under a policy and a backend
+//! that owns execution. Two backends ship here:
+//! - [`ProcessSandbox`]: portable process controls (cwd containment, clean environment, timeout,
+//!   bounded output) with no OS isolation.
+//! - [`SeatbeltSandbox`] (macOS): the same controls plus a Seatbelt profile that confines writes
+//!   to the policy roots, denies reads under explicit deny roots, and denies networking unless
+//!   allowed. Reads are otherwise permitted because process startup needs broad read access.
+//!
+//! OS-level read allowlisting is deliberately not claimed; use `read_deny_roots` for secrets.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use wait_timeout::ChildExt;
+
+use crate::tools::{Permission, ToolCall, ToolExecutor, ToolSpec};
+
+/// What a backend actually enforces, for audit and for not overclaiming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SandboxIsolation {
+    /// Nothing beyond running the command.
+    None,
+    /// Timeout, output cap, clean environment, cwd containment.
+    Process,
+    /// Process controls plus filesystem write confinement (and backend-specific read denies).
+    Filesystem,
+    /// Filesystem plus network confinement.
+    FilesystemAndNetwork,
+}
+
+/// Limits and environment for one sandboxed command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxPolicy {
+    /// If non-empty, the working directory must live under one of these.
+    pub writable_roots: Vec<PathBuf>,
+    /// Read paths to deny explicitly. Backends that cannot enforce this must refuse the request.
+    pub read_deny_roots: Vec<PathBuf>,
+    /// Advisory for backends that can enforce it.
+    pub allow_network: bool,
+    pub timeout: Duration,
+    /// Per-stream cap for stdout and stderr.
+    pub max_output_bytes: usize,
+    /// The complete child environment; the parent environment is not inherited.
+    pub env: BTreeMap<String, String>,
+}
+
+impl Default for SandboxPolicy {
+    fn default() -> Self {
+        Self {
+            writable_roots: Vec::new(),
+            read_deny_roots: Vec::new(),
+            allow_network: false,
+            timeout: Duration::from_secs(60),
+            max_output_bytes: 256 * 1024,
+            env: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxRequest {
+    pub command: String,
+    pub cwd: PathBuf,
+    pub policy: SandboxPolicy,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SandboxOutput {
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    pub duration_ms: u64,
+}
+
+/// Owns command execution. Implementations must not trust the command string.
+pub trait Sandbox {
+    /// Backend name for logs.
+    fn backend(&self) -> &'static str;
+    /// What this backend actually enforces.
+    fn isolation(&self) -> SandboxIsolation;
+    fn run(&mut self, request: &SandboxRequest) -> Result<SandboxOutput, String>;
+}
+
+fn validate_request(request: &SandboxRequest) -> Result<(), String> {
+    if !request.cwd.is_dir() {
+        return Err(format!("cwd is not a directory: {}", request.cwd.display()));
+    }
+    if !request.policy.writable_roots.is_empty()
+        && !request
+            .policy
+            .writable_roots
+            .iter()
+            .any(|root| path_is_within(&request.cwd, root))
+    {
+        return Err(format!(
+            "cwd {} is outside the writable roots",
+            request.cwd.display()
+        ));
+    }
+    Ok(())
+}
+
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    path.starts_with(root)
+}
+
+/// Baseline backend: no OS isolation, but real process-level controls.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessSandbox;
+
+impl Sandbox for ProcessSandbox {
+    fn backend(&self) -> &'static str {
+        "process"
+    }
+
+    fn isolation(&self) -> SandboxIsolation {
+        SandboxIsolation::Process
+    }
+
+    fn run(&mut self, request: &SandboxRequest) -> Result<SandboxOutput, String> {
+        validate_request(request)?;
+        if !request.policy.read_deny_roots.is_empty() {
+            return Err(
+                "process sandbox cannot enforce read_deny_roots; use an OS-level backend".into(),
+            );
+        }
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(&request.command)
+            .current_dir(&request.cwd);
+        run_process(command, &request.policy)
+    }
+}
+
+/// Spawn, cap output, enforce the timeout, and reap. Shared by every backend.
+fn run_process(mut command: Command, policy: &SandboxPolicy) -> Result<SandboxOutput, String> {
+    let started = Instant::now();
+    command
+        .env_clear()
+        .envs(&policy.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("spawn sandboxed command: {e}"))?;
+
+    let cap = policy.max_output_bytes;
+    let stdout = child.stdout.take().ok_or("sandbox stdout unavailable")?;
+    let stderr = child.stderr.take().ok_or("sandbox stderr unavailable")?;
+    let stdout_reader = std::thread::spawn(move || read_capped(stdout, cap));
+    let stderr_reader = std::thread::spawn(move || read_capped(stderr, cap));
+
+    let wait = child
+        .wait_timeout(policy.timeout)
+        .map_err(|e| format!("wait for sandboxed command: {e}"))?;
+    let (timed_out, status) = match wait {
+        Some(status) => (false, status),
+        None => {
+            let _ = child.kill();
+            let status = child
+                .wait()
+                .map_err(|e| format!("reap sandboxed command: {e}"))?;
+            (true, status)
+        }
+    };
+    let (stdout, stdout_truncated) = stdout_reader
+        .join()
+        .map_err(|_| "stdout reader panicked".to_string())?;
+    let (stderr, stderr_truncated) = stderr_reader
+        .join()
+        .map_err(|_| "stderr reader panicked".to_string())?;
+
+    Ok(SandboxOutput {
+        success: status.success(),
+        exit_code: status.code(),
+        timed_out,
+        stdout: String::from_utf8_lossy(&stdout).to_string(),
+        stderr: String::from_utf8_lossy(&stderr).to_string(),
+        truncated: stdout_truncated || stderr_truncated,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Read a stream, keeping at most `cap` bytes but draining the rest so the child never blocks.
+fn read_capped(mut reader: impl Read, cap: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buffer = [0u8; 8 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let remaining = cap.saturating_sub(kept.len());
+                if remaining == 0 {
+                    truncated = true;
+                    continue;
+                }
+                let take = remaining.min(read);
+                kept.extend_from_slice(&buffer[..take]);
+                if take < read {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (kept, truncated)
+}
+
+/// macOS Seatbelt backend. Uses `sandbox-exec` with a generated SBPL profile.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug)]
+pub struct SeatbeltSandbox {
+    pub executable: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for SeatbeltSandbox {
+    fn default() -> Self {
+        Self {
+            executable: PathBuf::from("/usr/bin/sandbox-exec"),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Sandbox for SeatbeltSandbox {
+    fn backend(&self) -> &'static str {
+        "seatbelt"
+    }
+
+    fn isolation(&self) -> SandboxIsolation {
+        SandboxIsolation::FilesystemAndNetwork
+    }
+
+    fn run(&mut self, request: &SandboxRequest) -> Result<SandboxOutput, String> {
+        validate_request(request)?;
+        if !self.executable.is_file() {
+            return Err(format!(
+                "Seatbelt backend unavailable: {} not found",
+                self.executable.display()
+            ));
+        }
+        let profile = seatbelt_profile(&request.policy);
+        let mut command = Command::new(&self.executable);
+        command
+            .arg("-p")
+            .arg(profile)
+            .arg("sh")
+            .arg("-c")
+            .arg(&request.command)
+            .current_dir(&request.cwd);
+        run_process(command, &request.policy)
+    }
+}
+
+/// Build the SBPL profile.
+///
+/// Writes are confined to the writable roots (plus `/dev/null`), reads are allowed except under
+/// `read_deny_roots`, and networking is denied unless `allow_network` is set. Paths are
+/// canonicalized because Seatbelt matches physical paths while temp directories are symlinked
+/// on macOS.
+#[cfg(target_os = "macos")]
+pub fn seatbelt_profile(policy: &SandboxPolicy) -> String {
+    let mut profile = String::from(
+        "(version 1)(deny default)(allow process*)(allow file-read*)(allow sysctl-read)(allow mach-lookup)",
+    );
+    for root in &policy.read_deny_roots {
+        profile.push_str(&format!("(deny file-read* (subpath {}))", sbpl_path(root)));
+    }
+    profile.push_str("(allow file-write*");
+    for root in &policy.writable_roots {
+        profile.push_str(&format!(" (subpath {})", sbpl_path(root)));
+    }
+    profile.push_str(" (literal \"/dev/null\"))");
+    if policy.allow_network {
+        profile.push_str("(allow network*)");
+    }
+    profile
+}
+
+#[cfg(target_os = "macos")]
+fn sbpl_path(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = canonical.to_string_lossy();
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// A `shell` tool executed through a [`Sandbox`].
+pub struct ShellExecutor<S: Sandbox> {
+    pub sandbox: S,
+    pub cwd: PathBuf,
+    pub policy: SandboxPolicy,
+}
+
+impl<S: Sandbox> ShellExecutor<S> {
+    pub fn new(sandbox: S, cwd: impl Into<PathBuf>, policy: SandboxPolicy) -> Self {
+        Self {
+            sandbox,
+            cwd: cwd.into(),
+            policy,
+        }
+    }
+}
+
+impl<S: Sandbox> ToolExecutor for ShellExecutor<S> {
+    fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+        if call.name != "shell" {
+            return Err(format!("ShellExecutor cannot run `{}`", call.name));
+        }
+        let command = call
+            .arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "shell tool requires a string `command` argument".to_string())?;
+        let output = self.sandbox.run(&SandboxRequest {
+            command: command.to_string(),
+            cwd: self.cwd.clone(),
+            policy: self.policy.clone(),
+        })?;
+        let mut text = String::new();
+        text.push_str(&format!(
+            "exit: {}\n",
+            output.exit_code.map_or_else(
+                || if output.timed_out {
+                    "timeout".into()
+                } else {
+                    "signal".into()
+                },
+                |code| code.to_string()
+            )
+        ));
+        if !output.stdout.is_empty() {
+            text.push_str(&format!("stdout:\n{}\n", output.stdout));
+        }
+        if !output.stderr.is_empty() {
+            text.push_str(&format!("stderr:\n{}\n", output.stderr));
+        }
+        if output.truncated {
+            text.push_str("[output truncated]\n");
+        }
+        Ok(text)
+    }
+}
+
+/// Tool spec matching [`ShellExecutor`].
+pub fn shell_tool_spec() -> ToolSpec {
+    ToolSpec::new(
+        "shell",
+        "Run a shell command inside the sandbox",
+        serde_json::json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"]
+        }),
+    )
+    .with_permission(Permission::Ask)
+    .with_read_only(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("harness-sandbox-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn request(cwd: &Path, command: &str) -> SandboxRequest {
+        SandboxRequest {
+            command: command.into(),
+            cwd: cwd.to_path_buf(),
+            policy: SandboxPolicy::default(),
+        }
+    }
+
+    #[test]
+    fn runs_and_captures_output() {
+        let dir = temp_dir("capture");
+        let output = ProcessSandbox
+            .run(&request(&dir, "printf 'hello'"))
+            .unwrap();
+        assert!(output.success);
+        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(output.stdout, "hello");
+        assert!(!output.timed_out);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reports_nonzero_exit() {
+        let dir = temp_dir("exit");
+        let output = ProcessSandbox.run(&request(&dir, "exit 3")).unwrap();
+        assert!(!output.success);
+        assert_eq!(output.exit_code, Some(3));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn times_out_and_kills() {
+        let dir = temp_dir("timeout");
+        let mut req = request(&dir, "while :; do :; done");
+        req.policy.timeout = Duration::from_millis(80);
+        let output = ProcessSandbox.run(&req).unwrap();
+        assert!(output.timed_out);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_cwd_outside_writable_roots() {
+        let dir = temp_dir("roots");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let mut req = request(&dir, "printf x");
+        req.policy.writable_roots = vec![inside.clone()];
+        assert!(ProcessSandbox.run(&req).is_err());
+        req.cwd = inside;
+        assert!(ProcessSandbox.run(&req).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn process_backend_refuses_unenforceable_read_denies() {
+        let dir = temp_dir("read-deny");
+        let mut req = request(&dir, "printf x");
+        req.policy.read_deny_roots = vec![dir.join("secret")];
+        let error = ProcessSandbox.run(&req).unwrap_err();
+        assert!(error.contains("read_deny_roots"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn truncates_large_output() {
+        let dir = temp_dir("truncate");
+        let mut req = request(
+            &dir,
+            "i=0; while [ $i -lt 260 ]; do printf 'xxxxxxxxxxxxxxxxxxxx'; i=$((i+1)); done",
+        );
+        req.policy.max_output_bytes = 64;
+        let output = ProcessSandbox.run(&req).unwrap();
+        assert!(output.truncated);
+        assert!(output.stdout.len() <= 64, "{}", output.stdout.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn does_not_inherit_the_parent_environment() {
+        let dir = temp_dir("env");
+        let mut req = request(&dir, "printf \"$HARNESS_SANDBOX_PROBE\"");
+        req.policy
+            .env
+            .insert("HARNESS_SANDBOX_PROBE".into(), "explicit".into());
+        let output = ProcessSandbox.run(&req).unwrap();
+        assert_eq!(output.stdout, "explicit");
+
+        let cleared = ProcessSandbox
+            .run(&request(&dir, "printf \"$HOME\""))
+            .unwrap();
+        assert_eq!(cleared.stdout, "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shell_executor_formats_and_validates() {
+        let dir = temp_dir("executor");
+        let mut executor =
+            ShellExecutor::new(ProcessSandbox, dir.clone(), SandboxPolicy::default());
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "shell".into(),
+            arguments: serde_json::json!({"command": "printf hi"}),
+        };
+        let observation = executor.execute(&call).unwrap();
+        assert!(observation.contains("exit: 0"));
+        assert!(observation.contains("hi"));
+
+        let wrong = ToolCall {
+            id: "c2".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({}),
+        };
+        assert!(executor.execute(&wrong).is_err());
+
+        let missing = ToolCall {
+            id: "c3".into(),
+            name: "shell".into(),
+            arguments: serde_json::json!({}),
+        };
+        assert!(executor.execute(&missing).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shell_tool_spec_requires_approval() {
+        let spec = shell_tool_spec();
+        assert_eq!(spec.name, "shell");
+        assert_eq!(spec.permission, Permission::Ask);
+        assert!(!spec.read_only);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn time_backend<S: Sandbox>(sandbox: &mut S, dir: &Path, runs: usize) -> u128 {
+        let req = request(dir, "printf x");
+        let started = Instant::now();
+        for _ in 0..runs {
+            sandbox.run(&req).unwrap();
+        }
+        started.elapsed().as_millis()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reports_backend_and_isolation() {
+        assert_eq!(ProcessSandbox.backend(), "process");
+        assert_eq!(ProcessSandbox.isolation(), SandboxIsolation::Process);
+        let seatbelt = SeatbeltSandbox::default();
+        assert_eq!(seatbelt.backend(), "seatbelt");
+        assert_eq!(seatbelt.isolation(), SandboxIsolation::FilesystemAndNetwork);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_profile_encodes_the_policy() {
+        let policy = SandboxPolicy {
+            writable_roots: vec![PathBuf::from("/tmp/harness-work")],
+            read_deny_roots: vec![PathBuf::from("/tmp/harness-secret")],
+            ..SandboxPolicy::default()
+        };
+        let profile = seatbelt_profile(&policy);
+        assert!(profile.contains("(deny file-read* (subpath \"/tmp/harness-secret\"))"));
+        assert!(profile.contains("(allow file-write* (subpath \"/tmp/harness-work\")"));
+        assert!(!profile.contains("(allow network*)"));
+        let networked = SandboxPolicy {
+            allow_network: true,
+            ..policy
+        };
+        assert!(seatbelt_profile(&networked).contains("(allow network*)"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_confines_writes_and_denied_reads() {
+        let dir = temp_dir("seatbelt");
+        let work = dir.join("work");
+        let secret_dir = dir.join("secret");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("key.txt"), "top-secret").unwrap();
+        let policy = SandboxPolicy {
+            writable_roots: vec![work.clone()],
+            read_deny_roots: vec![secret_dir.clone()],
+            ..SandboxPolicy::default()
+        };
+        let req = SandboxRequest {
+            command: format!(
+                "printf ok > inside.txt; cat {}/key.txt 2>&1; printf bad > ../outside.txt 2>&1; true",
+                secret_dir.display()
+            ),
+            cwd: work.clone(),
+            policy,
+        };
+        let output = SeatbeltSandbox::default().run(&req).unwrap();
+        assert!(work.join("inside.txt").exists());
+        assert!(!dir.join("outside.txt").exists());
+        assert!(!output.stdout.contains("top-secret"), "{}", output.stdout);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_matches_process_capability() {
+        let dir = temp_dir("capability");
+        let commands = [
+            "printf hello",
+            "printf 'a\\nb\\n'",
+            "exit 3",
+            "i=0; while [ $i -lt 3 ]; do printf x; i=$((i+1)); done",
+        ];
+        for command in commands {
+            let req = request(&dir, command);
+            let process = ProcessSandbox.run(&req).unwrap();
+            let seatbelt = SeatbeltSandbox::default().run(&req).unwrap();
+            assert_eq!(process.stdout, seatbelt.stdout, "{command}");
+            assert_eq!(process.exit_code, seatbelt.exit_code, "{command}");
+            assert_eq!(process.timed_out, seatbelt.timed_out, "{command}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_times_out() {
+        let dir = temp_dir("seatbelt-timeout");
+        let mut req = request(&dir, "while :; do :; done");
+        req.policy.timeout = Duration::from_millis(80);
+        let output = SeatbeltSandbox::default().run(&req).unwrap();
+        assert!(output.timed_out);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Prints the per-command overhead of OS isolation. No timing assertion: this is a
+    /// measurement, not a gate.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn measures_isolation_cost() {
+        let dir = temp_dir("cost");
+        let runs = 10;
+        let process = time_backend(&mut ProcessSandbox, &dir, runs);
+        let seatbelt = time_backend(&mut SeatbeltSandbox::default(), &dir, runs);
+        println!("isolation cost over {runs} runs: process {process}ms, seatbelt {seatbelt}ms");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
