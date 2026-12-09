@@ -1,0 +1,21 @@
+{
+  "name": "test-first",
+  "mode": "guided",
+  "notes": "Guided harness plus a run_tests tool that shows only failures, and a verify hook that refuses to finish while the tests fail.",
+  "prompt_appendix": "Use run_tests to check your work; it shows only failures and the summary.",
+  "custom_tools": [
+    {
+      "name": "run_tests",
+      "description": "Run the project's test suite (cargo, npm, pytest/unittest, or go) and show only failures and the summary.",
+      "parameters": {"type": "object", "properties": {}},
+      "command": "sh \"$ARH_HARNESS_DIR/tools/run_tests.sh\"",
+      "read_only": true,
+      "timeout_secs": 600,
+      "example": {}
+    }
+  ],
+  "hooks": {
+    "verify": "sh \"$ARH_HARNESS_DIR/hooks/verify.sh\"",
+    "timeout_secs": 600
+  }
+}

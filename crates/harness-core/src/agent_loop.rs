@@ -6,6 +6,20 @@
 //! here is deliberately small and model-agnostic. Everything model-specific lives in
 //! [`crate::model_profile`] and [`crate::generation`]; everything durable lives in
 //! [`crate::session`].
+//!
+//! Reliability features, each logged rather than silent:
+//! - bounded retries with exponential backoff, skipping errors that cannot succeed on retry
+//!   (authentication, bad request);
+//! - shallow schema validation of tool arguments before any side effect;
+//! - a repeat guard that refuses the same call with the same arguments after
+//!   [`LoopConfig::max_repeated_calls`] consecutive executions (the classic doom loop);
+//! - cooperative cancellation between model calls and tool calls;
+//! - every proposed tool call is answered with a result carrying its id, including rejections,
+//!   which is what OpenAI- and Anthropic-style APIs require of the next request.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::context::{
     CompactionAction, CompactionPlan, ContextBudget, ContextPlan, ContextSection, SectionKind,
@@ -15,7 +29,7 @@ use crate::cost::{CostBreakdown, Usage};
 use crate::generation::{GenerationRequest, GenerationTrace};
 use crate::model::new_id;
 use crate::model_profile::ModelProfile;
-use crate::session::{EndReason, EventKind, SessionLog};
+use crate::session::{EndReason, Event, EventKind, SessionLog};
 use crate::summarize::Summarizer;
 use crate::tools::{
     ApprovalDecision, Approver, Permission, ToolCall, ToolExecutor, ToolRegistry, ToolSpec,
@@ -29,7 +43,9 @@ pub struct ModelRequest {
     pub generation: GenerationRequest,
     /// System instructions. Also present in `context`.
     pub system: String,
-    /// The live objective. Also present in `context`.
+    /// A trailing user message sent after the transcript, for one-shot callers. The agent loop
+    /// leaves it empty: its task is a user turn inside the transcript, so it is never re-sent
+    /// after tool results (which made models believe the user had repeated the request).
     pub task: String,
     /// Typed conversation for role-aware adapters.
     pub transcript: Transcript,
@@ -105,6 +121,44 @@ pub trait ModelClient {
     }
 }
 
+impl<T: ModelClient + ?Sized> ModelClient for Box<T> {
+    fn complete(&mut self, request: &ModelRequest) -> Result<ModelReply, String> {
+        (**self).complete(request)
+    }
+
+    fn complete_streaming(
+        &mut self,
+        request: &ModelRequest,
+        on_event: &mut dyn FnMut(&StreamEvent),
+    ) -> Result<ModelReply, String> {
+        (**self).complete_streaming(request, on_event)
+    }
+}
+
+/// Extension points a harness can program without changing the engine (scripts, plugins).
+/// Every hook is optional; the defaults leave the loop unchanged.
+pub trait LoopHooks {
+    /// Rewrite a tool's output before the model sees it (filter noise, summarise logs).
+    fn tool_result(&mut self, _call: &ToolCall, _ok: bool, output: String) -> String {
+        output
+    }
+
+    /// Propose a new context before a model call. `None` keeps it; `Some(Err)` is logged.
+    /// Adopted contexts must keep every tool call paired with its result.
+    fn context(&mut self, _transcript: &Transcript) -> Option<Result<Vec<TranscriptItem>, String>> {
+        None
+    }
+
+    /// Check the work when the model says it is done. `None` means no verifier; a failure's
+    /// text is sent back to the model and the run continues.
+    fn verify(&mut self) -> Option<(bool, String)> {
+        None
+    }
+}
+
+/// How many times a failed verification may send the model back to work in one run.
+pub const MAX_VERIFY_ROUNDS: usize = 2;
+
 /// Loop limits and context policy.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoopConfig {
@@ -122,6 +176,15 @@ pub struct LoopConfig {
     pub max_cost: Option<f64>,
     /// Bounded retries for a model-call error. Retries are logged, never silent.
     pub max_retries: usize,
+    /// Base delay before the first retry; doubles per attempt, capped at 30 s. Zero disables
+    /// waiting (tests, local servers).
+    pub retry_backoff_ms: u64,
+    /// Refuse an identical tool call (same name and arguments) after this many consecutive
+    /// executions. Zero disables the guard.
+    pub max_repeated_calls: usize,
+    /// Append a facts-only meter line (turn, context, tokens, spend, elapsed) to each turn's
+    /// last tool result, so the model can budget for itself (Freehand).
+    pub meter: bool,
 }
 
 impl Default for LoopConfig {
@@ -134,6 +197,9 @@ impl Default for LoopConfig {
             compact_to: 0.5,
             max_cost: None,
             max_retries: 2,
+            retry_backoff_ms: 500,
+            max_repeated_calls: 3,
+            meter: false,
         }
     }
 }
@@ -150,6 +216,28 @@ pub struct AgentRun {
     pub cost: Option<CostBreakdown>,
 }
 
+/// A shareable stop flag. Cloning shares the flag.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn reset(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// A configured loop. Borrows the tool registry and the three pluggable behaviours.
 pub struct Agent<'a> {
     pub profile: ModelProfile,
@@ -164,6 +252,25 @@ pub struct Agent<'a> {
     /// Optional live sink for streamed deltas. A retry after a mid-stream failure may re-emit a
     /// prefix, so sinks should be display-only and not authoritative state.
     pub stream_sink: Option<&'a mut dyn FnMut(&StreamEvent)>,
+    /// Optional live sink for session events, delivered in order as the loop records them.
+    pub observer: Option<&'a mut dyn FnMut(&Event)>,
+    /// Cooperative stop flag, checked before each model call, tool call, and retry wait.
+    pub cancel: Option<CancelToken>,
+    /// When set, the live transcript is mirrored to this JSON file after every turn and edits
+    /// the model makes to it are validated and adopted before the next call (Freehand's
+    /// self-managed context).
+    pub context_file: Option<std::path::PathBuf>,
+    /// JSONL ledger that sub-calls (`arh -p`) append usage to; folded into the meter.
+    pub usage_ledger: Option<std::path::PathBuf>,
+    /// Programmable hooks (see [`LoopHooks`]).
+    pub hooks: Option<&'a mut dyn LoopHooks>,
+    emitted: usize,
+    last_call: Option<String>,
+    repeats: usize,
+    started: Option<Instant>,
+    live_usage: Usage,
+    last_context: usize,
+    context_written: Option<String>,
 }
 
 impl<'a> Agent<'a> {
@@ -185,7 +292,34 @@ impl<'a> Agent<'a> {
             approver,
             summarizer: None,
             stream_sink: None,
+            observer: None,
+            cancel: None,
+            emitted: 0,
+            last_call: None,
+            repeats: 0,
+            context_file: None,
+            usage_ledger: None,
+            hooks: None,
+            started: None,
+            live_usage: Usage::default(),
+            last_context: 0,
+            context_written: None,
         }
+    }
+
+    pub fn with_context_file(mut self, path: std::path::PathBuf) -> Self {
+        self.context_file = Some(path);
+        self
+    }
+
+    pub fn with_hooks(mut self, hooks: &'a mut dyn LoopHooks) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    pub fn with_usage_ledger(mut self, path: std::path::PathBuf) -> Self {
+        self.usage_ledger = Some(path);
+        self
     }
 
     pub fn with_generation(mut self, generation: GenerationRequest) -> Self {
@@ -200,6 +334,16 @@ impl<'a> Agent<'a> {
 
     pub fn with_stream_sink(mut self, sink: &'a mut dyn FnMut(&StreamEvent)) -> Self {
         self.stream_sink = Some(sink);
+        self
+    }
+
+    pub fn with_observer(mut self, observer: &'a mut dyn FnMut(&Event)) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 
@@ -219,7 +363,47 @@ impl<'a> Agent<'a> {
         self.run_session(session, task, system)
     }
 
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+    }
+
+    /// Deliver events recorded since the last flush to the observer.
+    fn flush(&mut self, session: &SessionLog) {
+        if let Some(observer) = self.observer.as_mut() {
+            for event in &session.events[self.emitted.min(session.events.len())..] {
+                observer(event);
+            }
+        }
+        self.emitted = session.events.len();
+    }
+
+    fn finish(
+        &mut self,
+        mut session: SessionLog,
+        final_text: String,
+        turns: usize,
+        end: EndReason,
+        usage: Usage,
+    ) -> AgentRun {
+        session.record(EventKind::SessionFinished { reason: end, turns });
+        self.flush(&session);
+        let cost = self.profile.cost(&usage);
+        AgentRun {
+            session,
+            final_text,
+            turns,
+            end,
+            usage,
+            cost,
+        }
+    }
+
     fn run_session(&mut self, mut session: SessionLog, task: &str, system: &str) -> AgentRun {
+        self.emitted = session.events.len();
+        self.last_call = None;
+        self.repeats = 0;
+        self.started = Some(Instant::now());
+        self.context_written = None;
         let start_turn = session
             .events
             .iter()
@@ -241,6 +425,10 @@ impl<'a> Agent<'a> {
         session.record(EventKind::UserMessage {
             text: task.to_string(),
         });
+        transcript.push(TranscriptItem::User {
+            text: task.to_string(),
+        });
+        self.flush(&session);
 
         let mut usage = session.usage_totals();
         let mut spent = self.profile.cost(&usage).map_or(0.0, |cost| cost.total);
@@ -252,24 +440,20 @@ impl<'a> Agent<'a> {
         let mut turns = start_turn.saturating_sub(1);
 
         if start_turn > self.config.max_turns {
-            session.record(EventKind::SessionFinished { reason: end, turns });
-            let cost = self.profile.cost(&usage);
-            return AgentRun {
-                session,
-                final_text,
-                turns,
-                end,
-                usage,
-                cost,
-            };
+            return self.finish(session, final_text, turns, end, usage);
         }
 
+        let mut verify_rounds = 0usize;
         for turn in start_turn..=self.config.max_turns {
+            if self.cancelled() {
+                end = EndReason::Interrupted;
+                break;
+            }
             turns = turn;
             session.record(EventKind::TurnStarted { turn });
 
             let budget = self.budget();
-            let preplan = self.assemble(system, task, &transcript);
+            let preplan = self.assemble(system, &transcript);
             if self.config.compact_at.is_finite()
                 && self.config.compact_at > 0.0
                 && preplan.total_tokens as f64
@@ -283,7 +467,27 @@ impl<'a> Agent<'a> {
                 self.apply_summaries(&mut transcript, &compaction, &mut session);
             }
 
-            let plan = self.assemble(system, task, &transcript);
+            if let Some(hooks) = self.hooks.as_mut()
+                && let Some(proposal) = hooks.context(&transcript)
+            {
+                match proposal.and_then(|items| validate_context(&items).map(|()| items)) {
+                    Ok(items) => {
+                        if items != transcript.items {
+                            let before = transcript.len();
+                            transcript.items = items;
+                            session.record(EventKind::TranscriptEdited {
+                                items_before: before,
+                                items: transcript.items.clone(),
+                            });
+                        }
+                    }
+                    Err(problem) => session.record(EventKind::Error {
+                        message: format!("context hook rejected: {problem}"),
+                    }),
+                }
+            }
+            let plan = self.assemble(system, &transcript);
+            self.last_context = plan.total_tokens;
             let request_id = new_id("req");
             session.record(EventKind::ModelRequest {
                 request_id: request_id.clone(),
@@ -291,11 +495,12 @@ impl<'a> Agent<'a> {
                 cacheable_prefix_tokens: plan.cacheable_prefix_tokens,
                 limit: plan.limit,
             });
+            self.flush(&session);
             let request = ModelRequest {
                 profile: self.profile.clone(),
                 generation: self.generation.clone(),
                 system: system.to_string(),
-                task: task.to_string(),
+                task: String::new(),
                 transcript: transcript.clone(),
                 tools: self.tools.specs().cloned().collect(),
                 context: plan,
@@ -304,13 +509,18 @@ impl<'a> Agent<'a> {
             let reply = match self.complete_with_retries(&request, &mut session) {
                 Ok(reply) => reply,
                 Err(_) => {
-                    end = EndReason::Error;
+                    end = if self.cancelled() {
+                        EndReason::Interrupted
+                    } else {
+                        EndReason::Error
+                    };
                     session.record(EventKind::TurnFinished { turn });
                     break;
                 }
             };
 
             add_usage(&mut usage, &reply.usage);
+            self.live_usage = usage;
             if let Some(cost) = self.profile.cost(&reply.usage) {
                 spent += cost.total;
             }
@@ -319,7 +529,9 @@ impl<'a> Agent<'a> {
                 text: reply.text.clone(),
                 usage: reply.usage,
                 trace: reply.trace,
+                tool_calls: reply.tool_calls.clone(),
             });
+            self.flush(&session);
             if !reply.text.is_empty() {
                 final_text = reply.text.clone();
             }
@@ -330,6 +542,26 @@ impl<'a> Agent<'a> {
                 });
             }
             if reply.tool_calls.is_empty() {
+                let verdict = if verify_rounds < MAX_VERIFY_ROUNDS {
+                    self.hooks.as_mut().and_then(|hooks| hooks.verify())
+                } else {
+                    None
+                };
+                if let Some((passed, output)) = verdict {
+                    session.record(EventKind::Verification {
+                        passed,
+                        output: output.clone(),
+                    });
+                    if !passed {
+                        verify_rounds += 1;
+                        transcript.push(TranscriptItem::User {
+                            text: verification_feedback(&output),
+                        });
+                        session.record(EventKind::TurnFinished { turn });
+                        self.flush(&session);
+                        continue;
+                    }
+                }
                 end = EndReason::Completed;
                 session.record(EventKind::TurnFinished { turn });
                 break;
@@ -338,25 +570,142 @@ impl<'a> Agent<'a> {
                 && spent >= max_cost
             {
                 end = EndReason::BudgetExhausted;
+                answer_unexecuted(
+                    &reply.tool_calls,
+                    "not executed: the run's spend cap was reached",
+                    &mut session,
+                    &mut transcript,
+                );
                 session.record(EventKind::TurnFinished { turn });
                 break;
             }
 
-            for call in &reply.tool_calls {
+            // Snapshot the context (including this reply's pending calls) for the model to edit
+            // while its tools run.
+            self.write_context(&transcript);
+            let snapshot_len = transcript.len();
+            for (index, call) in reply.tool_calls.iter().enumerate() {
+                if self.cancelled() {
+                    answer_unexecuted(
+                        &reply.tool_calls[index..],
+                        "not executed: the operator cancelled the run",
+                        &mut session,
+                        &mut transcript,
+                    );
+                    break;
+                }
                 self.dispatch(call, &mut session, &mut transcript);
+                self.flush(&session);
             }
+            self.adopt_context_edits(&mut transcript, snapshot_len, &mut session);
+            if self.config.meter {
+                let line = self.meter_line(turn);
+                if let Some(TranscriptItem::ToolResult { output, .. }) = transcript.items.last_mut()
+                {
+                    output.push('\n');
+                    output.push_str(&line);
+                }
+            }
+            self.write_context(&transcript);
             session.record(EventKind::TurnFinished { turn });
+            self.flush(&session);
+            if self.cancelled() {
+                end = EndReason::Interrupted;
+                break;
+            }
         }
 
-        session.record(EventKind::SessionFinished { reason: end, turns });
-        let cost = self.profile.cost(&usage);
-        AgentRun {
-            session,
-            final_text,
-            turns,
-            end,
-            usage,
-            cost,
+        self.finish(session, final_text, turns, end, usage)
+    }
+
+    /// `[harness] turn 3 | context 12400 tokens | total in 80000 (cached 60000) out 2100 | $0.04
+    /// | 2 min elapsed`: facts only, never advice.
+    pub fn meter_line(&self, turn: usize) -> String {
+        let mut usage = self.live_usage;
+        if let Some(ledger) = &self.usage_ledger {
+            add_usage(&mut usage, &read_usage_ledger(ledger));
+        }
+        let spend = self.profile.cost(&usage).map_or_else(
+            || "unpriced".to_string(),
+            |cost| format!("${:.2}", cost.total),
+        );
+        let minutes = self
+            .started
+            .map_or(0, |started| started.elapsed().as_secs() / 60);
+        format!(
+            "[harness] turn {turn} | context {} tokens | total in {} (cached {}) out {} | {spend} | \
+             {minutes} min elapsed",
+            self.last_context,
+            usage.input_tokens + usage.cache_read_tokens,
+            usage.cache_read_tokens,
+            usage.output_tokens,
+        )
+    }
+
+    fn write_context(&mut self, transcript: &Transcript) {
+        let Some(path) = &self.context_file else {
+            return;
+        };
+        let Ok(text) = serde_json::to_string_pretty(&transcript.items) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::write(path, &text).is_ok() {
+            self.context_written = Some(text);
+        }
+    }
+
+    /// Adopt a model-edited context file if it is valid; otherwise revert it and say why.
+    ///
+    /// The file was snapshotted before this turn's tools ran, so the edit is merged with the
+    /// results produced since (`transcript.items[snapshot_len..]`) and the merge is validated.
+    fn adopt_context_edits(
+        &mut self,
+        transcript: &mut Transcript,
+        snapshot_len: usize,
+        session: &mut SessionLog,
+    ) {
+        let Some(path) = self.context_file.clone() else {
+            return;
+        };
+        let Some(written) = self.context_written.clone() else {
+            return;
+        };
+        let Ok(current) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        if current == written {
+            return;
+        }
+        let fresh = transcript.items[snapshot_len.min(transcript.len())..].to_vec();
+        let merged = parse_context_edit(&current).and_then(|mut items| {
+            items.extend(fresh);
+            validate_context(&items)?;
+            Ok(items)
+        });
+        match merged {
+            Ok(items) => {
+                let before = transcript.len();
+                transcript.items = items;
+                session.record(EventKind::TranscriptEdited {
+                    items_before: before,
+                    items: transcript.items.clone(),
+                });
+            }
+            Err(problem) => {
+                session.record(EventKind::Error {
+                    message: format!("context edit rejected: {problem}"),
+                });
+                if let Some(TranscriptItem::ToolResult { output, .. }) = transcript.items.last_mut()
+                {
+                    output.push_str(&format!(
+                        "\n[harness] your edit to the context file was rejected ({problem}) and \
+                         reverted"
+                    ));
+                }
+            }
         }
     }
 
@@ -366,7 +715,8 @@ impl<'a> Agent<'a> {
     }
 
     /// Retry a failed model call, logging every attempt. Content-level problems are the model's
-    /// reply, not an error, so only transport/runtime failures retry here.
+    /// reply, not an error, so only transport/runtime failures retry here, and only those that
+    /// can plausibly succeed on a second attempt.
     fn complete_with_retries(
         &mut self,
         request: &ModelRequest,
@@ -374,6 +724,9 @@ impl<'a> Agent<'a> {
     ) -> Result<ModelReply, String> {
         let mut attempt = 0;
         loop {
+            if self.cancelled() {
+                return Err("cancelled".into());
+            }
             let result = match self.stream_sink.as_mut() {
                 Some(sink) => self.model.complete_streaming(request, &mut **sink),
                 None => self.model.complete(request),
@@ -384,16 +737,34 @@ impl<'a> Agent<'a> {
                     session.record(EventKind::Error {
                         message: error.clone(),
                     });
-                    if attempt >= self.config.max_retries {
+                    self.flush(session);
+                    if attempt >= self.config.max_retries || !is_retryable_error(&error) {
                         return Err(error);
                     }
                     attempt += 1;
+                    let delay = backoff_delay(self.config.retry_backoff_ms, attempt);
+                    if !self.wait(delay) {
+                        return Err("cancelled".into());
+                    }
                 }
             }
         }
     }
 
-    fn assemble(&self, system: &str, task: &str, transcript: &Transcript) -> ContextPlan {
+    /// Sleep for `delay`, waking early on cancellation. Returns false when cancelled.
+    fn wait(&self, delay: Duration) -> bool {
+        let deadline = Instant::now() + delay;
+        while Instant::now() < deadline {
+            if self.cancelled() {
+                return false;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+        !self.cancelled()
+    }
+
+    fn assemble(&self, system: &str, transcript: &Transcript) -> ContextPlan {
         let mut sections = Vec::with_capacity(transcript.len() + 3);
         sections.push(ContextSection::new(
             "system",
@@ -408,9 +779,8 @@ impl<'a> Agent<'a> {
                 schema,
             ));
         }
+        // The task is the transcript's latest user turn; user turns are pinned against eviction.
         sections.extend(transcript.to_sections("tx"));
-        // The live objective goes last: attention is strongest at the start and end of a prompt.
-        sections.push(ContextSection::new("task", SectionKind::UserRequest, task));
         ContextPlan::assemble(sections, self.budget())
     }
 
@@ -427,11 +797,64 @@ impl<'a> Agent<'a> {
             decision,
         });
         if decision == ApprovalDecision::Rejected {
-            transcript.push(TranscriptItem::PolicyRejection {
+            let reason = if self.tools.get(&call.name).is_none() {
+                format!(
+                    "unknown tool `{}`; available tools: {}",
+                    call.name,
+                    self.tools
+                        .specs()
+                        .map(|spec| spec.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else {
+                "rejected by policy; do not retry the same call; change the request or explain \
+                 the blocker"
+                    .to_string()
+            };
+            answer(call, false, reason, session, transcript);
+            return;
+        }
+
+        if let Some(spec) = self.tools.get(&call.name)
+            && let Err(problem) = spec.validate_arguments(&call.arguments)
+        {
+            answer(
+                call,
+                false,
+                format!("invalid arguments: {problem}. Fix the arguments and call again."),
+                session,
+                transcript,
+            );
+            return;
+        }
+
+        let signature = format!("{}\u{1f}{}", call.name, call.arguments);
+        if self.last_call.as_deref() == Some(signature.as_str()) {
+            self.repeats += 1;
+        } else {
+            self.last_call = Some(signature);
+            self.repeats = 1;
+        }
+        if self.config.max_repeated_calls > 0 && self.repeats > self.config.max_repeated_calls {
+            session.record(EventKind::LoopGuard {
+                call_id: call.id.clone(),
                 tool: call.name.clone(),
-                reason: "do not retry the same call; change the request or explain the blocker"
-                    .into(),
+                repeats: self.repeats - 1,
             });
+            answer(
+                call,
+                false,
+                format!(
+                    "loop guard: this exact `{}` call already ran {} times in a row with the same \
+                     arguments, so its result will not change. Try a different approach, or \
+                     answer with what you have.",
+                    call.name,
+                    self.repeats - 1
+                ),
+                session,
+                transcript,
+            );
             return;
         }
 
@@ -440,10 +863,14 @@ impl<'a> Agent<'a> {
             tool: call.name.clone(),
             arguments: call.arguments.clone(),
         });
+        self.flush(session);
         let (ok, mut output) = match self.executor.execute(call) {
             Ok(output) => (true, output),
             Err(error) => (false, error),
         };
+        if let Some(hooks) = self.hooks.as_mut() {
+            output = hooks.tool_result(call, ok, output);
+        }
         let cap = self
             .tools
             .get(&call.name)
@@ -513,6 +940,171 @@ impl<'a> Agent<'a> {
             }
         }
     }
+}
+
+/// Record and append a non-executed outcome for a proposed call, keyed by its id.
+fn answer(
+    call: &ToolCall,
+    ok: bool,
+    output: String,
+    session: &mut SessionLog,
+    transcript: &mut Transcript,
+) {
+    session.record(EventKind::ToolResult {
+        call_id: call.id.clone(),
+        tool: call.name.clone(),
+        ok,
+        output: output.clone(),
+        truncated: false,
+    });
+    transcript.push(TranscriptItem::ToolResult {
+        call_id: call.id.clone(),
+        tool: call.name.clone(),
+        ok,
+        output,
+        truncated: false,
+    });
+}
+
+fn answer_unexecuted(
+    calls: &[ToolCall],
+    reason: &str,
+    session: &mut SessionLog,
+    transcript: &mut Transcript,
+) {
+    for call in calls {
+        answer(call, false, reason.to_string(), session, transcript);
+    }
+}
+
+/// The message a failed verification sends back to the model.
+pub fn verification_feedback(output: &str) -> String {
+    format!(
+        "[harness] Automatic verification failed, so the task is not done yet. Fix the \
+         problem, then finish again.\n\n{}",
+        truncate_middle(output.trim(), 1_500)
+    )
+}
+
+/// Parse an edited context file: a JSON array of transcript items, or an object with `items`.
+pub fn parse_context_edit(text: &str) -> Result<Vec<TranscriptItem>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"))?;
+    let array = match value {
+        serde_json::Value::Array(_) => value,
+        serde_json::Value::Object(mut map) => map
+            .remove("items")
+            .ok_or("expected a JSON array of items")?,
+        _ => return Err("expected a JSON array of items".into()),
+    };
+    serde_json::from_value(array).map_err(|e| format!("invalid item: {e}"))
+}
+
+/// Every tool result must answer a pending call and every call must be answered before the next
+/// reply, which is what provider APIs require of a conversation.
+pub fn validate_context(items: &[TranscriptItem]) -> Result<(), String> {
+    let mut open: Vec<String> = Vec::new();
+    for item in items {
+        match item {
+            TranscriptItem::Assistant { tool_calls, .. } => {
+                if let Some(pending) = open.first() {
+                    return Err(format!(
+                        "tool call `{pending}` has no result before the next reply"
+                    ));
+                }
+                open = tool_calls.iter().map(|call| call.id.clone()).collect();
+            }
+            TranscriptItem::ToolResult { call_id, .. } => {
+                let Some(position) = open.iter().position(|id| id == call_id) else {
+                    return Err(format!("result `{call_id}` does not answer a pending call"));
+                };
+                open.remove(position);
+            }
+            _ => {}
+        }
+    }
+    match open.first() {
+        Some(pending) => Err(format!("tool call `{pending}` has no result")),
+        None => Ok(()),
+    }
+}
+
+/// Sum a JSONL usage ledger (`{"input_tokens":..,"output_tokens":..,...}` per line).
+pub fn read_usage_ledger(path: &std::path::Path) -> Usage {
+    let mut total = Usage::default();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return total;
+    };
+    for line in text.lines() {
+        if let Ok(usage) = serde_json::from_str::<Usage>(line) {
+            add_usage(&mut total, &usage);
+        }
+    }
+    total
+}
+
+/// Append one usage record to a ledger. Best effort: a sub-call must not fail over accounting.
+pub fn append_usage_ledger(path: &std::path::Path, usage: &Usage) {
+    use std::io::Write;
+    if let Ok(line) = serde_json::to_string(usage)
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Delay before retry `attempt` (1-based): `base * 2^(attempt-1)`, capped at 30 s.
+pub fn backoff_delay(base_ms: u64, attempt: usize) -> Duration {
+    let shift = attempt.saturating_sub(1).min(16) as u32;
+    Duration::from_millis(base_ms.saturating_mul(1u64 << shift).min(30_000))
+}
+
+/// Whether a model-call error can plausibly succeed on retry. Rate limits, timeouts, server
+/// errors, and dropped connections can; authentication failures and malformed requests cannot,
+/// and retrying them only burns time.
+pub fn is_retryable_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    // Quota exhaustion is reported as 429 but resets in hours, not seconds.
+    const QUOTA: &[&str] = &[
+        "freeusagelimiterror",
+        "usage limit reached",
+        "insufficient_quota",
+        "quota exceeded",
+        "billing",
+    ];
+    if QUOTA.iter().any(|marker| lower.contains(marker)) {
+        return false;
+    }
+    // curl --fail-with-body reports "The requested URL returned error: 401".
+    if let Some(index) = lower.find("returned error: ") {
+        let code: String = lower[index + "returned error: ".len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if let Ok(code) = code.parse::<u16>() {
+            return code == 408 || code == 409 || code == 429 || code >= 500;
+        }
+    }
+    const PERMANENT: &[&str] = &[
+        "invalid_api_key",
+        "invalid api key",
+        "invalid x-api-key",
+        "authentication_error",
+        "unauthorized",
+        "permission_denied",
+        "permission denied",
+        "missing api key",
+        "no api key",
+        "api key not valid",
+        "invalid_request_error",
+        "context_length_exceeded",
+        "model_not_found",
+        "not_found_error",
+    ];
+    !PERMANENT.iter().any(|marker| lower.contains(marker))
 }
 
 fn apply_compaction(transcript: &mut Transcript, plan: &CompactionPlan, session: &mut SessionLog) {
@@ -761,6 +1353,9 @@ mod tests {
             compact_to: 0.3,
             max_cost: None,
             max_retries: 2,
+            retry_backoff_ms: 0,
+            max_repeated_calls: 0,
+            meter: false,
         };
         let run = {
             let mut agent = Agent::new(
@@ -822,10 +1417,14 @@ mod tests {
         };
         let mut executor = RecordingExecutor::new("x");
         let mut approver = DenyAsk;
+        let config = LoopConfig {
+            retry_backoff_ms: 0,
+            ..LoopConfig::default()
+        };
         let run = {
             let mut agent = Agent::new(
                 generic_autoregressive(),
-                LoopConfig::default(),
+                config,
                 &tools,
                 &mut model,
                 &mut executor,
@@ -857,6 +1456,7 @@ mod tests {
         let mut approver = DenyAsk;
         let config = LoopConfig {
             max_retries: 2,
+            retry_backoff_ms: 0,
             ..LoopConfig::default()
         };
         let run = {
@@ -1134,7 +1734,10 @@ mod tests {
         let run = {
             let mut agent = Agent::new(
                 generic_autoregressive(),
-                LoopConfig::default(),
+                LoopConfig {
+                    retry_backoff_ms: 0,
+                    ..LoopConfig::default()
+                },
                 &tools,
                 &mut model,
                 &mut executor,
@@ -1180,6 +1783,9 @@ mod tests {
             compact_to: 0.3,
             max_cost: None,
             max_retries: 2,
+            retry_backoff_ms: 0,
+            max_repeated_calls: 0,
+            meter: false,
         };
         let run = {
             let mut agent = Agent::new(
@@ -1349,5 +1955,453 @@ mod tests {
 
         assert_eq!(run.end, EndReason::Completed);
         assert!(!model.used_streaming);
+    }
+
+    fn run_with(
+        tools: &ToolRegistry,
+        model: &mut dyn ModelClient,
+        executor: &mut dyn ToolExecutor,
+        approver: &mut dyn Approver,
+        config: LoopConfig,
+    ) -> AgentRun {
+        let mut agent = Agent::new(
+            generic_autoregressive(),
+            config,
+            tools,
+            model,
+            executor,
+            approver,
+        );
+        agent.run("task", "be helpful")
+    }
+
+    fn quiet() -> LoopConfig {
+        LoopConfig {
+            retry_backoff_ms: 0,
+            ..LoopConfig::default()
+        }
+    }
+
+    #[test]
+    fn rejected_calls_are_answered_with_their_call_id() {
+        let tools = registry();
+        let mut model = ScriptedModel::new(vec![
+            ModelReply {
+                tool_calls: vec![call("w1", "write_file"), call("u1", "no_such_tool")],
+                ..ModelReply::default()
+            },
+            ModelReply::text("ok"),
+        ]);
+        let mut executor = RecordingExecutor::new("x");
+        let mut approver = FixedApprover(ApprovalDecision::Rejected);
+        let run = run_with(&tools, &mut model, &mut executor, &mut approver, quiet());
+        assert_eq!(run.end, EndReason::Completed);
+        assert!(executor.calls.is_empty());
+        let answered: Vec<(&str, bool)> = model.requests[1]
+            .transcript
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::ToolResult { call_id, ok, .. } => Some((call_id.as_str(), *ok)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answered, vec![("w1", false), ("u1", false)]);
+        assert!(
+            model.requests[1]
+                .prompt()
+                .contains("unknown tool `no_such_tool`")
+        );
+        // Replaying the log reproduces the same, protocol-valid conversation.
+        let replayed = Transcript::from_session(&run.session);
+        assert!(replayed.items.iter().any(|item| matches!(
+            item,
+            TranscriptItem::Assistant { tool_calls, .. } if tool_calls.len() == 2
+        )));
+        assert!(
+            !replayed
+                .items
+                .iter()
+                .any(|item| matches!(item, TranscriptItem::PolicyRejection { .. }))
+        );
+    }
+
+    #[test]
+    fn invalid_arguments_are_reported_before_execution() {
+        let mut tools = ToolRegistry::new();
+        tools.register(
+            ToolSpec::new(
+                "read_file",
+                "Read",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }),
+            )
+            .with_permission(Permission::Allow),
+        );
+        let mut model = ScriptedModel::new(vec![
+            ModelReply {
+                tool_calls: vec![call("c1", "read_file")],
+                ..ModelReply::default()
+            },
+            ModelReply::text("fixed"),
+        ]);
+        let mut executor = RecordingExecutor::new("x");
+        let mut approver = DenyAsk;
+        let run = run_with(&tools, &mut model, &mut executor, &mut approver, quiet());
+        assert_eq!(run.end, EndReason::Completed);
+        assert!(executor.calls.is_empty());
+        assert!(
+            model.requests[1]
+                .prompt()
+                .contains("missing required argument(s): path")
+        );
+    }
+
+    #[test]
+    fn loop_guard_refuses_identical_repeated_calls() {
+        let tools = registry();
+        let replies = (0..6)
+            .map(|i| ModelReply {
+                tool_calls: vec![call(&format!("c{i}"), "read_file")],
+                ..ModelReply::default()
+            })
+            .chain(std::iter::once(ModelReply::text("gave up")))
+            .collect();
+        let mut model = ScriptedModel::new(replies);
+        let mut executor = RecordingExecutor::new("same");
+        let mut approver = DenyAsk;
+        let config = LoopConfig {
+            max_repeated_calls: 2,
+            ..quiet()
+        };
+        let run = run_with(&tools, &mut model, &mut executor, &mut approver, config);
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(
+            executor.calls.len(),
+            2,
+            "only the first two identical calls run"
+        );
+        let guards = run
+            .session
+            .events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::LoopGuard { .. }))
+            .count();
+        assert_eq!(guards, 4);
+        assert!(model.requests[3].prompt().contains("loop guard"));
+    }
+
+    #[test]
+    fn cancellation_stops_before_the_next_call_and_answers_pending_tools() {
+        let tools = registry();
+        let cancel = CancelToken::new();
+        struct CancellingExecutor(CancelToken, usize);
+        impl ToolExecutor for CancellingExecutor {
+            fn execute(&mut self, _call: &ToolCall) -> Result<String, String> {
+                self.1 += 1;
+                self.0.cancel();
+                Ok("ran".into())
+            }
+        }
+        let mut model = ScriptedModel::new(vec![
+            ModelReply {
+                tool_calls: vec![call("a", "read_file"), call("b", "read_file")],
+                ..ModelReply::default()
+            },
+            ModelReply::text("never requested"),
+        ]);
+        let mut executor = CancellingExecutor(cancel.clone(), 0);
+        let mut approver = DenyAsk;
+        let run = {
+            let mut agent = Agent::new(
+                generic_autoregressive(),
+                quiet(),
+                &tools,
+                &mut model,
+                &mut executor,
+                &mut approver,
+            )
+            .with_cancel(cancel.clone());
+            agent.run("task", "be helpful")
+        };
+        assert_eq!(run.end, EndReason::Interrupted);
+        assert_eq!(executor.1, 1);
+        assert_eq!(model.requests.len(), 1);
+        assert!(run.session.events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ToolResult { call_id, ok: false, output, .. }
+                if call_id == "b" && output.contains("cancelled")
+        )));
+
+        // A pre-cancelled token stops before any model call.
+        let mut model = ScriptedModel::new(vec![ModelReply::text("x")]);
+        let mut executor = RecordingExecutor::new("x");
+        let run = {
+            let mut agent = Agent::new(
+                generic_autoregressive(),
+                quiet(),
+                &tools,
+                &mut model,
+                &mut executor,
+                &mut approver,
+            )
+            .with_cancel(cancel);
+            agent.run("task", "be helpful")
+        };
+        assert_eq!(run.end, EndReason::Interrupted);
+        assert!(model.requests.is_empty());
+    }
+
+    #[test]
+    fn observer_sees_every_new_event_in_order() {
+        let tools = registry();
+        let mut model = ScriptedModel::new(vec![
+            ModelReply {
+                tool_calls: vec![call("c1", "read_file")],
+                ..ModelReply::default()
+            },
+            ModelReply::text("done"),
+        ]);
+        let mut executor = RecordingExecutor::new("x");
+        let mut approver = DenyAsk;
+        let mut seen: Vec<u64> = Vec::new();
+        let run = {
+            let mut observe = |event: &Event| seen.push(event.seq);
+            let mut agent = Agent::new(
+                generic_autoregressive(),
+                quiet(),
+                &tools,
+                &mut model,
+                &mut executor,
+                &mut approver,
+            )
+            .with_observer(&mut observe);
+            agent.run("task", "be helpful")
+        };
+        let all: Vec<u64> = run.session.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seen, all);
+        assert!(matches!(
+            run.session.events.last().unwrap().kind,
+            EventKind::SessionFinished { .. }
+        ));
+    }
+
+    #[test]
+    fn permanent_errors_are_not_retried() {
+        let tools = registry();
+        struct Unauthorized(usize);
+        impl ModelClient for Unauthorized {
+            fn complete(&mut self, _request: &ModelRequest) -> Result<ModelReply, String> {
+                self.0 += 1;
+                Err(
+                    "curl failed (exit status: 22): curl: (22) The requested URL returned \
+                     error: 401"
+                        .into(),
+                )
+            }
+        }
+        let mut model = Unauthorized(0);
+        let mut executor = RecordingExecutor::new("x");
+        let mut approver = DenyAsk;
+        let config = LoopConfig {
+            max_retries: 5,
+            ..quiet()
+        };
+        let run = run_with(&tools, &mut model, &mut executor, &mut approver, config);
+        assert_eq!(run.end, EndReason::Error);
+        assert_eq!(model.0, 1);
+    }
+
+    #[test]
+    fn classifies_retryable_errors_and_backs_off() {
+        assert!(is_retryable_error("The requested URL returned error: 429"));
+        assert!(is_retryable_error("The requested URL returned error: 503"));
+        assert!(is_retryable_error("curl: (28) Operation timed out"));
+        assert!(!is_retryable_error("The requested URL returned error: 400"));
+        assert!(!is_retryable_error(
+            "returned error: 429 {\"error\":{\"type\":\"FreeUsageLimitError\"}}"
+        ));
+        assert!(!is_retryable_error(
+            r#"{"error":{"type":"authentication_error"}}"#
+        ));
+        assert_eq!(backoff_delay(500, 1), Duration::from_millis(500));
+        assert_eq!(backoff_delay(500, 3), Duration::from_millis(2_000));
+        assert_eq!(backoff_delay(500, 30), Duration::from_millis(30_000));
+        assert_eq!(backoff_delay(0, 4), Duration::ZERO);
+    }
+
+    #[test]
+    fn meter_footer_reports_facts_after_each_turn() {
+        let tools = registry();
+        let mut model = ScriptedModel::new(vec![
+            ModelReply {
+                tool_calls: vec![call("c1", "read_file")],
+                usage: usage(100, 50, 10),
+                ..ModelReply::default()
+            },
+            ModelReply::text("done"),
+        ]);
+        let mut executor = RecordingExecutor::new("contents");
+        let mut approver = DenyAsk;
+        let config = LoopConfig {
+            meter: true,
+            ..quiet()
+        };
+        run_with(&tools, &mut model, &mut executor, &mut approver, config);
+        let prompt = model.requests[1].prompt();
+        assert!(prompt.contains("[harness] turn 1 | context "), "{prompt}");
+        assert!(prompt.contains("total in 150 (cached 50) out 10"));
+        assert!(prompt.contains("min elapsed"));
+    }
+
+    #[test]
+    fn model_edits_to_the_context_file_are_validated_and_adopted() {
+        let dir = std::env::temp_dir().join(format!("harness-ctx-{}", new_id("t")));
+        let file = dir.join("transcript.json");
+        let tools = registry();
+        // The tool rewrites the context file, as a model would through the shell: call 1
+        // produces bulky output, call 2 prunes it (valid), call 3 adds an orphan (invalid).
+        struct Editor(std::path::PathBuf, usize);
+        impl ToolExecutor for Editor {
+            fn execute(&mut self, _call: &ToolCall) -> Result<String, String> {
+                self.1 += 1;
+                let text = std::fs::read_to_string(&self.0).unwrap();
+                let mut items: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+                match self.1 {
+                    1 => return Ok("BULKY OUTPUT".repeat(10)),
+                    2 => {
+                        for item in &mut items {
+                            if item["type"] == "tool_result" {
+                                item["output"] = "pruned".into();
+                            }
+                        }
+                    }
+                    _ => items.push(serde_json::json!({
+                        "type": "tool_result", "call_id": "ghost", "tool": "x",
+                        "ok": true, "output": "?"
+                    })),
+                }
+                std::fs::write(&self.0, serde_json::to_string(&items).unwrap()).unwrap();
+                Ok(format!("ran {}", self.1))
+            }
+        }
+        let replies = (1..=3)
+            .map(|i| ModelReply {
+                tool_calls: vec![call(&format!("c{i}"), "read_file")],
+                ..ModelReply::default()
+            })
+            .chain(std::iter::once(ModelReply::text("done")))
+            .collect();
+        let mut model = ScriptedModel::new(replies);
+        let mut executor = Editor(file.clone(), 0);
+        let mut approver = DenyAsk;
+        let run = {
+            let mut agent = Agent::new(
+                generic_autoregressive(),
+                LoopConfig {
+                    max_repeated_calls: 0,
+                    ..quiet()
+                },
+                &tools,
+                &mut model,
+                &mut executor,
+                &mut approver,
+            )
+            .with_context_file(file.clone());
+            agent.run("task", "be helpful")
+        };
+        assert_eq!(run.end, EndReason::Completed);
+        assert!(model.requests[1].prompt().contains("BULKY OUTPUT"));
+        // The pruning edit was adopted, and this turn's own result was kept.
+        let third = model.requests[2].prompt();
+        assert!(!third.contains("BULKY OUTPUT"), "{third}");
+        assert!(third.contains("pruned"));
+        assert!(third.contains("ran 2"));
+        assert!(
+            run.session
+                .events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::TranscriptEdited { .. }))
+        );
+        // The orphan edit was rejected and reverted, with the reason shown to the model.
+        let fourth = model.requests[3].prompt();
+        assert!(fourth.contains("rejected"));
+        assert!(
+            !model.requests[3]
+                .transcript
+                .items
+                .iter()
+                .any(|item| matches!(
+                    item,
+                    TranscriptItem::ToolResult { call_id, .. } if call_id == "ghost"
+                ))
+        );
+        // Replay reproduces the adopted edit.
+        let replayed = Transcript::from_session(&run.session);
+        assert!(!format!("{replayed:?}").contains("BULKY OUTPUT"));
+    }
+
+    #[test]
+    fn context_edit_validation() {
+        let ok = r#"[{"type":"user","text":"hi"},
+            {"type":"assistant","text":"","tool_calls":[{"id":"a","name":"x","arguments":{}}]},
+            {"type":"tool_result","call_id":"a","tool":"x","ok":true,"output":"o"}]"#;
+        let items = parse_context_edit(ok).unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(validate_context(&items).is_ok());
+        let missing = r#"[{"type":"assistant","text":"","tool_calls":[{"id":"a","name":"x","arguments":{}}]}]"#;
+        let items = parse_context_edit(missing).unwrap();
+        assert!(validate_context(&items).unwrap_err().contains("no result"));
+        assert!(parse_context_edit("{not json").is_err());
+        assert!(parse_context_edit(r#"{"items": []}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn usage_ledger_round_trips() {
+        let path = std::env::temp_dir().join(format!("harness-ledger-{}.jsonl", new_id("t")));
+        append_usage_ledger(&path, &usage(10, 2, 3));
+        append_usage_ledger(&path, &usage(5, 0, 1));
+        let total = read_usage_ledger(&path);
+        assert_eq!(
+            (
+                total.input_tokens,
+                total.cache_read_tokens,
+                total.output_tokens
+            ),
+            (15, 2, 4)
+        );
+    }
+
+    #[test]
+    fn the_task_is_sent_once_and_never_after_tool_results() {
+        let tools = registry();
+        let mut model = ScriptedModel::new(vec![
+            ModelReply {
+                tool_calls: vec![call("c1", "read_file")],
+                ..ModelReply::default()
+            },
+            ModelReply::text("fixed"),
+        ]);
+        let mut executor = RecordingExecutor::new("ok");
+        let mut approver = DenyAsk;
+        run_with(&tools, &mut model, &mut executor, &mut approver, quiet());
+        let second = &model.requests[1];
+        let users = second
+            .transcript
+            .items
+            .iter()
+            .filter(|item| matches!(item, TranscriptItem::User { .. }))
+            .count();
+        assert_eq!(users, 1);
+        assert!(matches!(
+            second.transcript.items.last(),
+            Some(TranscriptItem::ToolResult { .. })
+        ));
+        // On the wire, the conversation ends with the tool result, not a repeated request.
+        let messages = crate::provider::build_messages(second);
+        assert_eq!(messages.last().unwrap()["role"], "tool");
     }
 }

@@ -179,7 +179,7 @@ pub enum ToolProtocol {
 }
 
 /// Sampling controls separate from the decode schedule.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SamplingConfig {
     #[serde(default)]
     pub temperature: Option<f32>,
@@ -187,6 +187,10 @@ pub struct SamplingConfig {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub seed: Option<u64>,
+    /// Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`). Sent only when set, so
+    /// servers that do not know the parameter never see it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// One model call's generation configuration.

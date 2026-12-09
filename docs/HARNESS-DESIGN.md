@@ -88,6 +88,8 @@ Module map (implemented):
 - `crates/harness-core/src/evals.rs` - pass@k, pass^k, and cost per successful task.
 - `crates/harness-core/src/bench.rs` - benchmark runner over a `BenchmarkScaffold`, aggregating
   pass@k, pass^k, tokens, cost, and cost per success into a markdown table, with raw run records.
+- `crates/harness-core/src/workspace.rs` / `toolkit.rs` / `policy.rs` / `connect.rs` - coding
+  tools, sandboxed toolkit, approval policy, endpoint resolution.
 - `crates/harness-core/src/swebench.rs` - SWE-bench Verified adapter: public-dataset JSONL
   loading, prediction/outcome loading, official resolution grading, and a per-instance report.
 
@@ -208,12 +210,86 @@ gate, cost accounting, `arh models` CLI; a persistent JSONL session log; a typed
 session replay; a permissioned tool registry with defensive argument parsing; the agent loop with
 compaction, a spend guardrail, observation truncation, bounded retries, session resume, and
 per-run usage/cost; an OpenAI-compatible chat-completions adapter with a pluggable transport,
-SSE streaming, and SubQ/OpenCode endpoint presets (`arh endpoints`, `arh ask`, `arh chat`); a
+SSE streaming, and SubQ/OpenCode endpoint presets (`arh endpoints`; chat is now the `arh` UI); a
 model-backed summarizer wired into the compaction ladder; a sandbox backend trait with process and
 macOS Seatbelt backends and a sandboxed shell tool; pass@k / pass^k / cost-per-success evaluation
 metrics; and a benchmark runner with a comparative scaffold ablation (evidence below), plus a
 SWE-bench Verified adapter with offline grading (`arh swebench`), and native Anthropic and Gemini
 adapters with exact token counting.
+
+Added in v0.2: a confined workspace toolset (`workspace.rs`: read/list/glob/grep/edit/write/todo,
+symlink-safe path containment, read-before-write), a rule-based approval policy (`policy.rs`:
+built-in destructive-command denies, read-only pipeline auto-approval, user rules), a coding
+toolkit with a credential-free shell environment (`toolkit.rs`), protocol-aware endpoint presets
+and one client factory (`connect.rs`, including an offline demo model), Claude Opus/Sonnet 5.5
+profiles, and loop hardening in `agent_loop.rs`: cancellation, a live event observer, retry backoff
+that skips permanent errors, argument validation before execution, a repeat-call guard, and tool
+results for every proposed call (fixing invalid follow-up requests after a rejection). The
+Anthropic adapter now groups tool results into one user turn and flags failures with `is_error`.
+Front ends: `arh -p` (headless), `arh swarm` (parallel agents, optional git worktrees, live dashboard),
+`arh watch`, `arh replay`, and the `harness-tui` crate.
+
+Added in v0.3 (paper-aligned):
+- `harness_config.rs`: the harness as data. `guided` and `freehand` presets, validation (the
+  Meta-Harness interface check), prompts, toolkit selection, and the environment bootstrap.
+- Freehand (arXiv 2612.02442): `bash` tool with per-call `timeout_s`, descriptive ~200-word
+  prompt, facts-only meter (`LoopConfig::meter`), self-managed context (`Agent::context_file`:
+  snapshot after each reply, merge the model's edit with the turn's new results, validate
+  call/result pairing, adopt and log `TranscriptEdited`, or revert with a reason), last-resort
+  compaction. Kept opt-in because the paper shows the effect reverses on weaker models.
+- Meta-Harness (arXiv 2603.28052): `evolve.rs` (suite, scores, Pareto frontier) and `arh evolve`
+  (candidate store with raw traces, proposer limited to `proposals/*.json`, sandboxed evaluator
+  with executable checks, search/test split).
+- MGH (Zhang, Li, Khattab 2026): decomposition through code. `arh -p --no-tools` (one bounded
+  call over piped input, input clipped to the window) and `arh -p` as sub-agents, depth-limited via
+  `ARH_DEPTH`, with usage rolled into the parent's meter through `ARH_USAGE_FILE`.
+- The interactive TUI (`arh`), cancellable streaming (curl transport kill on cancel),
+  per-endpoint stored keys, and a `local` preset.
+
+Added in v0.4 (one surface, self-improving):
+- A single entry point. `arh` is the UI, `arh -p` is headless (it replaced `exec`, `ask`, `chat`,
+  and `llm`), and everything else is a slash command. The remaining subcommands are hidden.
+- The task is a user turn in the transcript, sent once. Re-appending it after tool results made
+  models re-verify finished work. On the coding suite this cut guided-mode tokens about 8x
+  (483K to 59K for 8 runs) at an unchanged 100% pass rate.
+- `/improve` is RSI inside the harness. It runs the Meta-Harness search for the current model,
+  then adopts the winner per model, but only when it is no less reliable, clearly better (in pass
+  rate or 10% fewer tokens per solved task), and holds up on held-out tasks
+  (`evolve::choose_adoption`).
+- UI: tool display modes, animations, smooth streaming, 60 fps pacing with synchronized updates,
+  in-app text selection with clipboard copy, and a redesigned picker.
+
+Added in v0.5 (code-level self-improvement):
+- Harness plugins that need no compiler. A harness is a folder: `config.json` plus `tools/` and
+  `hooks/` scripts, run through `PluginRuntime` inside the agent's sandbox. Custom tools take
+  JSON from `$ARH_TOOL_ARGS`. `LoopHooks` adds four points: `tool_result` (rewrite
+  observations), `context` (rewrite the history, validated by `validate_context`), `verify` (reject
+  "done" with feedback, at most two rounds, logged as `Verification` events and replayed), and
+  `bootstrap` (extend the system prompt).
+- `/improve` proposals can be folders of code. The proposer may write `proposals/<name>/`
+  (enforced by `ProposalsOnly`). On macOS it also gets a Seatbelt shell confined to `proposals/`
+  for testing. Every proposal passes `check_proposal` before evaluation: config validation,
+  referenced files inside the folder, script syntax, and each tool's `example` smoke run.
+  Adoption copies the folder atomically. One search per store at a time (`StoreLock`), and
+  scratch workspaces are deleted.
+- `examples/suites/hard.jsonl`: 13 harness-stress tasks, each verified fair by `gen_hard.py`.
+  `examples/harnesses/test-first` is a reference plugin harness. Results are in
+  `docs/BENCHMARKS.md`.
+
+Hardening found by live testing:
+- A live `/improve` run showed the proposer's sandboxed shell could read the config file holding
+  stored API keys (reads were unrestricted), and it copied that file into its proposals.
+  - Keys now live in `keys.json`, and `ToolkitOptions::read_deny` passes it to Seatbelt as a read
+    deny for every agent shell, plugin, and proposer process. This is verified: `cat` returns
+    "Operation not permitted".
+  - Sub-calls get a key only through the opt-in `share_key_with_subcalls` setting; otherwise
+    decomposition is not advertised for keyed endpoints.
+- The same run showed two identical configs differing by about 28% in tokens, enough to pass a
+  10% adoption threshold by luck. `/improve` now rejects duplicate proposals, re-runs a
+  challenger and the incumbent (`--incumbent`, `scores-confirm.json`) before adoption, and
+  requires 20% on the combined runs.
+- The proposer had spent its whole budget running its own evaluations. It now sees the meter,
+  is told the evaluator scores everything, and has a turn budget in its task.
 
 Roadmap (deliberately not faked in this pass):
 - additional OS-level sandbox backends (Landlock on Linux, container) behind the existing trait;

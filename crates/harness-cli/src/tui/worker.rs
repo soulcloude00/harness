@@ -1,0 +1,309 @@
+//! The agent thread behind the TUI. It owns the model client, tools, session, and policy; the
+//! UI talks to it through commands and receives events, stream deltas, and approval requests.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+
+use harness_core::{
+    Agent, ApprovalDecision, Approver, CancelToken, EndReason, EndpointSpec, Event, ModelProfile,
+    Permission, SessionLog, StreamEvent, ToolCall,
+};
+
+use crate::agent_cli::{AgentArgs, ApprovalMode};
+
+/// Operator answer to an approval prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Once,
+    /// Approve and stop asking for this tool (for `shell`: this program) for the session.
+    Always,
+    Deny,
+}
+
+pub enum Cmd {
+    Prompt(String),
+    Configure(Box<EndpointSpec>, Box<ModelProfile>),
+    /// Replace the session (new chat or resume).
+    Reset(Box<SessionLog>, PathBuf),
+    /// Switch harness: `Some(preset or file)`, or `None` for this model's saved default.
+    Harness(Option<String>),
+}
+
+pub enum Out {
+    Event(Box<Event>),
+    Delta(String),
+    /// A tool call being streamed: its index, name once known, and argument bytes so far.
+    ToolDelta {
+        index: usize,
+        name: Option<String>,
+        bytes: usize,
+    },
+    Approval {
+        call: ToolCall,
+        reply: Sender<Decision>,
+    },
+    Done(EndReason),
+    Fatal(String),
+    /// The active harness changed (its name).
+    Harness(String),
+}
+
+/// The key "always allow" remembers: the tool, or the program for shell commands.
+pub fn always_key(call: &ToolCall) -> String {
+    if call.name == "shell" {
+        let program = call
+            .arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|command| command.split_whitespace().next())
+            .unwrap_or_default();
+        format!("shell:{program}")
+    } else {
+        call.name.clone()
+    }
+}
+
+struct UiApprover {
+    tx: Sender<Out>,
+    mode: Arc<Mutex<ApprovalMode>>,
+    always: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl Approver for UiApprover {
+    fn approve(&mut self, call: &ToolCall, _permission: Permission) -> ApprovalDecision {
+        if self
+            .always
+            .lock()
+            .map(|set| set.contains(&always_key(call)))
+            .unwrap_or(false)
+        {
+            return ApprovalDecision::Approved;
+        }
+        let mode = self.mode.lock().map(|m| *m).unwrap_or(ApprovalMode::Ask);
+        match mode {
+            ApprovalMode::Auto => ApprovalDecision::Approved,
+            ApprovalMode::Never => ApprovalDecision::Rejected,
+            ApprovalMode::Ask => {
+                let (reply, answer) = channel();
+                if self
+                    .tx
+                    .send(Out::Approval {
+                        call: call.clone(),
+                        reply,
+                    })
+                    .is_err()
+                {
+                    return ApprovalDecision::Rejected;
+                }
+                match answer.recv().unwrap_or(Decision::Deny) {
+                    Decision::Once => ApprovalDecision::Approved,
+                    Decision::Always => {
+                        if let Ok(mut set) = self.always.lock() {
+                            set.insert(always_key(call));
+                        }
+                        ApprovalDecision::Approved
+                    }
+                    Decision::Deny => ApprovalDecision::Rejected,
+                }
+            }
+        }
+    }
+}
+
+pub struct Handles {
+    pub cmds: Sender<Cmd>,
+    pub out: Receiver<Out>,
+    pub cancel: CancelToken,
+    pub mode: Arc<Mutex<ApprovalMode>>,
+}
+
+pub struct Setup {
+    pub spec: EndpointSpec,
+    pub profile: ModelProfile,
+    pub agent: AgentArgs,
+    pub root: PathBuf,
+    pub mode: ApprovalMode,
+    pub session: SessionLog,
+    pub session_file: PathBuf,
+}
+
+pub fn spawn(setup: Setup) -> Result<Handles, String> {
+    let (cmd_tx, cmd_rx) = channel::<Cmd>();
+    let (out_tx, out_rx) = channel::<Out>();
+    let cancel = CancelToken::new();
+    let mode = Arc::new(Mutex::new(setup.mode));
+    let handles = Handles {
+        cmds: cmd_tx,
+        out: out_rx,
+        cancel: cancel.clone(),
+        mode: Arc::clone(&mode),
+    };
+    std::thread::Builder::new()
+        .name("arh-agent".into())
+        .spawn(move || {
+            if let Err(error) = serve(setup, cmd_rx, out_tx.clone(), cancel, mode) {
+                let _ = out_tx.send(Out::Fatal(error));
+            }
+        })
+        .map_err(|e| format!("spawn agent thread: {e}"))?;
+    Ok(handles)
+}
+
+fn serve(
+    setup: Setup,
+    cmds: Receiver<Cmd>,
+    tx: Sender<Out>,
+    cancel: CancelToken,
+    mode: Arc<Mutex<ApprovalMode>>,
+) -> Result<(), String> {
+    let Setup {
+        mut spec,
+        mut profile,
+        mut agent,
+        root,
+        session,
+        mut session_file,
+        ..
+    } = setup;
+    let crate::agent_cli::Prepared {
+        mut tools,
+        mut executor,
+        mut system,
+        mut loop_config,
+        mut generation,
+        mut context_file,
+        mut ledger,
+        mut hooks,
+        harness,
+    } = agent.prepare(&root, &spec)?;
+    let _ = tx.send(Out::Harness(harness.name.clone()));
+    let mut approver = agent.policy(UiApprover {
+        tx: tx.clone(),
+        mode,
+        always: Arc::new(Mutex::new(BTreeSet::new())),
+    })?;
+    let mut client = spec.client_with_cancel(Some(cancel.clone()));
+    let mut session = session;
+    while let Ok(cmd) = cmds.recv() {
+        match cmd {
+            Cmd::Configure(new_spec, new_profile) => {
+                spec = *new_spec;
+                profile = *new_profile;
+                client = spec.client_with_cancel(Some(cancel.clone()));
+            }
+            Cmd::Harness(choice) => {
+                // Rebuild tools, prompt, and loop settings for a different harness. The
+                // conversation is kept; only how the next turns run changes.
+                let mut next = agent.clone();
+                next.harness = choice;
+                match next.prepare(&root, &spec) {
+                    Ok(prepared) => {
+                        agent = next;
+                        tools = prepared.tools;
+                        executor = prepared.executor;
+                        system = prepared.system;
+                        loop_config = prepared.loop_config;
+                        generation = prepared.generation;
+                        context_file = prepared.context_file;
+                        ledger = prepared.ledger;
+                        hooks = prepared.hooks;
+                        let _ = tx.send(Out::Harness(prepared.harness.name));
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Out::Fatal(format!("switch harness: {error}")));
+                    }
+                }
+            }
+            Cmd::Reset(new_session, file) => {
+                session = *new_session;
+                session_file = file;
+            }
+            Cmd::Prompt(task) => {
+                cancel.reset();
+                let run = {
+                    let delta_tx = tx.clone();
+                    let mut sink = move |event: &StreamEvent| match event {
+                        StreamEvent::TextDelta(text) => {
+                            let _ = delta_tx.send(Out::Delta(text.clone()));
+                        }
+                        StreamEvent::ToolCallDelta {
+                            index,
+                            name,
+                            arguments,
+                            ..
+                        } => {
+                            let _ = delta_tx.send(Out::ToolDelta {
+                                index: *index,
+                                name: name.clone(),
+                                bytes: arguments.len(),
+                            });
+                        }
+                        _ => {}
+                    };
+                    let event_tx = tx.clone();
+                    let mut observe = move |event: &Event| {
+                        let _ = event_tx.send(Out::Event(Box::new(event.clone())));
+                    };
+                    let mut agent_loop = Agent::new(
+                        profile.clone(),
+                        loop_config,
+                        &tools,
+                        &mut client,
+                        &mut executor,
+                        &mut approver,
+                    )
+                    .with_generation(generation.clone())
+                    .with_usage_ledger(ledger.clone())
+                    .with_cancel(cancel.clone())
+                    .with_stream_sink(&mut sink)
+                    .with_observer(&mut observe);
+                    if let Some(file) = &context_file {
+                        agent_loop = agent_loop.with_context_file(file.clone());
+                    }
+                    if let Some(runtime) = hooks.as_mut() {
+                        agent_loop = agent_loop.with_hooks(runtime);
+                    }
+                    agent_loop.resume(std::mem::take(&mut session), &task, &system)
+                };
+                session = run.session;
+                if let Some(parent) = session_file.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(error) = session.save(&session_file) {
+                    let _ = tx.send(Out::Fatal(format!("save session: {error}")));
+                }
+                if tx.send(Out::Done(run.end)).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn always_keys_group_shell_by_program() {
+        let call = |name: &str, args: serde_json::Value| ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            arguments: args,
+        };
+        assert_eq!(
+            always_key(&call(
+                "shell",
+                serde_json::json!({"command": "cargo test -p x"})
+            )),
+            "shell:cargo"
+        );
+        assert_eq!(
+            always_key(&call("edit_file", serde_json::json!({"path": "a"}))),
+            "edit_file"
+        );
+    }
+}

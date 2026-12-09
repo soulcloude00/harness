@@ -176,7 +176,76 @@ pub fn builtin_profiles() -> Vec<ModelProfile> {
         generic_autoregressive(),
         generic_block_diffusion(),
         subq_savant_1_4(),
+        claude_profile(
+            "claude-opus-5-5",
+            "Claude Opus 5.5",
+            ClaudePrice {
+                input: 4.0,
+                cached: 0.20,
+                output: 20.0,
+            },
+            // Thinking cannot be disabled on Opus 5.5; it is billed as output.
+            ReasoningMode::AlwaysOn,
+        ),
+        claude_profile(
+            "claude-sonnet-5-5",
+            "Claude Sonnet 5.5",
+            ClaudePrice {
+                input: 2.0,
+                cached: 0.10,
+                output: 10.0,
+            },
+            ReasoningMode::Optional,
+        ),
     ]
+}
+
+struct ClaudePrice {
+    input: f64,
+    cached: f64,
+    output: f64,
+}
+
+/// Claude models served through the native Messages adapter: 1M window, 128K output, adaptive
+/// reasoning on by default, explicit cache breakpoints. Prices are Anthropic first-party list
+/// prices per 1M tokens (December 2026); the minimum cacheable prefix is model-dependent and is
+/// left unset rather than guessed.
+fn claude_profile(
+    id: &str,
+    name: &str,
+    price: ClaudePrice,
+    reasoning: ReasoningMode,
+) -> ModelProfile {
+    ModelProfile {
+        id: id.into(),
+        display_name: name.into(),
+        context_window: 1_000_000,
+        max_output_tokens: Some(128_000),
+        shared_input_output: false,
+        generation: kinds(&[GenerationKind::Autoregressive]),
+        features: features(&[
+            ModelFeature::FunctionCalling,
+            ModelFeature::ParallelToolCalls,
+            ModelFeature::StructuredOutputs,
+            ModelFeature::FileInput,
+            ModelFeature::ImageInput,
+        ]),
+        reasoning,
+        fixed_temperature: None,
+        cache: CacheProfile {
+            kind: CacheKind::ExplicitBreakpoints,
+            min_prefix_tokens: None,
+            read_multiplier: price.cached / price.input,
+            write_multiplier: 1.25,
+            ttl_secs: Some(300),
+        },
+        pricing: Some(PricingProfile {
+            currency: "USD".into(),
+            input_per_mtok: price.input,
+            cached_input_per_mtok: price.cached,
+            output_per_mtok: price.output,
+        }),
+    }
 }
 
 /// Look up a built-in profile by id.

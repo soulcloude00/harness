@@ -3,3 +3,5 @@
 .DS_Store
 .research-harness-local
 snapshots/
+__pycache__/
+*.pyc

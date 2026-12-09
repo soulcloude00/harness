@@ -1,0 +1,3098 @@
+//! TUI state and behaviour: what each key does, how agent events become transcript blocks, slash
+//! commands, pickers, `@file` mentions, the message queue, and approvals.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use harness_core::{
+    ApprovalDecision, EndReason, EndpointSpec, Event, EventKind, ModelProfile, Protocol,
+    SessionLog, ToolCall, Usage, endpoint_presets, new_id,
+};
+use ratatui::text::Line;
+
+use super::transcript::{Block, Ctx, Notice, ToolBlock, ToolDisplay, ToolState, hidden_summary};
+use super::worker::{Cmd, Decision, Handles, Out};
+use super::{input::Editor, theme::Theme};
+use crate::agent_cli::{ApprovalMode, clip};
+use crate::config;
+
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/help", "Keys and commands"),
+    ("/model", "Pick a model on this endpoint"),
+    (
+        "/endpoint",
+        "Switch endpoint (local, anthropic, openai, demo, …)",
+    ),
+    ("/approve", "Approval mode: ask · auto · never"),
+    (
+        "/harness",
+        "Show or switch the harness (guided, freehand, evolved)",
+    ),
+    (
+        "/improve",
+        "Improve the harness itself: prompts, tools, hooks (init · stop)",
+    ),
+    ("/key", "Store an API key for this endpoint"),
+    ("/copy", "Copy the last reply (or drag to select text)"),
+    ("/clear", "Start a new session"),
+    ("/resume", "Resume a saved session"),
+    ("/cost", "Token usage and cost"),
+    ("/tools", "Tools the agent can call"),
+    ("/diff", "Workspace changes (git)"),
+    ("/expand", "Toggle full tool output (ctrl+o)"),
+    ("/view", "Tool calls: full · compact · hidden (ctrl+t)"),
+    (
+        "/settings",
+        "UI settings: tool display, animations, smooth streaming",
+    ),
+    ("/exit", "Quit"),
+];
+
+/// Largest file attached through an `@mention`.
+const MAX_ATTACH_BYTES: u64 = 200 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Item {
+    pub label: String,
+    pub detail: String,
+    pub value: String,
+    /// Section header this item belongs under (shown when not filtering).
+    pub section: Option<String>,
+    /// Model rows: reasoning effort index into `config::EFFORTS` (`None` = default).
+    pub effort: Option<Option<usize>>,
+    /// Model rows: (input, cached input, output) dollars per million tokens.
+    pub price: Option<(f64, f64, f64)>,
+    pub window: Option<u64>,
+    pub owner: Option<String>,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickerKind {
+    Model,
+    Endpoint,
+    Resume,
+    Settings,
+    Harness,
+}
+
+#[derive(Clone, Debug)]
+pub struct Picker {
+    pub kind: PickerKind,
+    pub title: String,
+    pub items: Vec<Item>,
+    pub filter: String,
+    pub selected: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// The value that is active now, marked with a dot.
+    pub current: Option<String>,
+}
+
+impl Picker {
+    pub fn visible(&self) -> Vec<&Item> {
+        let query = self.filter.to_lowercase();
+        let mut scored: Vec<(i64, &Item)> = self
+            .items
+            .iter()
+            .filter_map(|item| {
+                fuzzy_score(
+                    &query,
+                    &format!("{} {}", item.label, item.detail).to_lowercase(),
+                )
+                .map(|score| (score, item))
+            })
+            .collect();
+        if !query.is_empty() {
+            scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+            // Sections can list a model twice (pinned and by endpoint); show it once.
+            let mut seen = std::collections::BTreeSet::new();
+            scored.retain(|(_, item)| seen.insert(item.value.clone()));
+        }
+        scored.into_iter().map(|(_, item)| item).collect()
+    }
+}
+
+/// Completion popup for `/commands` and `@files`.
+#[derive(Clone, Debug, Default)]
+pub struct Completion {
+    pub items: Vec<Item>,
+    pub selected: usize,
+}
+
+/// Which transcript rows to produce.
+#[derive(Clone, Copy, Debug)]
+enum Rows {
+    /// The bottom `height` rows after `scroll` (what the screen shows).
+    Tail(usize),
+    /// Content rows `from..to`.
+    Range(usize, usize),
+}
+
+/// A mouse selection in transcript content coordinates (row, display column).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: (usize, usize),
+    pub head: (usize, usize),
+    pub dragging: bool,
+}
+
+impl Selection {
+    /// (start, end) in reading order; end is inclusive.
+    pub fn ordered(&self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Role {
+    Normal,
+    /// Rendered as part of a later summary line.
+    Skip,
+    /// Last of a hidden run: draws the summary for these blocks.
+    Summary(Vec<usize>),
+}
+
+/// A background self-improvement search.
+pub struct ImproveJob {
+    pub started: Instant,
+    pub status: String,
+    pub pid: Arc<Mutex<Option<u32>>>,
+    pub store: PathBuf,
+    pub has_test: bool,
+}
+
+pub enum Misc {
+    Models(Result<Vec<Item>, String>),
+    /// A progress line from `/improve`.
+    Improve(String),
+    /// `/improve` finished: exit success or the reason it did not run.
+    ImproveDone(Result<bool, String>),
+    /// Whether the server accepted a reasoning-effort level for a model.
+    EffortProbe {
+        key: String,
+        level: String,
+        /// Ok(true): accepted. Ok(false): could not check (server unreachable). Err: rejected.
+        result: Result<bool, String>,
+    },
+    Files(Vec<String>),
+    /// The serving window the endpoint advertises for a model.
+    Window(String, usize),
+}
+
+pub struct App {
+    pub theme: Theme,
+    pub blocks: Vec<Block>,
+    cache: Vec<Option<Vec<Line<'static>>>>,
+    cache_key: (usize, bool, ToolDisplay),
+    pub expanded: bool,
+    pub editor: Editor,
+    /// Text shown so far for the reply being streamed.
+    pub streaming: String,
+    /// Everything received for that reply; `streaming` catches up smoothly.
+    stream_buf: String,
+    /// Tool calls the model is still writing: index -> (name, argument bytes).
+    pub pending_calls: std::collections::BTreeMap<usize, (String, usize)>,
+    pub tool_display: ToolDisplay,
+    pub animations: bool,
+    pub smooth: bool,
+    pub running: bool,
+    pub run_started: Option<Instant>,
+    pub streamed_chars: usize,
+    pub activity: String,
+    /// Lines scrolled up from the bottom; 0 follows the tail.
+    pub scroll: usize,
+    pub approvals: VecDeque<(ToolCall, Sender<Decision>)>,
+    pub queue: VecDeque<(String, String)>,
+    pub completion: Option<Completion>,
+    dismissed_token: Option<String>,
+    pub picker: Option<Picker>,
+    pub spec: EndpointSpec,
+    pub profile: ModelProfile,
+    pub root: PathBuf,
+    pub session_file: PathBuf,
+    pub usage: Usage,
+    pub context: Option<(usize, usize)>,
+    pub files: Vec<String>,
+    pub hint: Option<(String, Instant)>,
+    pub quit: bool,
+    /// Name of the active harness config.
+    pub harness_name: String,
+    /// A running `/improve` search, if any.
+    pub improve: Option<ImproveJob>,
+    pub agent: crate::agent_cli::AgentArgs,
+    pub selection: Option<Selection>,
+    /// Transcript geometry from the last frame: screen rect, top padding, first content row.
+    pub view_rect: ratatui::layout::Rect,
+    pub view_pad: usize,
+    pub view_start: usize,
+    /// Capture the mouse (wheel scroll and in-app selection) instead of leaving it to the
+    /// terminal. The event loop applies changes.
+    pub mouse_capture: bool,
+    ctrl_c_at: Option<Instant>,
+    handles: Handles,
+    misc_tx: Sender<Misc>,
+    misc_rx: Receiver<Misc>,
+    /// True while replaying a resumed session into blocks.
+    replaying: bool,
+}
+
+impl App {
+    pub fn new(
+        spec: EndpointSpec,
+        profile: ModelProfile,
+        root: PathBuf,
+        session_file: PathBuf,
+        handles: Handles,
+        agent: crate::agent_cli::AgentArgs,
+    ) -> Self {
+        let (misc_tx, misc_rx) = channel();
+        let mut app = Self {
+            theme: Theme::default(),
+            blocks: Vec::new(),
+            cache: Vec::new(),
+            cache_key: (0, false, ToolDisplay::Full),
+            expanded: false,
+            editor: Editor::default(),
+            streaming: String::new(),
+            stream_buf: String::new(),
+            pending_calls: Default::default(),
+            tool_display: ToolDisplay::Full,
+            animations: true,
+            smooth: true,
+            running: false,
+            run_started: None,
+            streamed_chars: 0,
+            activity: String::new(),
+            scroll: 0,
+            approvals: VecDeque::new(),
+            queue: VecDeque::new(),
+            completion: None,
+            dismissed_token: None,
+            picker: None,
+            spec,
+            profile,
+            root,
+            session_file,
+            usage: Usage::default(),
+            context: None,
+            files: Vec::new(),
+            hint: None,
+            quit: false,
+            harness_name: String::from("…"),
+            improve: None,
+            agent,
+            selection: None,
+            view_rect: ratatui::layout::Rect::default(),
+            view_pad: 0,
+            view_start: 0,
+            mouse_capture: true,
+            ctrl_c_at: None,
+            handles,
+            misc_tx,
+            misc_rx,
+            replaying: false,
+        };
+        let ui = config::load().ui;
+        app.tool_display = ui
+            .tools
+            .as_deref()
+            .and_then(ToolDisplay::parse)
+            .unwrap_or(ToolDisplay::Full);
+        app.animations = ui.animations.unwrap_or(true);
+        app.smooth = ui.smooth_streaming.unwrap_or(true);
+        app.mouse_capture = ui.mouse.unwrap_or(true);
+        app.push(app.welcome());
+        app.index_files();
+        app.probe_window();
+        app
+    }
+
+    /// Learn the model's real context window from the endpoint, in the background.
+    fn probe_window(&self) {
+        let spec = self.spec.clone();
+        let tx = self.misc_tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(windows) = model_windows(&spec)
+                && let Some(window) = windows.get(&spec.model)
+            {
+                let _ = tx.send(Misc::Window(spec.model.clone(), *window));
+            }
+        });
+    }
+
+    fn welcome(&self) -> Block {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let workspace = self.root.display().to_string();
+        let workspace = if !home.is_empty() && workspace.starts_with(&home) {
+            format!("~{}", &workspace[home.len()..])
+        } else {
+            workspace
+        };
+        Block::Welcome {
+            lines: vec![
+                ("model".into(), self.spec.model.clone()),
+                (
+                    "endpoint".into(),
+                    format!("{} · {}", self.spec.endpoint, self.spec.base_url),
+                ),
+                ("workspace".into(), workspace),
+                ("harness".into(), self.harness_name.clone()),
+                ("approvals".into(), self.mode().label().into()),
+            ],
+        }
+    }
+
+    pub fn mode(&self) -> ApprovalMode {
+        self.handles
+            .mode
+            .lock()
+            .map(|mode| *mode)
+            .unwrap_or(ApprovalMode::Ask)
+    }
+
+    fn set_mode(&mut self, mode: ApprovalMode) {
+        if let Ok(mut current) = self.handles.mode.lock() {
+            *current = mode;
+        }
+        let mut saved = config::load();
+        saved.approve = Some(mode.label().into());
+        let _ = config::save(&saved);
+        self.notice(Notice::Info, format!("approvals: {}", mode.label()));
+    }
+
+    pub fn push(&mut self, block: Block) {
+        self.blocks.push(block);
+        self.cache.push(None);
+    }
+
+    fn invalidate(&mut self, index: usize) {
+        if let Some(slot) = self.cache.get_mut(index) {
+            *slot = None;
+        }
+    }
+
+    pub fn notice(&mut self, kind: Notice, text: impl Into<String>) {
+        self.push(Block::Notice(kind, text.into()));
+    }
+
+    pub fn flash(&mut self, text: impl Into<String>) {
+        self.hint = Some((text.into(), Instant::now()));
+    }
+
+    // ── rendering support ────────────────────────────────────────────
+
+    /// Rendered lines for the transcript tail: everything needed to fill `height` rows after
+    /// skipping `self.scroll` rows from the bottom. Returns (lines, total height).
+    pub fn transcript_window(
+        &mut self,
+        width: usize,
+        height: usize,
+        spinner: &'static str,
+    ) -> (Vec<Line<'static>>, usize) {
+        let (lines, total, start) = self.transcript_rows(width, spinner, Rows::Tail(height));
+        self.view_start = start;
+        (lines, total)
+    }
+
+    /// Plain text of transcript rows `from..to` (content coordinates), for copying a selection.
+    pub fn transcript_text(&mut self, width: usize, from: usize, to: usize) -> Vec<String> {
+        let (lines, _, _) = self.transcript_rows(width, "·", Rows::Range(from, to));
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn transcript_rows(
+        &mut self,
+        width: usize,
+        spinner: &'static str,
+        rows: Rows,
+    ) -> (Vec<Line<'static>>, usize, usize) {
+        let key = (width, self.expanded, self.tool_display);
+        if self.cache_key != key {
+            self.cache.iter_mut().for_each(|slot| *slot = None);
+            self.cache_key = key;
+        }
+        let now = Instant::now();
+        let theme = self.theme;
+        let ctx = Ctx {
+            theme: &theme,
+            width,
+            expanded: self.expanded,
+            spinner,
+            now,
+            ms: harness_tui::glyphs::now_ms(),
+            animations: self.animations,
+            // Hidden mode still shows live tools, one line each.
+            tools: match self.tool_display {
+                ToolDisplay::Hidden => ToolDisplay::Compact,
+                other => other,
+            },
+        };
+        let roles = self.roles(now);
+        let mut heights = Vec::with_capacity(self.blocks.len());
+        for (index, block) in self.blocks.iter().enumerate() {
+            let h = match &roles[index] {
+                Role::Skip => 0,
+                Role::Summary(_) => 2,
+                Role::Normal if block.animated(now, self.animations) => {
+                    block.render(&ctx).len() + 1
+                }
+                Role::Normal => {
+                    self.cache[index]
+                        .get_or_insert_with(|| block.render(&ctx))
+                        .len()
+                        + 1
+                }
+            };
+            heights.push(h);
+        }
+        let live: Vec<Line<'static>> = if self.streaming.trim().is_empty() {
+            Vec::new()
+        } else {
+            super::transcript::assistant(&self.streaming, &ctx)
+        };
+        let total: usize = heights.iter().sum::<usize>() + live.len();
+        let (start, end) = match rows {
+            Rows::Tail(height) => {
+                let max_scroll = total.saturating_sub(height);
+                self.scroll = self.scroll.min(max_scroll);
+                let end = total - self.scroll;
+                (end.saturating_sub(height), end)
+            }
+            Rows::Range(from, to) => (from.min(total), to.min(total)),
+        };
+        let height = end - start;
+
+        let mut out = Vec::with_capacity(height);
+        let mut row = 0usize;
+        for (index, block) in self.blocks.iter().enumerate() {
+            let h = heights[index];
+            if h == 0 || row + h <= start {
+                row += h;
+                continue;
+            }
+            if row >= end {
+                break;
+            }
+            let owned: Vec<Line<'static>>;
+            let lines: &[Line<'static>] = match &roles[index] {
+                Role::Summary(members) => {
+                    let tools: Vec<&ToolBlock> = members
+                        .iter()
+                        .filter_map(|&i| match &self.blocks[i] {
+                            Block::Tool(tool) => Some(tool),
+                            _ => None,
+                        })
+                        .collect();
+                    owned = vec![hidden_summary(&tools, &ctx)];
+                    &owned
+                }
+                _ if block.animated(now, self.animations) => {
+                    owned = block.render(&ctx);
+                    &owned
+                }
+                _ => self.cache[index].as_deref().unwrap_or_default(),
+            };
+            for line in lines.iter().chain(std::iter::once(&Line::default())) {
+                if row >= start && row < end {
+                    out.push(line.clone());
+                }
+                row += 1;
+            }
+        }
+        for line in live {
+            if row >= start && row < end {
+                out.push(line);
+            }
+            row += 1;
+        }
+        (out, total, start)
+    }
+
+    /// In hidden mode, runs of finished tool calls collapse into one summary line.
+    fn roles(&self, now: Instant) -> Vec<Role> {
+        let mut roles = vec![Role::Normal; self.blocks.len()];
+        if self.tool_display != ToolDisplay::Hidden {
+            return roles;
+        }
+        let mut run: Vec<usize> = Vec::new();
+        let flush = |run: &mut Vec<usize>, roles: &mut Vec<Role>| {
+            if let Some(&last) = run.last() {
+                for &member in &run[..run.len() - 1] {
+                    roles[member] = Role::Skip;
+                }
+                roles[last] = Role::Summary(std::mem::take(run));
+            }
+        };
+        for (index, block) in self.blocks.iter().enumerate() {
+            let settled = matches!(block, Block::Tool(tool) if tool.state != ToolState::Running)
+                && !block.animated(now, self.animations);
+            if settled {
+                run.push(index);
+            } else {
+                flush(&mut run, &mut roles);
+            }
+        }
+        flush(&mut run, &mut roles);
+        roles
+    }
+
+    /// Advance animations by one frame. Returns true while something is moving, so the event
+    /// loop knows to keep drawing at full rate.
+    pub fn tick(&mut self) -> bool {
+        let mut moving = false;
+        if self.streaming.len() < self.stream_buf.len() {
+            let rest = &self.stream_buf[self.streaming.len()..];
+            let backlog = rest.chars().count();
+            // Catch up within ~8 frames, but never crawl slower than a few chars a frame.
+            let step = (backlog / 8).max(3);
+            let take: String = rest.chars().take(step).collect();
+            self.streaming.push_str(&take);
+            moving = true;
+        }
+        let now = Instant::now();
+        moving |= self.running
+            || self.improve.is_some()
+            || !self.approvals.is_empty()
+            || self.hint.is_some()
+            || self
+                .blocks
+                .iter()
+                .rev()
+                .take(12)
+                .any(|block| block.animated(now, self.animations));
+        moving
+    }
+
+    pub fn cost_text(&self) -> String {
+        self.profile
+            .cost(&self.usage)
+            .map_or_else(|| "unpriced".into(), |cost| format!("${:.4}", cost.total))
+    }
+
+    // ── worker traffic ───────────────────────────────────────────────
+
+    /// Drain worker and background messages. Returns true when anything changed.
+    pub fn drain(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(out) = self.handles.out.try_recv() {
+            changed = true;
+            self.on_out(out);
+        }
+        while let Ok(misc) = self.misc_rx.try_recv() {
+            changed = true;
+            match misc {
+                Misc::Files(files) => self.files = files,
+                Misc::Improve(line) => {
+                    if let Some(job) = self.improve.as_mut() {
+                        job.status = line;
+                    }
+                }
+                Misc::ImproveDone(result) => self.finish_improve(result),
+                Misc::EffortProbe { key, level, result } => match result {
+                    Ok(true) => self.flash(format!("{level} effort accepted by {key}")),
+                    Ok(false) => self.flash(format!(
+                        "{level} effort saved; could not check it (server unreachable)"
+                    )),
+                    Err(error) => {
+                        // Revert: never keep a setting the server rejects.
+                        let mut saved = config::load();
+                        if saved.effort.get(&key) == Some(&level) {
+                            saved.effort.remove(&key);
+                            let _ = config::save(&saved);
+                        }
+                        if let Some(picker) = self.picker.as_mut() {
+                            for item in picker.items.iter_mut().filter(|item| item.value == key) {
+                                item.effort = Some(None);
+                            }
+                        }
+                        let supported = harness_core::supported_efforts(&error);
+                        let note = if supported.is_empty() {
+                            clip(&error, 160)
+                        } else {
+                            format!("supports {}", supported.join(", "))
+                        };
+                        self.flash(format!(
+                            "{level} effort not supported ({note}); reset to default"
+                        ));
+                    }
+                },
+                Misc::Window(model, window) => {
+                    // Trust the server over a generic profile's guess.
+                    if model == self.spec.model
+                        && window > 0
+                        && self.profile.context_window != window
+                        && self.profile.id == "generic-autoregressive"
+                    {
+                        self.profile.context_window = window;
+                        let _ = self.handles.cmds.send(Cmd::Configure(
+                            Box::new(self.spec.clone()),
+                            Box::new(self.profile.clone()),
+                        ));
+                    }
+                }
+                Misc::Models(result) => {
+                    if let Some(picker) = self.picker.as_mut()
+                        && picker.kind == PickerKind::Model
+                    {
+                        picker.loading = false;
+                        match result {
+                            Ok(models) => {
+                                let items = model_sections(&self.spec, &models, &config::load());
+                                let current =
+                                    config::harness_key(&self.spec.endpoint, &self.spec.model);
+                                if let Some(picker) = self.picker.as_mut() {
+                                    picker.selected = items
+                                        .iter()
+                                        .position(|item| item.value == current)
+                                        .unwrap_or(0);
+                                    picker.items = items;
+                                    picker.current = Some(current);
+                                }
+                            }
+                            Err(error) => {
+                                // Still offer what we know: current, pinned, and recent models.
+                                let current = model_item(&self.spec.model, None, None, None);
+                                let items = model_sections(&self.spec, &[current], &config::load());
+                                let key =
+                                    config::harness_key(&self.spec.endpoint, &self.spec.model);
+                                if let Some(picker) = self.picker.as_mut() {
+                                    picker.selected = items
+                                        .iter()
+                                        .position(|item| item.value == key)
+                                        .unwrap_or(0);
+                                    picker.items = items;
+                                    picker.error = Some(error);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, at)) = &self.hint
+            && at.elapsed() > Duration::from_secs(4)
+        {
+            self.hint = None;
+            changed = true;
+        }
+        changed
+    }
+
+    fn on_out(&mut self, out: Out) {
+        match out {
+            Out::Delta(text) => {
+                self.streamed_chars += text.chars().count();
+                self.stream_buf.push_str(&text);
+                if !self.smooth {
+                    self.streaming.clone_from(&self.stream_buf);
+                }
+                self.activity = "Responding".into();
+            }
+            Out::ToolDelta { index, name, bytes } => {
+                let entry = self.pending_calls.entry(index).or_default();
+                if let Some(name) = name {
+                    entry.0 = name;
+                }
+                entry.1 += bytes;
+                self.streamed_chars += bytes;
+                self.activity = "Writing a tool call".into();
+            }
+            Out::Event(event) => self.apply_event(&event),
+            Out::Approval { call, reply } => {
+                self.activity = "Waiting for you".into();
+                self.approvals.push_back((call, reply));
+            }
+            Out::Done(end) => self.finish_run(end),
+            Out::Fatal(error) => {
+                self.running = false;
+                self.notice(Notice::Error, error);
+            }
+            Out::Harness(name) => {
+                self.harness_name = name;
+                if matches!(self.blocks.first(), Some(Block::Welcome { .. })) {
+                    self.blocks[0] = self.welcome();
+                    self.invalidate(0);
+                }
+            }
+        }
+    }
+
+    fn finish_run(&mut self, end: EndReason) {
+        self.running = false;
+        self.run_started = None;
+        if !self.stream_buf.trim().is_empty() {
+            let text = std::mem::take(&mut self.stream_buf);
+            self.push(Block::Assistant(text));
+        }
+        self.streaming.clear();
+        self.stream_buf.clear();
+        self.pending_calls.clear();
+        for (_, reply) in self.approvals.drain(..) {
+            let _ = reply.send(Decision::Deny);
+        }
+        for (index, block) in self.blocks.iter_mut().enumerate() {
+            if let Block::Tool(tool) = block
+                && tool.state == ToolState::Running
+            {
+                tool.finish(ToolState::Denied, "not run");
+                if let Some(slot) = self.cache.get_mut(index) {
+                    *slot = None;
+                }
+            }
+        }
+        match end {
+            EndReason::Interrupted => {
+                self.notice(
+                    Notice::Warn,
+                    "Interrupted · tell the agent what to do instead",
+                );
+            }
+            EndReason::MaxTurns => self.notice(
+                Notice::Warn,
+                "Stopped at the turn limit · say \"continue\" to keep going",
+            ),
+            EndReason::BudgetExhausted => self.notice(Notice::Warn, "Stopped at the spend cap"),
+            EndReason::Completed | EndReason::Error => {}
+        }
+        if let Some((display, task)) = self.queue.pop_front() {
+            self.start_run(display, task, false);
+        }
+    }
+
+    /// Fold one session event into the transcript.
+    pub fn apply_event(&mut self, event: &Event) {
+        match &event.kind {
+            EventKind::UserMessage { text } if self.replaying => {
+                self.push(Block::User(strip_attachments(text)));
+            }
+            EventKind::ModelRequest {
+                context_tokens,
+                limit,
+                ..
+            } => {
+                self.context = Some((*context_tokens, *limit));
+                self.activity = "Thinking".into();
+            }
+            EventKind::ModelReply {
+                text,
+                usage,
+                tool_calls,
+                ..
+            } => {
+                self.streaming.clear();
+                self.stream_buf.clear();
+                self.pending_calls.clear();
+                if !text.trim().is_empty() {
+                    self.push(Block::Assistant(text.clone()));
+                }
+                if !self.replaying {
+                    add_usage(&mut self.usage, usage);
+                }
+                for call in tool_calls {
+                    self.push(Block::Tool(ToolBlock::new(
+                        call.id.clone(),
+                        call.name.clone(),
+                        call.arguments.clone(),
+                    )));
+                }
+            }
+            EventKind::ToolCall {
+                call_id,
+                tool,
+                arguments,
+            } => {
+                self.activity = format!(
+                    "Running {}",
+                    super::transcript::tool_title(tool, arguments).0
+                );
+                if self.find_tool(call_id).is_none() {
+                    self.push(Block::Tool(ToolBlock::new(
+                        call_id.clone(),
+                        tool.clone(),
+                        arguments.clone(),
+                    )));
+                }
+            }
+            EventKind::Approval {
+                call_id,
+                decision: ApprovalDecision::Rejected,
+                ..
+            } => {
+                if let Some(index) = self.find_tool(call_id) {
+                    if let Block::Tool(tool) = &mut self.blocks[index] {
+                        tool.state = ToolState::Denied;
+                    }
+                    self.invalidate(index);
+                }
+            }
+            EventKind::ToolResult {
+                call_id,
+                tool,
+                ok,
+                output,
+                ..
+            } => {
+                let index = match self.find_tool(call_id) {
+                    Some(index) => index,
+                    None => {
+                        self.push(Block::Tool(ToolBlock::new(
+                            call_id.clone(),
+                            tool.clone(),
+                            serde_json::Value::Null,
+                        )));
+                        self.blocks.len() - 1
+                    }
+                };
+                if let Block::Tool(block) = &mut self.blocks[index] {
+                    let state = if block.state == ToolState::Denied {
+                        ToolState::Denied
+                    } else if *ok {
+                        ToolState::Ok
+                    } else {
+                        ToolState::Failed
+                    };
+                    block.finish(state, output.clone());
+                }
+                self.invalidate(index);
+                self.activity = "Thinking".into();
+            }
+            EventKind::LoopGuard { tool, repeats, .. } => self.notice(
+                Notice::Warn,
+                format!("loop guard: refused a {repeats}x-repeated {tool} call"),
+            ),
+            EventKind::Compaction {
+                action, reclaims, ..
+            } => self.notice(
+                Notice::Info,
+                format!("context compacted: {action} (~{reclaims} tokens)"),
+            ),
+            EventKind::Error { message } if message != "cancelled" => {
+                self.notice(Notice::Error, clip(message, 600));
+            }
+            _ => {}
+        }
+    }
+
+    fn find_tool(&self, call_id: &str) -> Option<usize> {
+        self.blocks
+            .iter()
+            .rposition(|block| matches!(block, Block::Tool(tool) if tool.call_id == call_id))
+    }
+
+    // ── input ────────────────────────────────────────────────────────
+
+    pub fn on_paste(&mut self, text: &str) {
+        if self.picker.is_some() {
+            if let Some(picker) = self.picker.as_mut() {
+                picker
+                    .filter
+                    .push_str(text.lines().next().unwrap_or_default());
+                picker.selected = 0;
+            }
+            return;
+        }
+        self.editor.insert(text);
+        self.refresh_completion();
+    }
+
+    pub fn on_scroll(&mut self, up: bool, amount: usize) {
+        if up {
+            self.scroll = self.scroll.saturating_add(amount);
+        } else {
+            self.scroll = self.scroll.saturating_sub(amount);
+        }
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.ctrl_c();
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('d') && self.editor.is_empty() {
+            self.quit = true;
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('o') {
+            self.expanded = !self.expanded;
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('t') {
+            self.set_tool_display(self.tool_display.next());
+            return;
+        }
+        if alt && key.code == KeyCode::Char('n') && self.approvals.is_empty() {
+            let pinned = config::load().pinned;
+            let current = config::harness_key(&self.spec.endpoint, &self.spec.model);
+            if let Some(next) = pinned
+                .iter()
+                .position(|key| key == &current)
+                .map(|i| pinned[(i + 1) % pinned.len()].clone())
+                .or_else(|| pinned.first().cloned())
+            {
+                self.choose_model(&next);
+            } else {
+                self.flash("no pinned models yet: /model, then alt+p to pin");
+            }
+            return;
+        }
+
+        // An approval prompt owns the keyboard until answered.
+        if !self.approvals.is_empty() {
+            let decision = match key.code {
+                KeyCode::Char('y') | KeyCode::Char('1') | KeyCode::Enter => Some(Decision::Once),
+                KeyCode::Char('a') | KeyCode::Char('2') => Some(Decision::Always),
+                KeyCode::Char('n') | KeyCode::Char('3') | KeyCode::Esc => Some(Decision::Deny),
+                _ => None,
+            };
+            if let Some(decision) = decision
+                && let Some((call, reply)) = self.approvals.pop_front()
+            {
+                let _ = reply.send(decision);
+                if decision == Decision::Deny {
+                    self.flash(format!("denied {}", call.name));
+                }
+                if self.approvals.is_empty() {
+                    self.activity = "Thinking".into();
+                }
+            }
+            return;
+        }
+
+        if self.picker.is_some() {
+            self.picker_key(key);
+            return;
+        }
+
+        if let Some(completion) = self.completion.as_mut()
+            && !completion.items.is_empty()
+        {
+            match key.code {
+                KeyCode::Up => {
+                    completion.selected = completion
+                        .selected
+                        .checked_sub(1)
+                        .unwrap_or(completion.items.len() - 1);
+                    return;
+                }
+                KeyCode::Down => {
+                    completion.selected = (completion.selected + 1) % completion.items.len();
+                    return;
+                }
+                KeyCode::Tab => {
+                    self.accept_completion(false);
+                    return;
+                }
+                KeyCode::Enter if !shift && !alt => {
+                    self.accept_completion(true);
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.dismissed_token = Some(self.editor.current_token().1);
+                    self.completion = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if key.code == KeyCode::Esc && self.selection.take().is_some() {
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                if self.running {
+                    self.interrupt();
+                } else if self.scroll > 0 {
+                    self.scroll = 0;
+                }
+            }
+            KeyCode::Enter if shift || alt => self.editor.insert("\n"),
+            KeyCode::Char('j') if ctrl => self.editor.insert("\n"),
+            KeyCode::Enter => {
+                let text = self.editor.text();
+                // A trailing backslash continues onto a new line, like a shell.
+                if let Some(stripped) = text.strip_suffix('\\') {
+                    self.editor.set(stripped);
+                    self.editor.insert("\n");
+                } else {
+                    self.submit();
+                }
+            }
+            KeyCode::Up if shift => self.on_scroll(true, 3),
+            KeyCode::Down if shift => self.on_scroll(false, 3),
+            KeyCode::PageUp => self.on_scroll(true, 15),
+            KeyCode::PageDown => self.on_scroll(false, 15),
+            KeyCode::Up => {
+                if self.editor.on_first_line() {
+                    self.editor.history_prev();
+                } else {
+                    self.editor.up();
+                }
+            }
+            KeyCode::Down => {
+                if self.editor.on_last_line() {
+                    self.editor.history_next();
+                } else {
+                    self.editor.down();
+                }
+            }
+            KeyCode::Left if alt || ctrl => self.editor.word_left(),
+            KeyCode::Right if alt || ctrl => self.editor.word_right(),
+            KeyCode::Left => self.editor.left(),
+            KeyCode::Right => self.editor.right(),
+            KeyCode::Home => self.editor.home(),
+            KeyCode::End => self.editor.end(),
+            KeyCode::Backspace if alt || ctrl => self.editor.delete_word(),
+            KeyCode::Backspace => self.editor.backspace(),
+            KeyCode::Delete => self.editor.delete(),
+            KeyCode::Char('a') if ctrl => self.editor.home(),
+            KeyCode::Char('e') if ctrl => self.editor.end(),
+            KeyCode::Char('w') if ctrl => self.editor.delete_word(),
+            KeyCode::Char('u') if ctrl => self.editor.delete_to_line_start(),
+            KeyCode::Char('k') if ctrl => self.editor.delete_to_line_end(),
+            KeyCode::Char('b') if alt => self.editor.word_left(),
+            KeyCode::Char('f') if alt => self.editor.word_right(),
+            KeyCode::Char(ch) if !ctrl => {
+                self.editor.insert(&ch.to_string());
+            }
+            _ => {}
+        }
+        self.refresh_completion();
+    }
+
+    fn ctrl_c(&mut self) {
+        if self.picker.take().is_some() {
+            return;
+        }
+        if self.running {
+            self.interrupt();
+            return;
+        }
+        if !self.editor.is_empty() {
+            self.editor.clear();
+            self.completion = None;
+            return;
+        }
+        if self
+            .ctrl_c_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(1500))
+        {
+            self.quit = true;
+        } else {
+            self.ctrl_c_at = Some(Instant::now());
+            self.flash("press ctrl+c again to exit");
+        }
+    }
+
+    pub fn interrupt(&mut self) {
+        self.handles.cancel.cancel();
+        for (_, reply) in self.approvals.drain(..) {
+            let _ = reply.send(Decision::Deny);
+        }
+        self.queue.clear();
+        self.activity = "Interrupting".into();
+    }
+
+    fn submit(&mut self) {
+        let text = self.editor.text();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.editor.remember(trimmed);
+        self.editor.clear();
+        self.completion = None;
+        self.scroll = 0;
+        if let Some(command) = trimmed.strip_prefix('/') {
+            self.command(command.trim());
+            return;
+        }
+        let task = expand_mentions(trimmed, &self.root);
+        if self.running {
+            self.push(Block::User(trimmed.to_string()));
+            self.queue.push_back((trimmed.to_string(), task));
+            self.flash("queued · sends when the agent finishes");
+        } else {
+            self.start_run(trimmed.to_string(), task, true);
+        }
+    }
+
+    fn start_run(&mut self, display: String, task: String, show: bool) {
+        if show {
+            self.push(Block::User(display));
+        }
+        self.running = true;
+        self.run_started = Some(Instant::now());
+        self.streamed_chars = 0;
+        self.activity = "Thinking".into();
+        if self.handles.cmds.send(Cmd::Prompt(task)).is_err() {
+            self.running = false;
+            self.notice(Notice::Error, "the agent thread has stopped");
+        }
+    }
+
+    // ── mouse selection ──────────────────────────────────────────────
+
+    /// Map a screen cell to transcript content coordinates, clamped to the transcript area.
+    fn content_point(&self, column: u16, row: u16) -> (usize, usize) {
+        let rect = self.view_rect;
+        let y = row.clamp(rect.y, rect.bottom().saturating_sub(1)) - rect.y;
+        let x = column.clamp(rect.x, rect.right().saturating_sub(1)) - rect.x;
+        let content_row = (y as usize).saturating_sub(self.view_pad) + self.view_start;
+        (content_row, x as usize)
+    }
+
+    pub fn on_mouse(&mut self, event: crossterm::event::MouseEvent) {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let rect = self.view_rect;
+        let inside = event.row >= rect.y
+            && event.row < rect.bottom()
+            && event.column >= rect.x
+            && event.column < rect.right();
+        match event.kind {
+            MouseEventKind::ScrollUp => self.on_scroll(true, 3),
+            MouseEventKind::ScrollDown => self.on_scroll(false, 3),
+            MouseEventKind::Down(MouseButton::Left) if inside => {
+                let point = self.content_point(event.column, event.row);
+                self.selection = Some(Selection {
+                    anchor: point,
+                    head: point,
+                    dragging: true,
+                });
+            }
+            MouseEventKind::Down(_) => self.selection = None,
+            MouseEventKind::Drag(MouseButton::Left) => {
+                // Dragging past an edge scrolls, so selections can span more than a screen.
+                if event.row < rect.y {
+                    self.on_scroll(true, 1);
+                } else if event.row >= rect.bottom() {
+                    self.on_scroll(false, 1);
+                }
+                let point = self.content_point(event.column, event.row);
+                if let Some(selection) = self.selection.as_mut() {
+                    selection.head = point;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let Some(mut selection) = self.selection else {
+                    return;
+                };
+                selection.dragging = false;
+                if selection.anchor == selection.head {
+                    // A plain click clears instead of selecting one cell.
+                    self.selection = None;
+                    return;
+                }
+                self.selection = Some(selection);
+                self.copy_selection();
+            }
+            _ => {}
+        }
+    }
+
+    /// Copy the selected text (by display column, trailing spaces trimmed).
+    pub fn copy_selection(&mut self) {
+        let Some(selection) = self.selection else {
+            return;
+        };
+        let ((r0, c0), (r1, c1)) = selection.ordered();
+        let rows = self.transcript_text(self.view_rect.width as usize, r0, r1 + 1);
+        let last = rows.len().saturating_sub(1);
+        let text = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let from = if index == 0 { c0 } else { 0 };
+                let to = if index == last { c1 + 1 } else { usize::MAX };
+                columns(row, from, to).trim_end().to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.trim().is_empty() {
+            return;
+        }
+        match copy_to_clipboard(&text) {
+            Ok(via) => self.flash(format!(
+                "copied {} chars via {via} · esc clears",
+                text.chars().count()
+            )),
+            Err(error) => self.flash(format!("copy failed: {error}")),
+        }
+    }
+
+    // ── completion ───────────────────────────────────────────────────
+
+    fn refresh_completion(&mut self) {
+        let (start, token) = self.editor.current_token();
+        if self.dismissed_token.as_deref() == Some(token.as_str()) {
+            return;
+        }
+        self.dismissed_token = None;
+        let items: Vec<Item> = if start == 0 && token.starts_with('/') && !token.contains(' ') {
+            let query = token.to_lowercase();
+            COMMANDS
+                .iter()
+                .filter(|(name, _)| name.starts_with(&query))
+                .map(|(name, detail)| Item {
+                    label: (*name).to_string(),
+                    detail: (*detail).to_string(),
+                    value: format!("{name} "),
+                    ..Default::default()
+                })
+                .collect()
+        } else if let Some(query) = token.strip_prefix('@') {
+            let query = query.to_lowercase();
+            let mut scored: Vec<(i64, &String)> = self
+                .files
+                .iter()
+                .filter_map(|file| fuzzy_score(&query, &file.to_lowercase()).map(|s| (s, file)))
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
+            scored
+                .into_iter()
+                .take(8)
+                .map(|(_, file)| Item {
+                    label: file.clone(),
+                    detail: String::new(),
+                    value: format!("@{file} "),
+                    ..Default::default()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.completion = (!items.is_empty()).then_some(Completion { items, selected: 0 });
+    }
+
+    fn accept_completion(&mut self, submit_commands: bool) {
+        let Some(completion) = self.completion.take() else {
+            return;
+        };
+        let Some(item) = completion.items.get(completion.selected) else {
+            return;
+        };
+        let is_command = item.value.starts_with('/');
+        self.editor.replace_token(&item.value);
+        // Enter on a command runs it; commands that need an argument open a picker instead.
+        if is_command && submit_commands {
+            self.submit();
+        }
+    }
+
+    // ── commands ─────────────────────────────────────────────────────
+
+    pub fn command(&mut self, line: &str) {
+        let (name, arg) = line
+            .split_once(char::is_whitespace)
+            .map_or((line, ""), |(n, a)| (n, a.trim()));
+        match name {
+            "help" | "?" => self.push(Block::Output(help_text())),
+            "exit" | "quit" | "q" => self.quit = true,
+            "expand" => self.expanded = !self.expanded,
+            "settings" | "config" => self.open_settings(),
+            "copy" => {
+                let last = self.blocks.iter().rev().find_map(|block| match block {
+                    Block::Assistant(text) => Some(text.clone()),
+                    _ => None,
+                });
+                match last {
+                    Some(text) => match copy_to_clipboard(&text) {
+                        Ok(via) => self.flash(format!(
+                            "copied the last reply ({} chars) via {via}",
+                            text.chars().count()
+                        )),
+                        Err(error) => self.notice(Notice::Error, error),
+                    },
+                    None => self.flash("no reply to copy yet"),
+                }
+            }
+            "view" => match ToolDisplay::parse(arg) {
+                Some(mode) => self.set_tool_display(mode),
+                None => self.set_tool_display(self.tool_display.next()),
+            },
+            "clear" | "new" => self.new_session(),
+            "cost" | "usage" => {
+                let (ctx_tokens, limit) = self.context.unwrap_or((0, 0));
+                self.push(Block::Output(format!(
+                    "**usage** · input {} · cached {} · output {} · cost {}\n\ncontext: last \
+                     request {} of {} tokens",
+                    self.usage.input_tokens,
+                    self.usage.cache_read_tokens,
+                    self.usage.output_tokens,
+                    self.cost_text(),
+                    ctx_tokens,
+                    limit
+                )));
+            }
+            "approve" | "approvals" => match arg {
+                "ask" => self.set_mode(ApprovalMode::Ask),
+                "auto" => self.set_mode(ApprovalMode::Auto),
+                "never" => self.set_mode(ApprovalMode::Never),
+                _ => self.notice(
+                    Notice::Info,
+                    format!(
+                        "approvals: {} · use /approve ask|auto|never",
+                        self.mode().label()
+                    ),
+                ),
+            },
+            "tools" => {
+                let text = std::process::Command::new(std::env::current_exe().unwrap_or_default())
+                    .args(["tools", "-C"])
+                    .arg(&self.root)
+                    .output()
+                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                    .unwrap_or_default();
+                self.push(Block::Output(format!("```\n{}\n```", text.trim_end())));
+            }
+            "diff" => {
+                let run = |args: &[&str]| {
+                    std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&self.root)
+                        .args(args)
+                        .output()
+                        .map(|out| {
+                            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                            if text.trim().is_empty() {
+                                String::from_utf8_lossy(&out.stderr).into_owned()
+                            } else {
+                                text
+                            }
+                        })
+                        .unwrap_or_else(|e| e.to_string())
+                };
+                let status = run(&["status", "--short"]);
+                let stat = run(&["diff", "--stat"]);
+                let body = format!("{}\n{}", status.trim_end(), stat.trim_end());
+                self.push(Block::Output(if body.trim().is_empty() {
+                    "no changes".into()
+                } else {
+                    format!("```\n{}\n```", body.trim())
+                }));
+            }
+            "model" | "models" => {
+                if arg.is_empty() {
+                    self.open_model_picker();
+                } else {
+                    self.set_model(arg.to_string());
+                }
+            }
+            "endpoint" | "provider" => {
+                let mut parts = arg.split_whitespace();
+                match (parts.next(), parts.next()) {
+                    (None, _) => self.open_endpoint_picker(),
+                    (Some(name), url) => self.set_endpoint_url(name, url),
+                }
+            }
+            "resume" | "sessions" => self.open_resume_picker(),
+            "harness" => match arg {
+                "" => self.open_harness_picker(),
+                "reset" | "default" => self.set_harness(None),
+                other => self.set_harness(Some(other.to_string())),
+            },
+            "improve" | "evolve" => match arg {
+                "stop" | "cancel" => self.stop_improve(),
+                "init" => self.improve_init(),
+                "" => self.start_improve(2),
+                n => match n.parse::<usize>() {
+                    Ok(iterations) if (1..=20).contains(&iterations) => {
+                        self.start_improve(iterations);
+                    }
+                    _ => self.notice(
+                        Notice::Warn,
+                        "usage: /improve [iterations 1-20] | /improve stop",
+                    ),
+                },
+            },
+            "key" | "login" => self.set_key(arg),
+            other => self.notice(
+                Notice::Warn,
+                format!("unknown command /{other} · /help lists commands"),
+            ),
+        }
+    }
+
+    fn new_session(&mut self) {
+        if self.running {
+            self.flash("interrupt the agent first (esc)");
+            return;
+        }
+        self.session_file = new_session_file(&self.root);
+        let _ = self.handles.cmds.send(Cmd::Reset(
+            Box::new(SessionLog::new()),
+            self.session_file.clone(),
+        ));
+        self.blocks.clear();
+        self.cache.clear();
+        self.usage = Usage::default();
+        self.context = None;
+        self.scroll = 0;
+        self.push(self.welcome());
+    }
+
+    fn reconfigure(&mut self, spec: EndpointSpec) {
+        let profile = spec.profile(None).unwrap_or_else(|_| self.profile.clone());
+        self.spec = spec;
+        self.profile = profile;
+        let _ = self.handles.cmds.send(Cmd::Configure(
+            Box::new(self.spec.clone()),
+            Box::new(self.profile.clone()),
+        ));
+        let mut saved = config::load();
+        if saved.endpoint.as_deref() != Some(self.spec.endpoint.as_str()) {
+            saved.base_url = None;
+        }
+        saved.endpoint = Some(self.spec.endpoint.clone());
+        saved.model = Some(self.spec.model.clone());
+        saved.touch_recent(&config::harness_key(&self.spec.endpoint, &self.spec.model));
+        let preset_url = endpoint_presets()
+            .into_iter()
+            .find(|preset| preset.name == self.spec.endpoint)
+            .map(|preset| preset.base_url.to_string());
+        if preset_url.as_deref() != Some(self.spec.base_url.as_str()) {
+            saved.base_url = Some(self.spec.base_url.clone());
+        }
+        let _ = config::save(&saved);
+    }
+
+    /// Switch to `endpoint/model` (or a bare model id on the current endpoint).
+    fn choose_model(&mut self, value: &str) {
+        match value.split_once('/') {
+            Some((endpoint, model))
+                if endpoint != self.spec.endpoint
+                    && endpoint_presets().iter().any(|p| p.name == endpoint) =>
+            {
+                self.set_endpoint(endpoint);
+                if self.spec.endpoint == endpoint {
+                    self.set_model(model.to_string());
+                }
+            }
+            Some((endpoint, model)) if endpoint == self.spec.endpoint => {
+                self.set_model(model.to_string());
+            }
+            _ => self.set_model(value.to_string()),
+        }
+    }
+
+    fn set_model(&mut self, model: String) {
+        if self.running {
+            self.flash("interrupt the agent first (esc)");
+            return;
+        }
+        let mut spec = self.spec.clone();
+        spec.model = model;
+        self.reconfigure(spec);
+        self.probe_window();
+        self.notice(
+            Notice::Info,
+            format!("model: {} ({})", self.spec.model, self.spec.endpoint),
+        );
+    }
+
+    fn set_endpoint_url(&mut self, name: &str, url: Option<&str>) {
+        self.set_endpoint(name);
+        if let Some(url) = url
+            && self.spec.endpoint == name
+        {
+            let mut spec = self.spec.clone();
+            spec.base_url = url.trim_end_matches('/').to_string();
+            self.reconfigure(spec);
+            self.notice(Notice::Info, format!("{name} → {}", self.spec.base_url));
+        }
+    }
+
+    fn set_key(&mut self, key: &str) {
+        let key = key.trim();
+        if key.is_empty() {
+            self.notice(
+                Notice::Info,
+                "usage: /key YOUR_API_KEY (stored for this endpoint, 0600)",
+            );
+            return;
+        }
+        let mut saved = config::load();
+        saved
+            .keys
+            .insert(self.spec.endpoint.clone(), key.to_string());
+        if let Err(error) = config::save(&saved) {
+            self.notice(Notice::Error, error);
+            return;
+        }
+        let mut spec = self.spec.clone();
+        spec.api_key = Some(key.to_string());
+        self.reconfigure(spec);
+        // Keep the key out of history and the transcript.
+        self.editor.forget_last();
+        self.notice(
+            Notice::Info,
+            format!("key stored for {} (redacted)", self.spec.endpoint),
+        );
+    }
+
+    fn current_harness(&self) -> crate::agent_cli::AgentArgs {
+        self.agent.clone()
+    }
+
+    fn set_harness(&mut self, choice: Option<String>) {
+        if self.running {
+            self.flash("interrupt the agent first (esc)");
+            return;
+        }
+        if let Some(spec) = &choice
+            && let Err(error) = harness_core::HarnessConfig::load(spec)
+        {
+            self.notice(Notice::Error, error);
+            return;
+        }
+        let key = config::harness_key(&self.spec.endpoint, &self.spec.model);
+        let mut saved = config::load();
+        match &choice {
+            Some(spec) => {
+                saved.harness.insert(key, spec.clone());
+            }
+            None => {
+                saved.harness.remove(&key);
+            }
+        }
+        let _ = config::save(&saved);
+        // A command-line --harness no longer pins this session.
+        self.agent.harness = None;
+        let _ = self.handles.cmds.send(Cmd::Harness(None));
+        self.notice(
+            Notice::Info,
+            format!(
+                "harness for {}: {}",
+                self.spec.model,
+                choice.as_deref().unwrap_or("default (guided)")
+            ),
+        );
+    }
+
+    fn open_harness_picker(&mut self) {
+        let mut items = vec![
+            Item {
+                label: "guided".into(),
+                detail: "typed tools, prescriptive prompt · best for most models".into(),
+                value: "guided".into(),
+                ..Default::default()
+            },
+            Item {
+                label: "freehand".into(),
+                detail: "one bash tool, meter, self-managed context · frontier models".into(),
+                value: "freehand".into(),
+                ..Default::default()
+            },
+        ];
+        let store = config::evolve_store(&self.spec.endpoint, &self.spec.model);
+        for info in crate::evolve::candidates(&store) {
+            items.push(Item {
+                label: info.label(),
+                detail: clip(&info.config.notes.replace('\n', " "), 80),
+                value: info.config_path.display().to_string(),
+                ..Default::default()
+            });
+        }
+        items.push(Item {
+            label: "reset".into(),
+            detail: "back to this model's default".into(),
+            value: "reset".into(),
+            ..Default::default()
+        });
+        let current = self.harness_name.clone();
+        let selected = items
+            .iter()
+            .position(|item| item.label == current || item.label.contains(&format!(" {current} ")))
+            .unwrap_or(0);
+        self.picker = Some(Picker {
+            kind: PickerKind::Harness,
+            title: format!("Harness for {}", self.spec.model),
+            items,
+            filter: String::new(),
+            selected,
+            loading: false,
+            error: None,
+            current: Some(self.current_harness().harness_spec(&self.spec)),
+        });
+    }
+
+    /// Start a background harness search for the current model (Meta-Harness RSI).
+    fn start_improve(&mut self, iterations: usize) {
+        if self.improve.is_some() {
+            self.flash("an improvement run is already going (/improve stop)");
+            return;
+        }
+        let store = config::evolve_store(&self.spec.endpoint, &self.spec.model);
+        if let Err(error) = std::fs::create_dir_all(&store) {
+            self.notice(
+                Notice::Error,
+                format!("create {}: {error}", store.display()),
+            );
+            return;
+        }
+        let project_suite = self.root.join(".arh").join("suite.jsonl");
+        if !project_suite.exists() && !on_path("python3") {
+            self.notice(
+                Notice::Warn,
+                "the bundled task suite needs python3, which is not on PATH. Run /improve init \
+                 to create a suite for this project with checks that fit your toolchain.",
+            );
+            return;
+        }
+        let (suite, suite_label) = if project_suite.exists() {
+            (project_suite.clone(), project_suite.display().to_string())
+        } else {
+            let bundled = store.join("bundled-suite.jsonl");
+            if let Err(error) = std::fs::write(&bundled, crate::evolve::BUNDLED_SUITE) {
+                self.notice(Notice::Error, error.to_string());
+                return;
+            }
+            (bundled, "the bundled coding suite".to_string())
+        };
+        let has_test = std::fs::read_to_string(&suite)
+            .map(|text| text.contains("\"split\": \"test\"") || text.contains("\"split\":\"test\""))
+            .unwrap_or(false);
+        let mut args: Vec<String> = vec![
+            "evolve".into(),
+            "--store".into(),
+            store.display().to_string(),
+            "--suite".into(),
+            suite.display().to_string(),
+            "--iterations".into(),
+            iterations.to_string(),
+            "--candidates".into(),
+            "2".into(),
+            "--runs".into(),
+            "2".into(),
+            "--jobs".into(),
+            "4".into(),
+            "--max-turns".into(),
+            "30".into(),
+            "--endpoint".into(),
+            self.spec.endpoint.clone(),
+            "--model".into(),
+            self.spec.model.clone(),
+            "--base-url".into(),
+            self.spec.base_url.clone(),
+        ];
+        // Seed with both presets and whatever this model runs today.
+        let current = self.current_harness().harness_spec(&self.spec);
+        args.push("--incumbent".into());
+        args.push(current.clone());
+        let mut seeds = vec!["guided".to_string(), "freehand".to_string()];
+        if !seeds.contains(&current) {
+            seeds.push(current);
+        }
+        for seed in seeds {
+            args.push("--seed".into());
+            args.push(seed);
+        }
+        let pid = Arc::new(Mutex::new(None));
+        let tx = self.misc_tx.clone();
+        let job_pid = Arc::clone(&pid);
+        std::thread::spawn(move || {
+            let result = run_improve(&args, &job_pid, &tx);
+            let _ = tx.send(Misc::ImproveDone(result));
+        });
+        self.improve = Some(ImproveJob {
+            started: Instant::now(),
+            status: "starting".into(),
+            pid,
+            store,
+            has_test,
+        });
+        self.push(Block::Output(format!(
+            "**Improving the harness** for `{}` on {suite_label}: {iterations} round(s) of \
+             proposals, each scored by running real tasks. You can keep working; the result \
+             is adopted only if it is at least as reliable, clearly better, and holds up on \
+             held-out tasks. `/improve stop` cancels.",
+            self.spec.model
+        )));
+    }
+
+    fn stop_improve(&mut self) {
+        let Some(job) = &self.improve else {
+            self.notice(Notice::Info, "no improvement run is active");
+            return;
+        };
+        if let Ok(pid) = job.pid.lock()
+            && let Some(pid) = *pid
+        {
+            let _ = std::process::Command::new("kill")
+                .arg(pid.to_string())
+                .status();
+        }
+        self.flash("stopping the improvement run");
+    }
+
+    fn finish_improve(&mut self, result: Result<bool, String>) {
+        let Some(job) = self.improve.take() else {
+            return;
+        };
+        let minutes = job.started.elapsed().as_secs() / 60;
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                self.notice(Notice::Warn, "the improvement run stopped before finishing");
+                return;
+            }
+            Err(error) => {
+                self.notice(Notice::Error, format!("improvement run failed: {error}"));
+                return;
+            }
+        }
+        let frontier = std::fs::read_to_string(job.store.join("frontier.md")).unwrap_or_default();
+        let infos = crate::evolve::candidates(&job.store);
+        let current = self
+            .current_harness()
+            .harness_config(&self.spec)
+            .unwrap_or_default();
+        let verdict = crate::evolve::choose_adoption(&infos, &current, job.has_test);
+        let mut text = format!("**Harness search finished** ({minutes} min)\n\n{frontier}\n");
+        match verdict {
+            Ok(adoption) => match self.adopt(&adoption) {
+                Ok(path) => {
+                    text.push_str(&format!(
+                        "**Adopted {}** for `{}`. {}\n\nSaved to `{}`; new turns use it now. \
+                         `/harness` switches back any time.",
+                        adoption.name,
+                        self.spec.model,
+                        adoption.summary,
+                        path.display()
+                    ));
+                }
+                Err(error) => text.push_str(&format!("Could not adopt {}: {error}", adoption.id)),
+            },
+            Err(reason) => text.push_str(&format!("Kept the current harness: {reason}.")),
+        }
+        self.push(Block::Output(text));
+    }
+
+    /// Copy the winning harness folder (config plus scripts) to a stable place and make it this
+    /// model's harness.
+    fn adopt(&mut self, adoption: &crate::evolve::Adoption) -> Result<PathBuf, String> {
+        let slug: String = config::harness_key(&self.spec.endpoint, &self.spec.model)
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let target = config::harness_dir().join(&slug);
+        let staging = config::harness_dir().join(format!(".{slug}.new"));
+        let _ = std::fs::remove_dir_all(&staging);
+        copy_tree(&adoption.config_path, &staging)?;
+        // Check the copy loads before it replaces anything, so a broken harness never goes live.
+        harness_core::HarnessConfig::load(&staging.display().to_string())?;
+        let _ = std::fs::remove_dir_all(&target);
+        std::fs::rename(&staging, &target).map_err(|e| e.to_string())?;
+        let mut saved = config::load();
+        saved.harness.insert(
+            config::harness_key(&self.spec.endpoint, &self.spec.model),
+            target.display().to_string(),
+        );
+        config::save(&saved)?;
+        self.agent.harness = None;
+        let _ = self.handles.cmds.send(Cmd::Harness(None));
+        Ok(target)
+    }
+
+    /// Write a starter task suite for this project.
+    fn improve_init(&mut self) {
+        let path = self.root.join(".arh").join("suite.jsonl");
+        if path.exists() {
+            self.notice(
+                Notice::Info,
+                format!("{} already exists; /improve uses it", path.display()),
+            );
+            return;
+        }
+        if let Some(parent) = path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            self.notice(Notice::Error, error.to_string());
+            return;
+        }
+        match std::fs::write(&path, STARTER_SUITE) {
+            Ok(()) => self.push(Block::Output(format!(
+                "Wrote `{}`. Each line is a task: a `prompt`, starting `files`, and a `check` \
+                 shell command that exits 0 on success. Replace the examples with real tasks \
+                 from this project (bugs you fixed, features you added), mark a few as \
+                 `\"split\": \"test\"` to hold them out, then run `/improve`.",
+                path.display()
+            ))),
+            Err(error) => self.notice(Notice::Error, error.to_string()),
+        }
+    }
+
+    fn set_endpoint(&mut self, name: &str) {
+        if self.running {
+            self.flash("interrupt the agent first (esc)");
+            return;
+        }
+        let saved = config::load();
+        let model = (saved.endpoint.as_deref() == Some(name))
+            .then(|| saved.model.clone())
+            .flatten();
+        let base_url = (saved.endpoint.as_deref() == Some(name))
+            .then(|| saved.base_url.clone())
+            .flatten();
+        let preset = endpoint_presets().into_iter().find(|p| p.name == name);
+        let Some(preset) = preset else {
+            self.notice(Notice::Warn, format!("unknown endpoint `{name}`"));
+            return;
+        };
+        // Endpoints without a default model get one picked interactively.
+        let model = model
+            .or_else(|| preset.default_model.map(str::to_string))
+            .unwrap_or_else(|| "?".to_string());
+        match EndpointSpec::resolve(name, Some(&model), base_url.as_deref(), None, false) {
+            Ok(mut spec) => {
+                spec.api_key = saved.key_for(name);
+                if let Some(warning) = spec.missing_key() {
+                    self.notice(Notice::Warn, warning);
+                }
+                self.reconfigure(spec);
+                if model == "?" {
+                    self.open_model_picker();
+                } else {
+                    self.notice(Notice::Info, format!("endpoint: {} · model: {model}", name));
+                }
+            }
+            Err(error) => self.notice(Notice::Error, error),
+        }
+    }
+
+    fn set_tool_display(&mut self, mode: ToolDisplay) {
+        self.tool_display = mode;
+        self.save_ui();
+        self.flash(format!("tool calls: {}", mode.label()));
+    }
+
+    fn save_ui(&self) {
+        let mut saved = config::load();
+        saved.ui.tools = Some(self.tool_display.label().into());
+        saved.ui.animations = Some(self.animations);
+        saved.ui.smooth_streaming = Some(self.smooth);
+        saved.ui.mouse = Some(self.mouse_capture);
+        let _ = config::save(&saved);
+    }
+
+    fn open_settings(&mut self) {
+        let on = |flag: bool| if flag { "on" } else { "off" };
+        let items = vec![
+            Item {
+                label: format!("Tool calls: {}", self.tool_display.label()),
+                detail: "full cards · one line each · collapsed (ctrl+t)".into(),
+                value: "tools".into(),
+                ..Default::default()
+            },
+            Item {
+                label: format!("Animations: {}", on(self.animations)),
+                detail: "spinners, shimmer, completion flash".into(),
+                value: "animations".into(),
+                ..Default::default()
+            },
+            Item {
+                label: format!("Smooth streaming: {}", on(self.smooth)),
+                detail: "reveal text at a steady pace".into(),
+                value: "smooth".into(),
+                ..Default::default()
+            },
+            Item {
+                label: format!(
+                    "Mouse: {}",
+                    if self.mouse_capture {
+                        "arh (scroll + select to copy)"
+                    } else {
+                        "terminal"
+                    }
+                ),
+                detail: "terminal mode keeps native selection; scroll with pgup/pgdn".into(),
+                value: "mouse".into(),
+                ..Default::default()
+            },
+            Item {
+                label: format!(
+                    "Share key with sub-calls: {}",
+                    on(config::load().share_key_with_subcalls)
+                ),
+                detail: "lets `arh -p` sub-agents use your key (visible to the agent's shell)"
+                    .into(),
+                value: "share_key".into(),
+                ..Default::default()
+            },
+            Item {
+                label: format!("Approvals: {}", self.mode().label()),
+                detail: "ask · auto · never".into(),
+                value: "approve".into(),
+                ..Default::default()
+            },
+            Item {
+                label: format!("Expanded tool output: {}", on(self.expanded)),
+                detail: "this session (ctrl+o)".into(),
+                value: "expand".into(),
+                ..Default::default()
+            },
+        ];
+        self.picker = Some(Picker {
+            kind: PickerKind::Settings,
+            title: "Settings · enter to change".into(),
+            items,
+            filter: String::new(),
+            selected: 0,
+            loading: false,
+            error: None,
+            current: None,
+        });
+    }
+
+    fn toggle_setting(&mut self, key: &str) {
+        match key {
+            "tools" => self.tool_display = self.tool_display.next(),
+            "animations" => self.animations = !self.animations,
+            "smooth" => {
+                self.smooth = !self.smooth;
+                if !self.smooth {
+                    self.streaming.clone_from(&self.stream_buf);
+                }
+            }
+            "approve" => {
+                let next = match self.mode() {
+                    ApprovalMode::Ask => ApprovalMode::Auto,
+                    ApprovalMode::Auto => ApprovalMode::Never,
+                    ApprovalMode::Never => ApprovalMode::Ask,
+                };
+                if let Ok(mut current) = self.handles.mode.lock() {
+                    *current = next;
+                }
+                let mut saved = config::load();
+                saved.approve = Some(next.label().into());
+                let _ = config::save(&saved);
+            }
+            "expand" => self.expanded = !self.expanded,
+            "mouse" => {
+                self.mouse_capture = !self.mouse_capture;
+                self.selection = None;
+            }
+            "share_key" => {
+                let mut saved = config::load();
+                saved.share_key_with_subcalls = !saved.share_key_with_subcalls;
+                let _ = config::save(&saved);
+                self.flash("applies to new sessions and after /harness changes");
+            }
+            _ => {}
+        }
+        self.save_ui();
+    }
+
+    fn open_endpoint_picker(&mut self) {
+        let items = endpoint_presets()
+            .into_iter()
+            .map(|preset| Item {
+                label: preset.name.to_string(),
+                detail: format!("{} · {}", preset.protocol.label(), preset.base_url),
+                value: preset.name.to_string(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let selected = items
+            .iter()
+            .position(|item| item.value == self.spec.endpoint)
+            .unwrap_or(0);
+        self.picker = Some(Picker {
+            kind: PickerKind::Endpoint,
+            title: "Endpoints".into(),
+            items,
+            filter: String::new(),
+            selected,
+            loading: false,
+            error: None,
+            current: Some(self.spec.endpoint.clone()),
+        });
+    }
+
+    fn open_model_picker(&mut self) {
+        self.picker = Some(Picker {
+            kind: PickerKind::Model,
+            title: format!("Models · {}", self.spec.endpoint),
+            items: Vec::new(),
+            filter: String::new(),
+            selected: 0,
+            loading: true,
+            error: None,
+            current: Some(config::harness_key(&self.spec.endpoint, &self.spec.model)),
+        });
+        let spec = self.spec.clone();
+        let tx = self.misc_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Misc::Models(list_models(&spec)));
+        });
+    }
+
+    fn open_resume_picker(&mut self) {
+        let items = recent_sessions(&self.root, 40);
+        self.picker = Some(Picker {
+            kind: PickerKind::Resume,
+            title: "Resume a session".into(),
+            error: items
+                .is_empty()
+                .then(|| "no saved sessions yet".to_string()),
+            items,
+            filter: String::new(),
+            selected: 0,
+            loading: false,
+            current: Some(self.session_file.display().to_string()),
+        });
+    }
+
+    fn picker_key(&mut self, key: KeyEvent) {
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        let count = picker.visible().len();
+        match key.code {
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Tab if picker.kind == PickerKind::Model => self.open_endpoint_picker(),
+            KeyCode::Left | KeyCode::Right if picker.kind == PickerKind::Model => {
+                let up = key.code == KeyCode::Right;
+                let visible = picker.visible();
+                let Some(value) = visible.get(picker.selected).map(|item| item.value.clone())
+                else {
+                    return;
+                };
+                let mut saved = config::load();
+                let level = saved
+                    .effort
+                    .get(&value)
+                    .and_then(|e| config::EFFORTS.iter().position(|x| x == e));
+                // default <-> low <-> ... <-> max
+                let next = match (level, up) {
+                    (None, true) => Some(0),
+                    (None, false) => None,
+                    (Some(i), true) => Some((i + 1).min(config::EFFORTS.len() - 1)),
+                    (Some(0), false) => None,
+                    (Some(i), false) => Some(i - 1),
+                };
+                match next {
+                    Some(i) => {
+                        saved
+                            .effort
+                            .insert(value.clone(), config::EFFORTS[i].to_string());
+                    }
+                    None => {
+                        saved.effort.remove(&value);
+                    }
+                }
+                let _ = config::save(&saved);
+                for item in picker.items.iter_mut().filter(|item| item.value == value) {
+                    item.effort = Some(next);
+                }
+                // Check the level against the server in the background.
+                if let Some(level) = next.map(|i| config::EFFORTS[i].to_string()) {
+                    let spec = self.spec.clone();
+                    let tx = self.misc_tx.clone();
+                    let key = value.clone();
+                    if key.starts_with(&format!("{}/", spec.endpoint)) {
+                        std::thread::spawn(move || {
+                            let result = probe_effort(&spec, &level);
+                            let _ = tx.send(Misc::EffortProbe { key, level, result });
+                        });
+                    }
+                }
+                if value == config::harness_key(&self.spec.endpoint, &self.spec.model) {
+                    // Rebuild so the live session sends the new effort.
+                    let _ = self
+                        .handles
+                        .cmds
+                        .send(Cmd::Harness(self.agent.harness.clone()));
+                }
+            }
+            KeyCode::Char('p')
+                if picker.kind == PickerKind::Model
+                    && key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                let visible = picker.visible();
+                if let Some(value) = visible.get(picker.selected).map(|item| item.value.clone()) {
+                    let mut saved = config::load();
+                    if saved.pinned.contains(&value) {
+                        saved.pinned.retain(|entry| entry != &value);
+                    } else {
+                        saved.pinned.push(value.clone());
+                    }
+                    let _ = config::save(&saved);
+                    let listed: Vec<Item> = picker
+                        .items
+                        .iter()
+                        .filter(|item| {
+                            item.section.as_deref() != Some("Pinned")
+                                && item.section.as_deref() != Some("Recently used")
+                        })
+                        .cloned()
+                        .collect();
+                    picker.items = model_sections(&self.spec, &listed, &saved);
+                    picker.selected = picker
+                        .visible()
+                        .iter()
+                        .position(|item| item.value == value)
+                        .unwrap_or(0);
+                }
+            }
+            KeyCode::Tab if picker.kind == PickerKind::Endpoint => self.open_model_picker(),
+            KeyCode::Up => {
+                picker.selected = picker
+                    .selected
+                    .checked_sub(1)
+                    .unwrap_or(count.saturating_sub(1));
+            }
+            KeyCode::Down => {
+                if count > 0 {
+                    picker.selected = (picker.selected + 1) % count;
+                }
+            }
+            KeyCode::Backspace => {
+                picker.filter.pop();
+                picker.selected = 0;
+            }
+            KeyCode::Char(ch) => {
+                picker.filter.push(ch);
+                picker.selected = 0;
+            }
+            KeyCode::Enter => {
+                let kind = picker.kind;
+                let choice = picker
+                    .visible()
+                    .get(picker.selected)
+                    .map(|item| item.value.clone())
+                    // A typed model id that the endpoint did not list is still usable.
+                    .or_else(|| {
+                        (kind == PickerKind::Model && !picker.filter.trim().is_empty())
+                            .then(|| picker.filter.trim().to_string())
+                    });
+                self.picker = None;
+                if let Some(value) = choice {
+                    match kind {
+                        PickerKind::Model => self.choose_model(&value),
+                        PickerKind::Endpoint => self.set_endpoint(&value),
+                        PickerKind::Resume => self.resume(Path::new(&value)),
+                        PickerKind::Harness if value == "reset" => self.set_harness(None),
+                        PickerKind::Harness => self.set_harness(Some(value)),
+                        PickerKind::Settings => {
+                            self.toggle_setting(&value);
+                            self.open_settings();
+                            if let Some(picker) = self.picker.as_mut() {
+                                picker.selected = picker
+                                    .items
+                                    .iter()
+                                    .position(|item| item.value == value)
+                                    .unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn resume(&mut self, path: &Path) {
+        if self.running {
+            self.flash("interrupt the agent first (esc)");
+            return;
+        }
+        let session = match SessionLog::load(path) {
+            Ok(session) => session,
+            Err(error) => {
+                self.notice(Notice::Error, error);
+                return;
+            }
+        };
+        self.blocks.clear();
+        self.cache.clear();
+        self.push(self.welcome());
+        self.replaying = true;
+        for event in &session.events {
+            self.apply_event(event);
+        }
+        self.replaying = false;
+        for (index, block) in self.blocks.iter_mut().enumerate() {
+            if let Block::Tool(tool) = block
+                && tool.state == ToolState::Running
+            {
+                tool.finish(ToolState::Denied, "not run");
+                self.cache[index] = None;
+            }
+        }
+        self.usage = session.usage_totals();
+        self.session_file = path.to_path_buf();
+        self.scroll = 0;
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        self.notice(
+            Notice::Info,
+            format!("resumed session {name} · {} events", session.len()),
+        );
+        let _ = self
+            .handles
+            .cmds
+            .send(Cmd::Reset(Box::new(session), path.to_path_buf()));
+    }
+
+    fn index_files(&self) {
+        let root = self.root.clone();
+        let tx = self.misc_tx.clone();
+        std::thread::spawn(move || {
+            let mut files = Vec::new();
+            walk_files(&root, &root, &mut files);
+            files.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+            let _ = tx.send(Misc::Files(files));
+        });
+    }
+}
+
+impl ApprovalMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ApprovalMode::Ask => "ask",
+            ApprovalMode::Auto => "auto",
+            ApprovalMode::Never => "never",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
+fn add_usage(total: &mut Usage, delta: &Usage) {
+    total.input_tokens += delta.input_tokens;
+    total.cache_read_tokens += delta.cache_read_tokens;
+    total.cache_write_tokens += delta.cache_write_tokens;
+    total.output_tokens += delta.output_tokens;
+}
+
+fn help_text() -> String {
+    let mut text = String::from("**Commands**\n\n");
+    for (name, detail) in COMMANDS {
+        text.push_str(&format!("- `{name}` {detail}\n"));
+    }
+    text.push_str(
+        "\n**Keys**\n\n\
+         - `enter` send · `shift+enter`/`alt+enter`/`ctrl+j` or a trailing `\\` for a new line\n\
+         - `esc` interrupt the agent · messages sent while it works are queued\n\
+         - `↑`/`↓` history · `pgup`/`pgdn` or `shift+↑/↓` scroll · mouse wheel scrolls\n\
+         - `@` attach a file · `/` commands · `ctrl+o` expand tool output\n\
+         - approvals: `y` once · `a` always (this tool or program) · `n` deny\n\
+         - `ctrl+c` clear input / interrupt / quit (twice) · `ctrl+d` quit\n",
+    );
+    text
+}
+
+/// A starter suite for `/improve init`: shell-only checks so it works on any machine.
+const STARTER_SUITE: &str = r#"// One task per line. prompt: what to ask; files: starting files; check: exits 0 on success.
+// Mark some tasks "split": "test" so the search is judged on work it never saw.
+{"id": "greeting", "split": "search", "prompt": "Create hello.sh that prints exactly: hello, world", "files": {}, "check": "test \"$(sh hello.sh)\" = \"hello, world\""}
+{"id": "fix-config", "split": "search", "prompt": "In settings.ini set port to 8080 and keep everything else.", "files": {"settings.ini": "[server]\nhost=0.0.0.0\nport=3000\nworkers=4\n"}, "check": "grep -qx 'port=8080' settings.ini && grep -qx 'workers=4' settings.ini && grep -qx 'host=0.0.0.0' settings.ini"}
+{"id": "count-lines", "split": "test", "prompt": "Write the number of non-empty lines in notes.txt to COUNT.", "files": {"notes.txt": "a\n\nb\nc\n\n"}, "check": "test \"$(tr -d '[:space:]' < COUNT)\" = 3"}
+"#;
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+/// Copy a harness folder (config.json plus tools/ and hooks/), skipping caches, traces, and
+/// scores that candidate folders also hold.
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(from)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let name = entry.file_name();
+        if name == "__pycache__" || name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            if matches!(name.to_str(), Some("tools" | "hooks")) {
+                copy_dir(&path, &to.join(&name))?;
+            }
+        } else if name == "config.json" {
+            std::fs::copy(&path, to.join(&name)).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(from)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let name = entry.file_name();
+        if name == "__pycache__" {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            copy_dir(&path, &to.join(&name))?;
+        } else {
+            std::fs::copy(&path, to.join(&name)).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Run `arh evolve` as a child process, forwarding progress lines. Returns whether it exited
+/// cleanly.
+fn run_improve(
+    args: &[String],
+    pid: &Arc<Mutex<Option<u32>>>,
+    tx: &Sender<Misc>,
+) -> Result<bool, String> {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().map_err(|e| format!("locate arh: {e}"))?;
+    let mut child = Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("start search: {e}"))?;
+    if let Ok(mut slot) = pid.lock() {
+        *slot = Some(child.id());
+    }
+    let stderr = child.stderr.take();
+    let err_tx = tx.clone();
+    let reader = std::thread::spawn(move || {
+        if let Some(stderr) = stderr {
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                let line = line.trim().to_string();
+                if !line.is_empty() {
+                    let _ = err_tx.send(Misc::Improve(line));
+                }
+            }
+        }
+    });
+    if let Some(stdout) = child.stdout.take() {
+        for _ in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {}
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let _ = reader.join();
+    Ok(status.success())
+}
+
+/// The part of `text` between display columns `from` and `to`.
+pub fn columns(text: &str, from: usize, to: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut out = String::new();
+    let mut column = 0;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if column >= from && column < to {
+            out.push(ch);
+        }
+        column += w;
+        if column >= to {
+            break;
+        }
+    }
+    out
+}
+
+/// Put text on the system clipboard: pbcopy, wl-copy, or xclip when present, otherwise the
+/// terminal's OSC 52 escape (works over SSH in most modern terminals). Returns the method.
+pub fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let tools: &[(&str, &[&str])] = &[
+        ("pbcopy", &[]),
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+    ];
+    for (tool, args) in tools {
+        let Ok(mut child) = Command::new(tool)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if child.wait().is_ok_and(|status| status.success()) {
+            return Ok(tool);
+        }
+    }
+    let mut stdout = std::io::stdout();
+    write!(stdout, "\x1b]52;c;{}\x07", base64(text.as_bytes()))
+        .and_then(|()| stdout.flush())
+        .map_err(|e| e.to_string())?;
+    Ok("OSC 52")
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(TABLE[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Character positions in `candidate` that a subsequence match of `query` uses.
+pub fn fuzzy_positions(query: &str, candidate: &str) -> Vec<usize> {
+    let query: Vec<char> = query.to_lowercase().chars().collect();
+    let mut positions = Vec::new();
+    let mut next = 0;
+    for (index, ch) in candidate.to_lowercase().chars().enumerate() {
+        if next < query.len() && ch == query[next] {
+            positions.push(index);
+            next += 1;
+        }
+    }
+    if next == query.len() {
+        positions
+    } else {
+        Vec::new()
+    }
+}
+
+/// Subsequence match; higher is better. Rewards contiguous runs and matches after `/`.
+pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let candidate: Vec<char> = candidate.chars().collect();
+    let mut score = 0i64;
+    let mut position = 0usize;
+    let mut previous: Option<usize> = None;
+    for qc in query.chars() {
+        let found = candidate[position..].iter().position(|&c| c == qc)?;
+        let index = position + found;
+        score += 10;
+        if previous == Some(index.wrapping_sub(1)) {
+            score += 15;
+        }
+        if index == 0 || matches!(candidate[index - 1], '/' | '_' | '-' | '.' | ' ') {
+            score += 8;
+        }
+        score -= found as i64;
+        previous = Some(index);
+        position = index + 1;
+    }
+    Some(score - candidate.len() as i64 / 8)
+}
+
+/// Append the contents of `@path` mentions that name workspace files.
+pub fn expand_mentions(text: &str, root: &Path) -> String {
+    let mut attachments = String::new();
+    let mut seen = Vec::new();
+    for word in text.split_whitespace() {
+        let Some(raw) = word.strip_prefix('@') else {
+            continue;
+        };
+        let raw = raw.trim_end_matches([',', '.', ';', ':', ')', '?', '!']);
+        if raw.is_empty() || seen.contains(&raw) {
+            continue;
+        }
+        let path = root.join(raw);
+        let Ok(canonical) = path.canonicalize() else {
+            continue;
+        };
+        let Ok(root) = root.canonicalize() else {
+            continue;
+        };
+        if !canonical.starts_with(&root) || !canonical.is_file() {
+            continue;
+        }
+        if std::fs::metadata(&canonical).is_ok_and(|m| m.len() > MAX_ATTACH_BYTES) {
+            attachments.push_str(&format!(
+                "\n\n<file path=\"{raw}\">[too large to attach; use read_file]</file>"
+            ));
+            seen.push(raw);
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(&canonical) {
+            attachments.push_str(&format!("\n\n<file path=\"{raw}\">\n{content}\n</file>"));
+            seen.push(raw);
+        }
+    }
+    format!("{text}{attachments}")
+}
+
+/// The user's words without attached file bodies, for display.
+pub fn strip_attachments(text: &str) -> String {
+    match text.find("\n\n<file path=") {
+        Some(index) => text[..index].to_string(),
+        None => text.to_string(),
+    }
+}
+
+fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    const SKIP: &[&str] = &[
+        "target",
+        "node_modules",
+        "dist",
+        "build",
+        "__pycache__",
+        "venv",
+    ];
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 20_000 {
+            return;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || SKIP.contains(&name.as_ref()) {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            walk_files(root, &path, out);
+        } else if kind.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+/// Sessions live under a directory per workspace, so `--continue` resumes this project's chat.
+pub fn sessions_for(root: &Path) -> PathBuf {
+    let slug: String = root
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    config::sessions_dir().join(slug.trim_matches('-'))
+}
+
+pub fn new_session_file(root: &Path) -> PathBuf {
+    let stamp = chrono_stamp();
+    sessions_for(root).join(format!("{stamp}-{}.jsonl", new_id("s")))
+}
+
+fn chrono_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}")
+}
+
+/// Most recent sessions, newest first, labelled by their first user message.
+pub fn recent_sessions(root: &Path, limit: usize) -> Vec<Item> {
+    let Ok(entries) = std::fs::read_dir(sessions_for(root)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    files.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    files
+        .into_iter()
+        .take(limit)
+        .map(|(modified, path)| {
+            let first = first_user_message(&path).unwrap_or_else(|| "(empty)".into());
+            let ago = modified
+                .elapsed()
+                .map(|d| harness_tui::glyphs::age_ms(d.as_millis()))
+                .unwrap_or_default();
+            Item {
+                label: clip(&first.replace('\n', " "), 70),
+                detail: format!("{ago} ago"),
+                value: path.display().to_string(),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+fn first_user_message(path: &Path) -> Option<String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+        if !line.contains("\"user_message\"") {
+            continue;
+        }
+        let event: Event = serde_json::from_str(&line).ok()?;
+        if let EventKind::UserMessage { text } = event.kind {
+            return Some(strip_attachments(&text));
+        }
+    }
+    None
+}
+
+/// One tiny request with a reasoning-effort level, without the fallback, to see whether the
+/// server accepts it.
+fn probe_effort(spec: &EndpointSpec, level: &str) -> Result<bool, String> {
+    use std::io::Write;
+    let model = spec.model.clone();
+    let (url, body, header) = match spec.protocol {
+        Protocol::OpenAiCompatible => (
+            format!("{}/chat/completions", spec.base_url.trim_end_matches('/')),
+            serde_json::json!({
+                "model": model, "max_tokens": 1, "reasoning_effort": level,
+                "messages": [{"role": "user", "content": "ok"}]
+            }),
+            spec.api_key
+                .clone()
+                .or_else(|| {
+                    spec.api_key_env
+                        .as_deref()
+                        .and_then(|e| std::env::var(e).ok())
+                })
+                .map(|key| format!("Authorization: Bearer {key}")),
+        ),
+        Protocol::Anthropic => (
+            format!("{}/v1/messages", spec.base_url.trim_end_matches('/')),
+            serde_json::json!({
+                "model": model, "max_tokens": 16, "output_config": {"effort": level},
+                "messages": [{"role": "user", "content": "ok"}]
+            }),
+            spec.api_key
+                .clone()
+                .or_else(|| {
+                    spec.api_key_env
+                        .as_deref()
+                        .and_then(|e| std::env::var(e).ok())
+                })
+                .map(|key| format!("x-api-key: {key}\nanthropic-version: 2023-06-01")),
+        ),
+        _ => return Ok(false),
+    };
+    let mut command = std::process::Command::new("curl");
+    command
+        .args([
+            "-sS",
+            "--fail-with-body",
+            "--max-time",
+            "30",
+            "-H",
+            "Content-Type: application/json",
+        ])
+        .args(["--data-binary", &body.to_string(), &url])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if header.is_some() {
+        // Credentials go through stdin, never the process list.
+        command
+            .args(["-H", "@-"])
+            .stdin(std::process::Stdio::piped());
+    } else {
+        command.stdin(std::process::Stdio::null());
+    }
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    if let (Some(header), Some(mut stdin)) = (header, child.stdin.take()) {
+        let _ = stdin.write_all(header.as_bytes());
+    }
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let body = String::from_utf8_lossy(&output.stdout).into_owned();
+    if output.status.success() {
+        Ok(true)
+    } else if body.trim().is_empty() {
+        // No HTTP response at all: the server is down, which says nothing about the setting.
+        Ok(false)
+    } else {
+        Err(body)
+    }
+}
+
+/// Ask the endpoint which models it serves, with whatever details it reports.
+fn list_models(spec: &EndpointSpec) -> Result<Vec<Item>, String> {
+    match spec.protocol {
+        Protocol::Demo => {
+            return Ok(vec![model_item("demo", None, Some("offline"), None)]);
+        }
+        Protocol::Gemini => return Ok(vec![model_item(&spec.model, None, None, None)]),
+        Protocol::OpenAiCompatible | Protocol::Anthropic => {}
+    }
+    let (stdout, ok, stderr) = fetch_models(spec)?;
+    parse_models(&stdout, ok, &stderr)
+}
+
+/// The model picker's rows: Pinned, Recently used, then everything this endpoint lists.
+pub fn model_sections(
+    spec: &EndpointSpec,
+    listed: &[Item],
+    saved: &config::UserConfig,
+) -> Vec<Item> {
+    let key_of = |item: &Item| {
+        if item.value.contains('/') && item.value.starts_with(&format!("{}/", spec.endpoint)) {
+            item.value.clone()
+        } else {
+            config::harness_key(&spec.endpoint, &item.value)
+        }
+    };
+    let effort_of = |key: &str| {
+        Some(
+            saved
+                .effort
+                .get(key)
+                .and_then(|e| config::EFFORTS.iter().position(|x| x == e)),
+        )
+    };
+    let lookup = |key: &str| -> Item {
+        let (endpoint, model) = key.split_once('/').unwrap_or((&spec.endpoint, key));
+        let mut item = listed
+            .iter()
+            .find(|item| key_of(item) == key)
+            .cloned()
+            .unwrap_or_else(|| model_item(model, None, None, None));
+        if endpoint != spec.endpoint {
+            item.owner = Some(endpoint.to_string());
+            item.detail = endpoint.to_string();
+        }
+        item.label = model.to_string();
+        item.value = key.to_string();
+        item.effort = effort_of(key);
+        item.pinned = saved.pinned.iter().any(|p| p == key);
+        item
+    };
+    let mut items = Vec::new();
+    for key in &saved.pinned {
+        let mut item = lookup(key);
+        item.section = Some("Pinned".into());
+        items.push(item);
+    }
+    for key in saved
+        .recent
+        .iter()
+        .filter(|key| !saved.pinned.contains(key))
+        .take(4)
+    {
+        let mut item = lookup(key);
+        item.section = Some("Recently used".into());
+        items.push(item);
+    }
+    for item in listed {
+        let key = key_of(item);
+        let mut row = lookup(&key);
+        row.section = Some(format!("{} models", spec.endpoint));
+        items.push(row);
+    }
+    items
+}
+
+/// One picker row for a model, with its context window, owner, and price when known.
+fn model_item(
+    id: &str,
+    window: Option<u64>,
+    owner: Option<&str>,
+    price: Option<(f64, f64, f64)>,
+) -> Item {
+    let profile = harness_core::builtin_profile(id);
+    let window = window.or_else(|| profile.as_ref().map(|p| p.context_window as u64));
+    let price = price.or_else(|| {
+        profile.and_then(|p| p.pricing).map(|pricing| {
+            (
+                pricing.input_per_mtok,
+                pricing.cached_input_per_mtok,
+                pricing.output_per_mtok,
+            )
+        })
+    });
+    let mut detail = Vec::new();
+    if let Some(window) = window {
+        detail.push(window_label(window));
+    }
+    if let Some(owner) = owner.filter(|o| !o.is_empty()) {
+        detail.push(owner.to_string());
+    }
+    Item {
+        label: id.to_string(),
+        detail: detail.join(" · "),
+        value: id.to_string(),
+        window,
+        owner: owner.map(str::to_string),
+        price,
+        ..Default::default()
+    }
+}
+
+pub fn window_label(window: u64) -> String {
+    if window >= 1_000_000 {
+        format!("{}M ctx", window / 1_000_000)
+    } else {
+        format!("{}K ctx", window / 1_000)
+    }
+}
+
+/// Context windows by model id, from `max_model_len` (vLLM) or `context_length` (OpenRouter).
+fn model_windows(spec: &EndpointSpec) -> Result<std::collections::BTreeMap<String, usize>, String> {
+    if spec.protocol != Protocol::OpenAiCompatible {
+        return Ok(Default::default());
+    }
+    let (stdout, ok, _) = fetch_models(spec)?;
+    if !ok {
+        return Err("models endpoint failed".into());
+    }
+    let value: serde_json::Value = serde_json::from_slice(&stdout).map_err(|e| e.to_string())?;
+    Ok(value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|model| {
+                    let id = model.get("id")?.as_str()?.to_string();
+                    let window = model
+                        .get("max_model_len")
+                        .or_else(|| model.get("context_length"))
+                        .and_then(serde_json::Value::as_u64)?;
+                    Some((id, window as usize))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn fetch_models(spec: &EndpointSpec) -> Result<(Vec<u8>, bool, Vec<u8>), String> {
+    let key = spec.api_key.clone().or_else(|| {
+        spec.api_key_env
+            .as_deref()
+            .and_then(|env| std::env::var(env).ok())
+    });
+    let base = spec.base_url.trim_end_matches('/');
+    let url = if spec.protocol == Protocol::Anthropic {
+        format!("{base}/v1/models?limit=100")
+    } else {
+        format!("{base}/models")
+    };
+    let mut command = std::process::Command::new("curl");
+    command
+        .args(["-sS", "--fail-with-body", "--max-time", "15", &url])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let header = key.map(|key| {
+        if spec.protocol == Protocol::Anthropic {
+            format!("x-api-key: {key}\nanthropic-version: 2023-06-01")
+        } else {
+            format!("Authorization: Bearer {key}")
+        }
+    });
+    if header.is_some() {
+        // Headers go through stdin so the key never shows up in the process list.
+        command
+            .args(["-H", "@-"])
+            .stdin(std::process::Stdio::piped());
+    } else {
+        command.stdin(std::process::Stdio::null());
+    }
+    let mut child = command.spawn().map_err(|e| format!("spawn curl: {e}"))?;
+    if let (Some(header), Some(mut stdin)) = (header, child.stdin.take()) {
+        use std::io::Write;
+        let _ = stdin.write_all(header.as_bytes());
+    }
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    Ok((output.stdout, output.status.success(), output.stderr))
+}
+
+fn parse_models(stdout: &[u8], ok: bool, stderr: &[u8]) -> Result<Vec<Item>, String> {
+    let body = String::from_utf8_lossy(stdout);
+    if !ok {
+        return Err(format!(
+            "could not list models: {} {}",
+            String::from_utf8_lossy(stderr).trim(),
+            clip(body.trim(), 300)
+        ));
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("unexpected /models reply: {e}"))?;
+    let mut items: Vec<Item> = value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|model| {
+                    let id = model.get("id")?.as_str()?;
+                    let window = model
+                        .get("max_model_len")
+                        .or_else(|| model.get("context_length"))
+                        .or_else(|| model.get("max_input_tokens"))
+                        .and_then(serde_json::Value::as_u64);
+                    let owner = model
+                        .get("owned_by")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|owner| *owner != "system" && *owner != "organization-owner");
+                    // OpenRouter reports dollars per token as strings.
+                    let price = model.get("pricing").and_then(|pricing| {
+                        let per_m = |key: &str| {
+                            pricing
+                                .get(key)?
+                                .as_str()?
+                                .parse::<f64>()
+                                .ok()
+                                .map(|v| v * 1_000_000.0)
+                        };
+                        let input = per_m("prompt")?;
+                        Some((
+                            input,
+                            per_m("input_cache_read").unwrap_or(input),
+                            per_m("completion")?,
+                        ))
+                    });
+                    Some(model_item(id, window, owner, price))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    items.sort_by(|a, b| a.label.cmp(&b.label));
+    if items.is_empty() {
+        return Err("the endpoint listed no models; type a model id and press enter".into());
+    }
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_prefers_contiguous_and_boundary_matches() {
+        let a = fuzzy_score("main", "src/main.rs").unwrap();
+        let b = fuzzy_score("main", "src/m_a_i_n.rs").unwrap();
+        assert!(a > b);
+        assert!(fuzzy_score("xyz", "src/main.rs").is_none());
+        assert_eq!(fuzzy_score("", "anything"), Some(0));
+    }
+
+    #[test]
+    fn mentions_attach_workspace_files_only() {
+        let root = std::env::temp_dir().join(format!("arh-mention-{}", new_id("t")));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}").unwrap();
+        let text = expand_mentions(
+            "look at @src/a.rs, and @missing.rs and @../etc/passwd",
+            &root,
+        );
+        assert!(text.starts_with("look at @src/a.rs,"));
+        assert!(text.contains("<file path=\"src/a.rs\">\nfn a() {}\n</file>"));
+        assert!(!text.contains("missing.rs\">"));
+        assert!(!text.contains("passwd\">"));
+        assert_eq!(
+            strip_attachments(&text),
+            "look at @src/a.rs, and @missing.rs and @../etc/passwd"
+        );
+    }
+
+    #[test]
+    fn parses_model_lists() {
+        let body = br#"{"data":[{"id":"b","max_model_len":262144,"owned_by":"qwengine"},
+            {"id":"a","context_length":128000,"pricing":{"prompt":"0.000002","completion":"0.00001"}}]}"#;
+        let items = parse_models(body, true, b"").unwrap();
+        assert_eq!(items[0].label, "a");
+        assert_eq!(items[0].detail, "128K ctx");
+        assert_eq!(items[0].price, Some((2.0, 2.0, 10.0)));
+        assert_eq!(items[1].detail, "262K ctx · qwengine");
+        assert!(parse_models(b"{}", true, b"").is_err());
+        assert!(parse_models(b"nope", false, b"404").is_err());
+    }
+
+    #[test]
+    fn selection_helpers() {
+        assert_eq!(base64(b"Man"), "TWFu");
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert_eq!(base64(b"M"), "TQ==");
+        assert_eq!(columns("hello world", 6, 11), "world");
+        assert_eq!(columns("› fix ⏺ it", 2, 5), "fix");
+        let selection = Selection {
+            anchor: (5, 3),
+            head: (2, 7),
+            dragging: false,
+        };
+        assert_eq!(selection.ordered(), ((2, 7), (5, 3)));
+        assert_eq!(fuzzy_positions("cfr", "cyber-frost"), vec![0, 6, 7]);
+        assert!(fuzzy_positions("zz", "cyber").is_empty());
+    }
+
+    #[test]
+    fn starter_suite_is_valid_and_fair() {
+        let dir = std::env::temp_dir().join(format!("arh-starter-{}", new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("suite.jsonl");
+        std::fs::write(&path, STARTER_SUITE).unwrap();
+        let tasks = harness_core::load_suite(&path).unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks.iter().any(|task| task.split == "test"));
+        // Every check fails before any work is done.
+        for task in &tasks {
+            let work = dir.join(&task.id);
+            std::fs::create_dir_all(&work).unwrap();
+            for (file, content) in &task.files {
+                std::fs::write(work.join(file), content).unwrap();
+            }
+            let status = std::process::Command::new("sh")
+                .args(["-c", &task.check])
+                .current_dir(&work)
+                .output()
+                .unwrap()
+                .status;
+            assert!(!status.success(), "{} passes before any work", task.id);
+        }
+    }
+}

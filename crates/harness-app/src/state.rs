@@ -53,6 +53,8 @@ pub struct AppState {
     pub inspector_tab: usize,
     pub chart_hover: Option<usize>,
     pub composer_open: bool,
+    /// Current spinner frame, advanced by `poll` while work is running.
+    pub spin_frame: usize,
 }
 
 impl Default for AppState {
@@ -82,6 +84,7 @@ impl Default for AppState {
             inspector_tab: 0,
             chart_hover: None,
             composer_open: true,
+            spin_frame: 0,
         }
     }
 }

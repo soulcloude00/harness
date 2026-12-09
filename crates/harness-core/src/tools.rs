@@ -82,6 +82,98 @@ impl ToolSpec {
             self.name, self.description, self.schema
         )
     }
+
+    /// Check arguments against the top level of the schema: object shape, required keys, and
+    /// primitive property types. This is deliberately shallow; its job is to turn the common
+    /// malformed-call failures into a precise message the model can fix in one turn, before any
+    /// side effect runs.
+    pub fn validate_arguments(&self, arguments: &serde_json::Value) -> Result<(), String> {
+        let Some(schema) = self.schema.as_object() else {
+            return Ok(());
+        };
+        if schema.is_empty() {
+            return Ok(());
+        }
+        let declared_object = schema.get("type").and_then(|t| t.as_str()) == Some("object");
+        let Some(args) = arguments.as_object() else {
+            if declared_object {
+                return Err(format!(
+                    "`{}` expects a JSON object of arguments, got {}",
+                    self.name,
+                    json_kind(arguments)
+                ));
+            }
+            return Ok(());
+        };
+        if let Some(required) = schema.get("required").and_then(|r| r.as_array()) {
+            let missing: Vec<&str> = required
+                .iter()
+                .filter_map(|key| key.as_str())
+                .filter(|key| args.get(*key).is_none_or(serde_json::Value::is_null))
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "`{}` is missing required argument(s): {}",
+                    self.name,
+                    missing.join(", ")
+                ));
+            }
+        }
+        if let Some(properties) = schema.get("properties").and_then(|p| p.as_object()) {
+            for (key, value) in args {
+                let Some(expected) = properties
+                    .get(key)
+                    .and_then(|p| p.get("type"))
+                    .and_then(|t| t.as_str())
+                else {
+                    continue;
+                };
+                if value.is_null() {
+                    continue;
+                }
+                let ok = match expected {
+                    "string" => value.is_string(),
+                    "boolean" => value.is_boolean(),
+                    // Models often quote numbers; executors parse those leniently.
+                    "integer" => {
+                        value.is_i64()
+                            || value.is_u64()
+                            || value
+                                .as_str()
+                                .is_some_and(|s| s.trim().parse::<i64>().is_ok())
+                    }
+                    "number" => {
+                        value.is_number()
+                            || value
+                                .as_str()
+                                .is_some_and(|s| s.trim().parse::<f64>().is_ok())
+                    }
+                    "array" => value.is_array(),
+                    "object" => value.is_object(),
+                    _ => true,
+                };
+                if !ok {
+                    return Err(format!(
+                        "`{}` argument `{key}` must be {expected}, got {}",
+                        self.name,
+                        json_kind(value)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn json_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
 }
 
 /// The tools available for one run.
@@ -246,9 +338,66 @@ pub trait ToolExecutor {
     fn execute(&mut self, call: &ToolCall) -> Result<String, String>;
 }
 
+impl<T: ToolExecutor + ?Sized> ToolExecutor for Box<T> {
+    fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+        (**self).execute(call)
+    }
+}
+
+/// Dispatches each call to the executor registered for its tool name, so independent tool
+/// families (shell, workspace files, MCP-style bridges) compose behind one [`ToolExecutor`].
+#[derive(Default)]
+pub struct ToolRouter<'a> {
+    routes: BTreeMap<String, usize>,
+    executors: Vec<Box<dyn ToolExecutor + 'a>>,
+}
+
+impl<'a> ToolRouter<'a> {
+    pub fn new() -> Self {
+        Self {
+            routes: BTreeMap::new(),
+            executors: Vec::new(),
+        }
+    }
+
+    /// Route every name in `names` to `executor`. A later route for the same name wins.
+    pub fn route<I, S>(mut self, names: I, executor: impl ToolExecutor + 'a) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let index = self.executors.len();
+        self.executors.push(Box::new(executor));
+        for name in names {
+            self.routes.insert(name.into(), index);
+        }
+        self
+    }
+
+    pub fn handles(&self, name: &str) -> bool {
+        self.routes.contains_key(name)
+    }
+}
+
+impl ToolExecutor for ToolRouter<'_> {
+    fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+        let index = *self
+            .routes
+            .get(&call.name)
+            .ok_or_else(|| format!("no executor is registered for tool `{}`", call.name))?;
+        self.executors[index].execute(call)
+    }
+}
+
 /// Human or policy gate for `Permission::Ask` tools.
 pub trait Approver {
     fn approve(&mut self, call: &ToolCall, permission: Permission) -> ApprovalDecision;
+}
+
+impl<T: Approver + ?Sized> Approver for Box<T> {
+    fn approve(&mut self, call: &ToolCall, permission: Permission) -> ApprovalDecision {
+        (**self).approve(call, permission)
+    }
 }
 
 /// Safe default: approve `Allow`, reject `Ask`.
@@ -366,6 +515,75 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(parse_tool_arguments("no json here").is_err());
+    }
+
+    #[test]
+    fn validates_required_and_typed_arguments() {
+        let spec = ToolSpec::new(
+            "edit",
+            "Edit",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "all": {"type": "boolean"}
+                },
+                "required": ["path"]
+            }),
+        );
+        assert!(
+            spec.validate_arguments(&serde_json::json!({"path": "a"}))
+                .is_ok()
+        );
+        assert!(
+            spec.validate_arguments(&serde_json::json!({"path": "a", "limit": "10"}))
+                .is_ok()
+        );
+        let err = spec
+            .validate_arguments(&serde_json::json!({"limit": 1}))
+            .unwrap_err();
+        assert!(err.contains("missing required argument(s): path"));
+        let err = spec
+            .validate_arguments(&serde_json::json!({"path": 3}))
+            .unwrap_err();
+        assert!(err.contains("`path` must be string, got number"));
+        let err = spec
+            .validate_arguments(&serde_json::json!(["a"]))
+            .unwrap_err();
+        assert!(err.contains("expects a JSON object"));
+        // Schemaless tools accept anything.
+        let open = ToolSpec::new("x", "x", serde_json::json!({}));
+        assert!(open.validate_arguments(&serde_json::json!(42)).is_ok());
+    }
+
+    struct Echo(&'static str);
+
+    impl ToolExecutor for Echo {
+        fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+            Ok(format!("{}:{}", self.0, call.name))
+        }
+    }
+
+    #[test]
+    fn router_dispatches_by_name() {
+        let mut router = ToolRouter::new()
+            .route(["a", "b"], Echo("first"))
+            .route(["c"], Echo("second"));
+        let call = |name: &str| ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            arguments: serde_json::json!({}),
+        };
+        assert_eq!(router.execute(&call("b")).unwrap(), "first:b");
+        assert_eq!(router.execute(&call("c")).unwrap(), "second:c");
+        assert!(
+            router
+                .execute(&call("zzz"))
+                .unwrap_err()
+                .contains("no executor")
+        );
+        assert!(router.handles("a") && !router.handles("zzz"));
     }
 
     #[test]

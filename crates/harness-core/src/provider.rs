@@ -24,43 +24,117 @@ use crate::model_profile::{ModelFeature, SUBQ_SAVANT_1_4};
 use crate::tools::{ToolCall, ToolSpec};
 use crate::transcript::TranscriptItem;
 
-/// A named, OpenAI-compatible endpoint the harness knows about.
+/// Wire protocol an endpoint speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    /// OpenAI chat-completions (most gateways and local servers).
+    OpenAiCompatible,
+    /// Anthropic Messages API.
+    Anthropic,
+    /// Google Gemini `generateContent`.
+    Gemini,
+    /// Offline deterministic model for demos and smoke tests; no network.
+    Demo,
+}
+
+impl Protocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "openai-compatible",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Demo => "demo",
+        }
+    }
+}
+
+/// A named endpoint the harness knows about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointPreset {
     pub name: &'static str,
+    pub protocol: Protocol,
     pub base_url: &'static str,
     pub default_model: Option<&'static str>,
     /// `None` means the endpoint is keyless.
     pub api_key_env: Option<&'static str>,
+    /// Built-in capability profile to use when the caller does not pick one.
+    pub default_profile: Option<&'static str>,
 }
 
 /// Built-in endpoint presets. Model ids for gateways change often, so only stable defaults are
 /// listed; pass a model id for the rest.
 pub fn endpoint_presets() -> Vec<EndpointPreset> {
+    let openai = |name, base_url, api_key_env| EndpointPreset {
+        name,
+        protocol: Protocol::OpenAiCompatible,
+        base_url,
+        default_model: None,
+        api_key_env,
+        default_profile: None,
+    };
     vec![
         EndpointPreset {
-            name: "subq",
-            base_url: "https://api.subq.ai/v1",
             default_model: Some(SUBQ_SAVANT_1_4),
-            api_key_env: Some("SUBQ_API_KEY"),
+            default_profile: Some(SUBQ_SAVANT_1_4),
+            ..openai("subq", "https://api.subq.ai/v1", Some("SUBQ_API_KEY"))
+        },
+        openai(
+            "opencode",
+            "https://opencode.ai/inference/openai/v1",
+            Some("OPENCODE_API_KEY"),
+        ),
+        openai(
+            "opencode-zen",
+            "https://opencode.ai/zen/v1",
+            Some("OPENCODE_API_KEY"),
+        ),
+        EndpointPreset {
+            // OpenCode's keyless free tier; subject to its free-usage limit.
+            default_model: Some("big-pickle"),
+            ..openai("opencode-free", "https://opencode.ai/zen/v1", None)
         },
         EndpointPreset {
-            name: "opencode",
-            base_url: "https://opencode.ai/inference/openai/v1",
-            default_model: None,
-            api_key_env: Some("OPENCODE_API_KEY"),
+            name: "anthropic",
+            protocol: Protocol::Anthropic,
+            base_url: "https://api.anthropic.com",
+            default_model: Some("claude-opus-5-5"),
+            api_key_env: Some("ANTHROPIC_API_KEY"),
+            default_profile: Some("claude-opus-5-5"),
         },
         EndpointPreset {
-            name: "opencode-zen",
-            base_url: "https://opencode.ai/zen/v1",
+            name: "gemini",
+            protocol: Protocol::Gemini,
+            base_url: "https://generativelanguage.googleapis.com",
             default_model: None,
-            api_key_env: Some("OPENCODE_API_KEY"),
+            api_key_env: Some("GEMINI_API_KEY"),
+            default_profile: None,
         },
+        openai(
+            "openai",
+            "https://api.openai.com/v1",
+            Some("OPENAI_API_KEY"),
+        ),
+        openai(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            Some("OPENROUTER_API_KEY"),
+        ),
+        openai(
+            "groq",
+            "https://api.groq.com/openai/v1",
+            Some("GROQ_API_KEY"),
+        ),
+        openai("local", "http://localhost:8000/v1", None),
+        openai("ollama", "http://localhost:11434/v1", None),
+        openai("lmstudio", "http://localhost:1234/v1", None),
+        openai("llamacpp", "http://localhost:8080/v1", None),
         EndpointPreset {
-            name: "opencode-free",
-            base_url: "https://opencode.ai/zen/v1",
-            default_model: None,
+            name: "demo",
+            protocol: Protocol::Demo,
+            base_url: "offline",
+            default_model: Some("demo"),
             api_key_env: None,
+            default_profile: None,
         },
     ]
 }
@@ -220,6 +294,9 @@ impl<T: HttpTransport> OpenAiCompatibleClient<T> {
         if let Some(seed) = request.generation.sampling.seed {
             body["seed"] = json!(seed);
         }
+        if let Some(effort) = &request.generation.sampling.reasoning_effort {
+            body["reasoning_effort"] = json!(effort);
+        }
         let tools = build_tools(&request.tools);
         if request.generation.tool_protocol == ToolProtocol::NativeJson
             && request.profile.has(ModelFeature::FunctionCalling)
@@ -284,12 +361,11 @@ impl<T: HttpTransport> OpenAiCompatibleClient<T> {
 
 impl<T: HttpTransport> ModelClient for OpenAiCompatibleClient<T> {
     fn complete(&mut self, request: &ModelRequest) -> Result<ModelReply, String> {
-        let headers = self.request_headers();
-        let body = self.build_request(request).to_string();
-        let raw = self
-            .transport
-            .post_json(&self.config.chat_completions_url(), &headers, &body)?;
-        parse_chat_response(&raw)
+        let result = self.complete_once(request);
+        match effort_fallback(request, &result) {
+            Some(plain) => self.complete_once(&plain),
+            None => result,
+        }
     }
 
     fn complete_streaming(
@@ -297,8 +373,59 @@ impl<T: HttpTransport> ModelClient for OpenAiCompatibleClient<T> {
         request: &ModelRequest,
         on_event: &mut dyn FnMut(&StreamEvent),
     ) -> Result<ModelReply, String> {
-        self.stream(request, on_event)
+        let result = self.stream(request, on_event);
+        match effort_fallback(request, &result) {
+            Some(plain) => self.stream(&plain, on_event),
+            None => result,
+        }
     }
+}
+
+impl<T: HttpTransport> OpenAiCompatibleClient<T> {
+    fn complete_once(&mut self, request: &ModelRequest) -> Result<ModelReply, String> {
+        let headers = self.request_headers();
+        let body = self.build_request(request).to_string();
+        let raw = self
+            .transport
+            .post_json(&self.config.chat_completions_url(), &headers, &body)?;
+        parse_chat_response(&raw)
+    }
+}
+
+/// When a request fails because the server rejects the reasoning-effort setting, the same
+/// request without it. A preference must never break a session.
+pub fn effort_fallback<R>(
+    request: &ModelRequest,
+    result: &Result<R, String>,
+) -> Option<ModelRequest> {
+    let error = result.as_ref().err()?;
+    request.generation.sampling.reasoning_effort.as_ref()?;
+    let lower = error.to_ascii_lowercase();
+    if !(lower.contains("reasoning_effort") || lower.contains("effort")) {
+        return None;
+    }
+    let mut plain = request.clone();
+    plain.generation.sampling.reasoning_effort = None;
+    Some(plain)
+}
+
+/// The values a server says it supports, from an error like "supported values are xhigh,
+/// high (default), low, and off (or none)".
+pub fn supported_efforts(error: &str) -> Vec<String> {
+    let lower = error.to_ascii_lowercase();
+    let Some(index) = lower.find("supported values are") else {
+        return Vec::new();
+    };
+    let rest = &lower[index + "supported values are".len()..];
+    let rest = rest.split(['"', '}', '\n']).next().unwrap_or_default();
+    rest.replace(" and ", ",")
+        .split(',')
+        .filter_map(|part| {
+            let word = part.split_whitespace().next()?;
+            let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            (!word.is_empty()).then(|| word.to_string())
+        })
+        .collect()
 }
 
 /// Map the typed transcript to OpenAI chat roles.
@@ -615,14 +742,29 @@ pub fn parse_sse_body(body: &str) -> Result<Vec<StreamEvent>, String> {
 }
 
 /// HTTP transport backed by the `curl` binary, matching the rest of this dependency-light repo.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct CurlTransport {
     pub timeout_secs: u64,
+    /// When set, cancelling kills an in-flight request (including one still waiting for its
+    /// first byte), so an operator interrupt does not wait for a long generation to finish.
+    pub cancel: Option<crate::agent_loop::CancelToken>,
 }
 
 impl Default for CurlTransport {
     fn default() -> Self {
-        Self { timeout_secs: 600 }
+        Self {
+            timeout_secs: 600,
+            cancel: None,
+        }
+    }
+}
+
+impl CurlTransport {
+    pub fn with_cancel(cancel: crate::agent_loop::CancelToken) -> Self {
+        Self {
+            cancel: Some(cancel),
+            ..Self::default()
+        }
     }
 }
 
@@ -704,6 +846,21 @@ impl HttpTransport for CurlTransport {
             let _ = stdin.write_all(body.as_bytes());
         });
         let stdout = child.stdout.take().ok_or("curl stdout unavailable")?;
+        // Watch the cancel flag off-thread: a blocked read cannot notice it.
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = self.cancel.clone().map(|cancel| {
+            let finished = std::sync::Arc::clone(&finished);
+            let pid = child.id().to_string();
+            std::thread::spawn(move || {
+                while !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                    if cancel.is_cancelled() {
+                        let _ = Command::new("kill").arg(&pid).status();
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+            })
+        });
         let stderr_reader = child.stderr.take().map(|mut stderr| {
             std::thread::spawn(move || {
                 let mut text = String::new();
@@ -713,8 +870,20 @@ impl HttpTransport for CurlTransport {
         });
 
         let mut callback_error = None;
+        // An HTTP error body is plain JSON, not SSE; keep it so the error says *why*.
+        let mut body = String::new();
         for line in BufReader::new(stdout).lines() {
             let line = line.map_err(|e| format!("read stream: {e}"))?;
+            let trimmed = line.trim_start();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("data:")
+                && !trimmed.starts_with("event:")
+                && !trimmed.starts_with(':')
+                && body.len() < 2_048
+            {
+                body.push_str(trimmed);
+                body.push(' ');
+            }
             if let Err(error) = on_line(&line) {
                 callback_error = Some(error);
                 break;
@@ -724,7 +893,18 @@ impl HttpTransport for CurlTransport {
             let _ = child.kill();
         }
         let status = child.wait().map_err(|e| format!("wait for curl: {e}"))?;
+        finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(watcher) = watcher {
+            let _ = watcher.join();
+        }
         let _ = writer.join();
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.is_cancelled())
+        {
+            return Err("cancelled".into());
+        }
         let stderr = stderr_reader
             .and_then(|reader| reader.join().ok())
             .unwrap_or_default();
@@ -732,7 +912,12 @@ impl HttpTransport for CurlTransport {
             return Err(error);
         }
         if !status.success() {
-            return Err(format!("curl failed ({}): {}", status, stderr.trim()));
+            return Err(format!(
+                "curl failed ({}): {} {}",
+                status,
+                stderr.trim(),
+                body.trim()
+            ));
         }
         Ok(())
     }
@@ -1061,5 +1246,15 @@ data: [DONE]
                 .body
                 .contains("\"stream\":true")
         );
+    }
+
+    #[test]
+    fn parses_supported_effort_values() {
+        let error = r#"curl: (22) 400 {"error":{"message":"unsupported reasoning_effort; supported values are xhigh, high (default), low, and off (or none)"}}"#;
+        assert_eq!(
+            supported_efforts(error),
+            vec!["xhigh", "high", "low", "off"]
+        );
+        assert!(supported_efforts("other error").is_empty());
     }
 }

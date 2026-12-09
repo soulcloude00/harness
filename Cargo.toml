@@ -4,6 +4,7 @@ members = [
     "crates/harness-core",
     "crates/harness-cli",
     "crates/harness-app",
+    "crates/harness-tui",
 ]
 
 [workspace.package]
@@ -13,13 +14,16 @@ rust-version = "1.88"
 
 [workspace.dependencies]
 harness-core = { path = "crates/harness-core" }
+harness-tui = { path = "crates/harness-tui" }
 
 chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
-clap = { version = "4.5.53", features = ["derive"] }
+clap = { version = "4.5.53", features = ["derive", "env"] }
 regex = "1.12.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 wait-timeout = "0.2.1"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+crossterm = "0.28"
 
 # Rune is pre-release; pin the exact dev revision researched for this app.
 rune = { git = "https://github.com/anomalyco/rune", rev = "c56b9816d8d158be506981168018cf5421a5a4db", default-features = true }

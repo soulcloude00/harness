@@ -1,0 +1,1238 @@
+//! The harness as data: one declarative config that fixes everything the loop decides on the
+//! model's behalf, so harness variants can be compared, searched, and versioned.
+//!
+//! Two presets anchor the space, following the evidence:
+//! - `guided`: typed file tools, a prescriptive coding prompt, a repeat guard, and early
+//!   compaction. This is what weaker models need (Freehand, arXiv 2612.02442, reports the
+//!   prescriptive first-party harnesses winning for Sonnet-5.5-class and smaller models).
+//! - `freehand`: one `bash` tool with a model-chosen timeout, a short descriptive prompt, a
+//!   facts-only meter, a self-managed (editable) context, and last-resort compaction only. For
+//!   frontier models Freehand reports +5.1 points at 49% lower cost than first-party harnesses.
+//!
+//! Both can carry an environment bootstrap (the change Meta-Harness, arXiv 2603.28052, found on
+//! TerminalBench-2) and MGH-style decomposition: the model may call `arh -p` (with or without tools)
+//! from the shell, so loops in code fan work out into bounded sub-calls (Zhang, Li, Khattab,
+//! "The Mismanaged Geniuses Hypothesis", 2026).
+//!
+//! A config is plain JSON. `arh evolve` searches over configs; the evaluator stays immutable.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::agent_loop::LoopConfig;
+use crate::agent_loop::LoopHooks;
+use crate::sandbox::{Sandbox, SandboxOutput, SandboxPolicy, SandboxRequest};
+use crate::toolkit::{CODING_SYSTEM_PROMPT, ShellBackend, ToolkitOptions, coding_toolkit};
+use crate::tools::{Permission, ToolCall, ToolExecutor, ToolRegistry, ToolRouter, ToolSpec};
+use crate::transcript::{Transcript, TranscriptItem};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessMode {
+    Guided,
+    Freehand,
+}
+
+/// Everything the harness decides for the model, as data.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HarnessConfig {
+    pub name: String,
+    pub mode: HarnessMode,
+    /// Replaces the mode's built-in prompt when set.
+    pub system_prompt: Option<String>,
+    /// Text appended to the system prompt (search proposals usually edit this).
+    pub prompt_appendix: String,
+    /// Inject a snapshot of the workspace and toolchain into the system prompt.
+    pub bootstrap: bool,
+    /// Facts-only status line after each turn.
+    pub meter: bool,
+    /// Mirror the context to an editable file the model may prune.
+    pub self_managed_context: bool,
+    /// Tell the model it can decompose work with `arh -p` sub-calls.
+    pub decomposition: bool,
+    pub max_turns: usize,
+    pub max_tokens: usize,
+    pub compact_at: f64,
+    pub compact_to: f64,
+    pub max_repeated_calls: usize,
+    pub max_retries: usize,
+    pub shell_timeout_secs: u64,
+    /// Guided mode only: restrict the tool set to these names.
+    pub tools: Option<Vec<String>>,
+    /// Free-form rationale (written by people or by a search proposer).
+    pub notes: String,
+    /// New tools implemented as scripts shipped in the harness folder.
+    pub custom_tools: Vec<CustomTool>,
+    /// Scripts run at fixed points of the loop.
+    pub hooks: Hooks,
+    /// The folder this config was loaded from; `$ARH_HARNESS_DIR` in commands points here.
+    #[serde(skip)]
+    pub base_dir: Option<PathBuf>,
+}
+
+/// A tool implemented by a command (usually a script in the harness folder).
+///
+/// The command runs with `sh -c` in the workspace, inside the sandbox. Arguments arrive as JSON
+/// in `$ARH_TOOL_ARGS`; stdout (and stderr) is the result; a non-zero exit is a tool error.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CustomTool {
+    pub name: String,
+    pub description: String,
+    /// JSON schema of the arguments object.
+    pub parameters: Value,
+    /// e.g. `python3 "$ARH_HARNESS_DIR/tools/run_tests.py"`.
+    pub command: String,
+    /// Read-only tools run without asking; others go through approvals.
+    pub read_only: bool,
+    pub timeout_secs: u64,
+    /// Arguments for the validation smoke test (must exit 0).
+    pub example: Option<Value>,
+}
+
+impl Default for CustomTool {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
+            parameters: json!({"type": "object", "properties": {}}),
+            command: String::new(),
+            read_only: true,
+            timeout_secs: 60,
+            example: None,
+        }
+    }
+}
+
+/// Commands run at fixed points of the loop (all optional, all sandboxed, all with timeouts).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Hooks {
+    /// Runs once at start; its stdout is appended to the system prompt.
+    pub bootstrap: Option<String>,
+    /// Gets `{tool, arguments, ok, output}` as JSON in the file `$ARH_HOOK_INPUT`; its stdout
+    /// replaces the tool output the model sees. Empty stdout or failure keeps the original.
+    pub tool_result: Option<String>,
+    /// Gets the context (a JSON array of items) in `$ARH_HOOK_INPUT` before each model call;
+    /// stdout is the new array, or empty to keep it. Must keep calls paired with results.
+    pub context: Option<String>,
+    /// Runs in the workspace when the model says it is done. Exit 0 accepts; otherwise its
+    /// output is sent back and the model keeps working (at most twice per task).
+    pub verify: Option<String>,
+    pub timeout_secs: Option<u64>,
+}
+
+impl Hooks {
+    fn commands(&self) -> Vec<(&'static str, &str)> {
+        [
+            ("bootstrap", &self.bootstrap),
+            ("tool_result", &self.tool_result),
+            ("context", &self.context),
+            ("verify", &self.verify),
+        ]
+        .into_iter()
+        .filter_map(|(name, command)| command.as_deref().map(|c| (name, c)))
+        .collect()
+    }
+}
+
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self::guided()
+    }
+}
+
+impl HarnessConfig {
+    pub fn guided() -> Self {
+        Self {
+            name: "guided".into(),
+            mode: HarnessMode::Guided,
+            system_prompt: None,
+            prompt_appendix: String::new(),
+            bootstrap: true,
+            meter: false,
+            self_managed_context: false,
+            decomposition: true,
+            max_turns: 40,
+            max_tokens: 8_192,
+            compact_at: 0.8,
+            compact_to: 0.5,
+            max_repeated_calls: 3,
+            max_retries: 2,
+            shell_timeout_secs: 120,
+            tools: None,
+            notes: "typed tools, prescriptive prompt, early compaction".into(),
+            custom_tools: Vec::new(),
+            hooks: Hooks::default(),
+            base_dir: None,
+        }
+    }
+
+    pub fn freehand() -> Self {
+        Self {
+            name: "freehand".into(),
+            mode: HarnessMode::Freehand,
+            system_prompt: None,
+            prompt_appendix: String::new(),
+            bootstrap: true,
+            meter: true,
+            self_managed_context: true,
+            decomposition: true,
+            max_turns: 1_000,
+            max_tokens: 16_384,
+            // Last resort only: the model manages its own context.
+            compact_at: 0.95,
+            compact_to: 0.6,
+            max_repeated_calls: 0,
+            max_retries: 2,
+            shell_timeout_secs: 120,
+            tools: None,
+            notes: "one bash tool, descriptive prompt, meter, self-managed context".into(),
+            custom_tools: Vec::new(),
+            hooks: Hooks::default(),
+            base_dir: None,
+        }
+    }
+
+    /// A preset name (`guided`, `freehand`) or a path to a JSON config.
+    pub fn load(spec: &str) -> Result<Self, String> {
+        match spec {
+            "guided" => return Ok(Self::guided()),
+            "freehand" => return Ok(Self::freehand()),
+            _ => {}
+        }
+        // A harness is a JSON file or a folder holding config.json plus its scripts.
+        let path = Path::new(spec);
+        let file = if path.is_dir() {
+            path.join("config.json")
+        } else {
+            path.to_path_buf()
+        };
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| format!("harness `{spec}`: not a preset (guided, freehand) and {e}"))?;
+        let mut config: Self =
+            serde_json::from_str(&text).map_err(|e| format!("harness `{spec}`: {e}"))?;
+        config.base_dir = file
+            .parent()
+            .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Cheap interface check before any evaluation (Meta-Harness runs one per candidate).
+    pub fn validate(&self) -> Result<(), String> {
+        let mut problems = Vec::new();
+        if self.max_turns == 0 || self.max_turns > 5_000 {
+            problems.push("max_turns must be in 1..=5000".to_string());
+        }
+        if self.max_tokens < 256 || self.max_tokens > 262_144 {
+            problems.push("max_tokens must be in 256..=262144".to_string());
+        }
+        if !(0.05..=1.0).contains(&self.compact_at) || !(0.05..=0.95).contains(&self.compact_to) {
+            problems.push("compact_at in 0.05..=1.0 and compact_to in 0.05..=0.95".to_string());
+        }
+        if self.compact_to >= self.compact_at {
+            problems.push("compact_to must be below compact_at".to_string());
+        }
+        if self.shell_timeout_secs == 0 || self.shell_timeout_secs > 86_400 {
+            problems.push("shell_timeout_secs must be in 1..=86400".to_string());
+        }
+        if self.max_retries > 10 {
+            problems.push("max_retries must be at most 10".to_string());
+        }
+        if let Some(tools) = &self.tools {
+            let known = [
+                "read_file",
+                "write_file",
+                "edit_file",
+                "list_dir",
+                "glob",
+                "grep",
+                "todo_write",
+                "shell",
+            ];
+            for tool in tools {
+                if !known.contains(&tool.as_str()) {
+                    problems.push(format!("unknown tool `{tool}`"));
+                }
+            }
+        }
+        if self.prompt_appendix.len() > 8_000
+            || self
+                .system_prompt
+                .as_ref()
+                .is_some_and(|p| p.len() > 16_000)
+        {
+            problems.push("prompt text is too long".to_string());
+        }
+        problems.extend(self.validate_plugins());
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    /// Plugin checks: names, collisions, commands, and that every script the commands reference
+    /// exists inside the harness folder.
+    fn validate_plugins(&self) -> Vec<String> {
+        const BUILTIN: &[&str] = &[
+            "read_file",
+            "write_file",
+            "edit_file",
+            "list_dir",
+            "glob",
+            "grep",
+            "todo_write",
+            "shell",
+            "bash",
+        ];
+        let mut problems = Vec::new();
+        if self.custom_tools.len() > 16 {
+            problems.push("at most 16 custom tools".to_string());
+        }
+        let mut seen = Vec::new();
+        for tool in &self.custom_tools {
+            let valid_name = !tool.name.is_empty()
+                && tool.name.len() <= 40
+                && tool
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            if !valid_name {
+                problems.push(format!(
+                    "tool name `{}` must be lowercase snake_case",
+                    tool.name
+                ));
+            }
+            if BUILTIN.contains(&tool.name.as_str()) || seen.contains(&&tool.name) {
+                problems.push(format!("tool name `{}` is already taken", tool.name));
+            }
+            seen.push(&tool.name);
+            if tool.description.trim().is_empty() || tool.command.trim().is_empty() {
+                problems.push(format!(
+                    "tool `{}` needs a description and a command",
+                    tool.name
+                ));
+            }
+            if !tool.parameters.is_object() {
+                problems.push(format!(
+                    "tool `{}` parameters must be a JSON schema object",
+                    tool.name
+                ));
+            }
+            if tool.timeout_secs == 0 || tool.timeout_secs > 3_600 {
+                problems.push(format!(
+                    "tool `{}` timeout_secs must be in 1..=3600",
+                    tool.name
+                ));
+            }
+        }
+        let commands = self
+            .custom_tools
+            .iter()
+            .map(|tool| tool.command.as_str())
+            .chain(
+                self.hooks
+                    .commands()
+                    .into_iter()
+                    .map(|(_, command)| command),
+            );
+        for command in commands {
+            for file in referenced_files(command) {
+                if file.split('/').any(|part| part == "..") {
+                    problems.push(format!("`{file}` must stay inside the harness folder"));
+                    continue;
+                }
+                match &self.base_dir {
+                    Some(dir) if !dir.join(&file).is_file() => {
+                        problems.push(format!("`$ARH_HARNESS_DIR/{file}` does not exist"));
+                    }
+                    None => problems.push(format!(
+                        "`$ARH_HARNESS_DIR/{file}` needs a harness folder (load from a file)"
+                    )),
+                    _ => {}
+                }
+            }
+        }
+        if self.hooks.timeout_secs.is_some_and(|t| t == 0 || t > 600) {
+            problems.push("hooks.timeout_secs must be in 1..=600".to_string());
+        }
+        problems
+    }
+
+    pub fn loop_config(&self) -> LoopConfig {
+        LoopConfig {
+            max_turns: self.max_turns,
+            reserve_output: self.max_tokens,
+            compact_at: self.compact_at,
+            compact_to: self.compact_to,
+            max_repeated_calls: self.max_repeated_calls,
+            max_retries: self.max_retries,
+            meter: self.meter,
+            ..LoopConfig::default()
+        }
+    }
+
+    /// The system prompt for a workspace. Stable within a session, so it caches.
+    pub fn system_prompt(&self, root: &Path) -> String {
+        let mut prompt = match (&self.system_prompt, self.mode) {
+            (Some(custom), _) => custom.clone(),
+            (None, HarnessMode::Guided) => {
+                format!(
+                    "{CODING_SYSTEM_PROMPT}\n\nWorkspace root: {}",
+                    root.display()
+                )
+            }
+            (None, HarnessMode::Freehand) => freehand_prompt(root, self.self_managed_context),
+        };
+        if self.decomposition {
+            prompt.push_str("\n\n");
+            prompt.push_str(DECOMPOSITION_NOTE);
+        }
+        if self.bootstrap {
+            prompt.push_str("\n\n");
+            prompt.push_str(&environment_snapshot(root));
+        }
+        if !self.prompt_appendix.trim().is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(self.prompt_appendix.trim());
+        }
+        prompt
+    }
+
+    /// Build the tools for this config.
+    pub fn toolkit(
+        &self,
+        root: &Path,
+        options: &ToolkitOptions,
+        extra_env: &BTreeMap<String, String>,
+        extra_writable: &[PathBuf],
+    ) -> Result<(ToolRegistry, ToolRouter<'static>), String> {
+        let (mut registry, mut router) =
+            self.base_toolkit(root, options, extra_env, extra_writable)?;
+        if !self.custom_tools.is_empty() {
+            let scratch = extra_writable
+                .first()
+                .cloned()
+                .unwrap_or_else(|| std::env::temp_dir().join("arh-plugins"));
+            if let Some(mut runtime) =
+                self.plugin_runtime(root, options, extra_env, extra_writable, scratch)?
+            {
+                if options.read_only {
+                    runtime.tools.retain(|tool| tool.read_only);
+                }
+                for spec in runtime.tool_specs() {
+                    registry.register(spec);
+                }
+                router = router.route(runtime.tool_names(), runtime);
+            }
+        }
+        Ok((registry, router))
+    }
+
+    /// The runtime for this harness's plugin tools and hooks, or `None` when it has neither.
+    pub fn plugin_runtime(
+        &self,
+        root: &Path,
+        options: &ToolkitOptions,
+        extra_env: &BTreeMap<String, String>,
+        extra_writable: &[PathBuf],
+        scratch: PathBuf,
+    ) -> Result<Option<PluginRuntime<Box<dyn Sandbox + Send>>>, String> {
+        if self.custom_tools.is_empty() && self.hooks.commands().is_empty() {
+            return Ok(None);
+        }
+        let root = root
+            .canonicalize()
+            .map_err(|e| format!("workspace {}: {e}", root.display()))?;
+        let mut writable = vec![root.clone()];
+        writable.extend(extra_writable.iter().cloned());
+        let mut env = crate::toolkit::safe_env();
+        env.extend(extra_env.clone());
+        if let Some(dir) = &self.base_dir {
+            env.insert("ARH_HARNESS_DIR".into(), dir.display().to_string());
+        }
+        let sandbox: Box<dyn Sandbox + Send> = match options.shell {
+            ShellBackend::Process => Box::new(crate::sandbox::ProcessSandbox),
+            _ => crate::sandbox::best_sandbox(),
+        };
+        let backend = if sandbox.backend() == "seatbelt" {
+            ShellBackend::Seatbelt
+        } else {
+            ShellBackend::Process
+        };
+        let policy = SandboxPolicy {
+            writable_roots: writable,
+            read_deny_roots: options.read_deny_for(backend),
+            allow_network: options.allow_network,
+            timeout: Duration::from_secs(60),
+            env,
+            ..SandboxPolicy::default()
+        };
+        Ok(Some(PluginRuntime {
+            sandbox,
+            cwd: root,
+            policy,
+            tools: self.custom_tools.clone(),
+            hooks: self.hooks.clone(),
+            scratch,
+        }))
+    }
+
+    fn base_toolkit(
+        &self,
+        root: &Path,
+        options: &ToolkitOptions,
+        extra_env: &BTreeMap<String, String>,
+        extra_writable: &[PathBuf],
+    ) -> Result<(ToolRegistry, ToolRouter<'static>), String> {
+        let options = ToolkitOptions {
+            shell_timeout: Duration::from_secs(self.shell_timeout_secs),
+            ..options.clone()
+        };
+        match self.mode {
+            HarnessMode::Guided => {
+                let (registry, router) =
+                    coding_toolkit_with(root, &options, extra_env, extra_writable)?;
+                match &self.tools {
+                    Some(allowed) => Ok((
+                        registry.filtered(|spec| allowed.contains(&spec.name)),
+                        router,
+                    )),
+                    None => Ok((registry, router)),
+                }
+            }
+            HarnessMode::Freehand => {
+                if options.shell == ShellBackend::Off || options.read_only {
+                    return Err(
+                        "freehand mode needs a shell; drop --read-only/--sandbox off".into(),
+                    );
+                }
+                let root = root
+                    .canonicalize()
+                    .map_err(|e| format!("workspace {}: {e}", root.display()))?;
+                let mut writable = vec![root.clone()];
+                writable.extend(extra_writable.iter().cloned());
+                let mut env = crate::toolkit::safe_env();
+                env.extend(extra_env.clone());
+                let policy = SandboxPolicy {
+                    writable_roots: writable,
+                    read_deny_roots: options.read_deny_for(options.shell),
+                    allow_network: options.allow_network,
+                    timeout: options.shell_timeout,
+                    env,
+                    ..SandboxPolicy::default()
+                };
+                let mut registry = ToolRegistry::new();
+                registry.register(bash_tool_spec());
+                let router = match options.shell {
+                    #[cfg(target_os = "macos")]
+                    ShellBackend::Seatbelt => ToolRouter::new().route(
+                        ["bash"],
+                        BashExecutor::new(crate::sandbox::SeatbeltSandbox::default(), root, policy),
+                    ),
+                    _ => ToolRouter::new().route(
+                        ["bash"],
+                        BashExecutor::new(crate::sandbox::ProcessSandbox, root, policy),
+                    ),
+                };
+                Ok((registry, router))
+            }
+        }
+    }
+}
+
+/// The guided toolkit, with extra environment and writable roots for the shell.
+fn coding_toolkit_with(
+    root: &Path,
+    options: &ToolkitOptions,
+    extra_env: &BTreeMap<String, String>,
+    extra_writable: &[PathBuf],
+) -> Result<(ToolRegistry, ToolRouter<'static>), String> {
+    if extra_env.is_empty() && extra_writable.is_empty() {
+        return coding_toolkit(root, options);
+    }
+    let options = ToolkitOptions {
+        extra_env: extra_env.clone(),
+        extra_writable: extra_writable.to_vec(),
+        ..options.clone()
+    };
+    coding_toolkit(root, &options)
+}
+
+const DECOMPOSITION_NOTE: &str = "\
+You can decompose work into sub-calls from the shell. `arh -p --no-tools \"question\" < file` \
+makes one model call over the piped input and prints the answer; use it to read or summarise \
+more than fits comfortably in your context. `arh -p --approve auto \"subtask\"` runs a full \
+sub-agent in this workspace and prints its result. Shell loops can fan these out over many \
+items. Sub-calls start with a fresh context, so pass them everything they need.";
+
+fn freehand_prompt(root: &Path, self_managed: bool) -> String {
+    let mut prompt = format!(
+        "You are running inside a minimal agent harness. Each turn you may call the `bash` \
+         tool. Commands run with `sh` in the workspace root ({}) and return their combined \
+         output and exit code. Pass `timeout_s` (1-86400, default 120) for long commands; to \
+         run something in the background, redirect its output to a file and check on it \
+         later.\n\nAfter each turn, a line starting with `[harness]` reports the turn number, \
+         context size, tokens used, spend, and elapsed time.",
+        root.display()
+    );
+    if self_managed {
+        prompt.push_str(
+            "\n\nYour conversation history is the JSON array in the file at $ARH_CONTEXT \
+             (items of type user, assistant, tool_result, summary). You can edit it with \
+             ordinary shell commands, for example to replace a long tool output with what you \
+             learned from it. Edits are checked after each turn: every tool call must keep its \
+             result, and an invalid edit is reverted.",
+        );
+    }
+    prompt.push_str(
+        "\n\nWhen you reply without calling a tool, the run ends. Nothing else is decided for \
+         you. How you approach the task, how you use your context, and so on are all yours to \
+         manage.",
+    );
+    prompt
+}
+
+/// Facts about the workspace and toolchain, gathered once without spawning a shell.
+pub fn environment_snapshot(root: &Path) -> String {
+    let mut lines = vec![format!(
+        "Environment (collected at start): {} {}, workspace {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        root.display()
+    )];
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    format!("{name}/")
+                } else {
+                    name
+                }
+            })
+            .filter(|name| name != ".git/")
+            .collect();
+        names.sort();
+        let total = names.len();
+        names.truncate(40);
+        let more = if total > 40 {
+            format!(" (+{} more)", total - 40)
+        } else {
+            String::new()
+        };
+        lines.push(format!("Top level: {}{more}", names.join(" ")));
+    }
+    let manifests: &[(&str, &str)] = &[
+        ("Cargo.toml", "Rust (cargo)"),
+        ("package.json", "JavaScript/TypeScript"),
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("pyproject.toml", "Python (pyproject)"),
+        ("requirements.txt", "Python (pip)"),
+        ("uv.lock", "uv"),
+        ("go.mod", "Go"),
+        ("Makefile", "make"),
+        ("CMakeLists.txt", "CMake"),
+        ("pom.xml", "Java (maven)"),
+        ("build.gradle", "Java/Kotlin (gradle)"),
+        ("Gemfile", "Ruby"),
+        ("Dockerfile", "Docker"),
+    ];
+    let found: Vec<&str> = manifests
+        .iter()
+        .filter(|(file, _)| root.join(file).exists())
+        .map(|(_, label)| *label)
+        .collect();
+    if !found.is_empty() {
+        lines.push(format!("Project: {}", found.join(", ")));
+    }
+    if root.join(".git").exists()
+        && let Ok(head) = std::fs::read_to_string(root.join(".git/HEAD"))
+    {
+        let branch = head
+            .trim()
+            .strip_prefix("ref: refs/heads/")
+            .unwrap_or("detached");
+        lines.push(format!("Git branch: {branch}"));
+    }
+    let tools = [
+        "git", "rg", "python3", "uv", "pip3", "node", "npm", "pnpm", "cargo", "go", "java", "make",
+        "docker", "jq", "curl", "arh",
+    ];
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let available: Vec<&str> = tools
+        .iter()
+        .filter(|tool| dirs.iter().any(|dir| dir.join(tool).is_file()))
+        .copied()
+        .collect();
+    lines.push(format!("Tools on PATH: {}", available.join(" ")));
+    lines.join("\n")
+}
+
+/// Paths a command references as `$ARH_HARNESS_DIR/<path>` (or `${ARH_HARNESS_DIR}/<path>`).
+pub fn referenced_files(command: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for marker in ["$ARH_HARNESS_DIR/", "${ARH_HARNESS_DIR}/"] {
+        let mut rest = command;
+        while let Some(index) = rest.find(marker) {
+            let tail = &rest[index + marker.len()..];
+            let path: String = tail
+                .chars()
+                .take_while(|c| {
+                    !c.is_whitespace() && !matches!(c, '"' | '\'' | ';' | '|' | '&' | ')')
+                })
+                .collect();
+            if !path.is_empty() {
+                files.push(path);
+            }
+            rest = tail;
+        }
+    }
+    files
+}
+
+/// Runs a harness's plugin tools and hooks inside the sandbox.
+pub struct PluginRuntime<S: Sandbox> {
+    pub sandbox: S,
+    pub cwd: PathBuf,
+    pub policy: SandboxPolicy,
+    pub tools: Vec<CustomTool>,
+    pub hooks: Hooks,
+    /// Scratch directory for hook input files (must be readable by the sandbox).
+    pub scratch: PathBuf,
+}
+
+impl<S: Sandbox> PluginRuntime<S> {
+    fn run(
+        &mut self,
+        command: &str,
+        extra: &[(&str, String)],
+        timeout: u64,
+    ) -> Result<SandboxOutput, String> {
+        let mut policy = self.policy.clone();
+        policy.timeout = Duration::from_secs(timeout.max(1));
+        for (key, value) in extra {
+            policy.env.insert((*key).to_string(), value.clone());
+        }
+        self.sandbox.run(&SandboxRequest {
+            command: command.to_string(),
+            cwd: self.cwd.clone(),
+            policy,
+        })
+    }
+
+    fn hook_timeout(&self) -> u64 {
+        self.hooks.timeout_secs.unwrap_or(60)
+    }
+
+    /// Run a hook with `input` written to the file in `$ARH_HOOK_INPUT`.
+    fn run_hook(&mut self, command: &str, input: &Value) -> Result<SandboxOutput, String> {
+        std::fs::create_dir_all(&self.scratch).map_err(|e| e.to_string())?;
+        let file = self
+            .scratch
+            .join(format!("hook-{}.json", crate::new_id("in")));
+        std::fs::write(&file, input.to_string()).map_err(|e| e.to_string())?;
+        let timeout = self.hook_timeout();
+        let result = self.run(
+            command,
+            &[("ARH_HOOK_INPUT", file.display().to_string())],
+            timeout,
+        );
+        let _ = std::fs::remove_file(&file);
+        result
+    }
+
+    /// The bootstrap hook's output, if it has one and it succeeds.
+    pub fn bootstrap(&mut self) -> Option<String> {
+        let command = self.hooks.bootstrap.clone()?;
+        let timeout = self.hook_timeout();
+        let output = self.run(&command, &[], timeout).ok()?;
+        let text = output.stdout.trim().to_string();
+        (output.success && !text.is_empty()).then(|| clip_chars(&text, 4_000))
+    }
+
+    pub fn tool_names(&self) -> Vec<String> {
+        self.tools.iter().map(|tool| tool.name.clone()).collect()
+    }
+
+    /// Specs for the plugin tools.
+    pub fn tool_specs(&self) -> Vec<ToolSpec> {
+        self.tools
+            .iter()
+            .map(|tool| {
+                ToolSpec::new(&tool.name, &tool.description, tool.parameters.clone())
+                    .with_permission(if tool.read_only {
+                        Permission::Allow
+                    } else {
+                        Permission::Ask
+                    })
+                    .with_read_only(tool.read_only)
+                    .with_max_result_tokens(4_000)
+            })
+            .collect()
+    }
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let clipped: String = text.chars().take(max).collect();
+        format!("{clipped}\n[clipped]")
+    }
+}
+
+impl<S: Sandbox> ToolExecutor for PluginRuntime<S> {
+    fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+        let tool = self
+            .tools
+            .iter()
+            .find(|tool| tool.name == call.name)
+            .cloned()
+            .ok_or_else(|| format!("no plugin tool `{}`", call.name))?;
+        let output = self.run(
+            &tool.command,
+            &[
+                ("ARH_TOOL_ARGS", call.arguments.to_string()),
+                ("ARH_TOOL_NAME", tool.name.clone()),
+            ],
+            tool.timeout_secs,
+        )?;
+        let mut text = output.stdout;
+        if !output.stderr.trim().is_empty() {
+            text.push_str(&output.stderr);
+        }
+        if output.timed_out {
+            return Err(format!(
+                "{} timed out after {}s\n{text}",
+                tool.name, tool.timeout_secs
+            ));
+        }
+        if output.success {
+            Ok(text)
+        } else {
+            Err(format!(
+                "{} exited with {}\n{text}",
+                tool.name,
+                output
+                    .exit_code
+                    .map_or("a signal".to_string(), |c| c.to_string())
+            ))
+        }
+    }
+}
+
+impl<S: Sandbox> LoopHooks for PluginRuntime<S> {
+    fn tool_result(&mut self, call: &ToolCall, ok: bool, output: String) -> String {
+        let Some(command) = self.hooks.tool_result.clone() else {
+            return output;
+        };
+        let input =
+            json!({"tool": call.name, "arguments": call.arguments, "ok": ok, "output": output});
+        match self.run_hook(&command, &input) {
+            Ok(result) if result.success && !result.stdout.trim().is_empty() => result.stdout,
+            _ => output,
+        }
+    }
+
+    fn context(&mut self, transcript: &Transcript) -> Option<Result<Vec<TranscriptItem>, String>> {
+        let command = self.hooks.context.clone()?;
+        let input = serde_json::to_value(&transcript.items).ok()?;
+        match self.run_hook(&command, &input) {
+            Ok(result) if result.success => {
+                if result.stdout.trim().is_empty() {
+                    None
+                } else {
+                    Some(crate::agent_loop::parse_context_edit(&result.stdout))
+                }
+            }
+            Ok(result) => Some(Err(format!(
+                "context hook failed: {}",
+                result.stderr.trim()
+            ))),
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    fn verify(&mut self) -> Option<(bool, String)> {
+        let command = self.hooks.verify.clone()?;
+        let timeout = self.hook_timeout();
+        match self.run(&command, &[], timeout) {
+            Ok(output) => {
+                let mut text = output.stdout;
+                text.push_str(&output.stderr);
+                let text = if output.timed_out {
+                    format!("verification timed out after {timeout}s\n{text}")
+                } else {
+                    text
+                };
+                Some((output.success, text))
+            }
+            // A broken verifier must not trap the agent; report and accept.
+            Err(error) => Some((true, format!("verifier could not run: {error}"))),
+        }
+    }
+}
+
+/// Freehand's single tool.
+pub fn bash_tool_spec() -> ToolSpec {
+    ToolSpec::new(
+        "bash",
+        "Run a shell command in the workspace. Returns combined output and the exit code.",
+        json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout_s": {"type": "integer", "minimum": 1, "maximum": 86400}
+            },
+            "required": ["command"]
+        }),
+    )
+    .with_permission(Permission::Ask)
+    .with_read_only(false)
+    .with_max_result_tokens(6_000)
+}
+
+/// Executes `bash` calls with a per-call timeout chosen by the model.
+pub struct BashExecutor<S: Sandbox> {
+    pub sandbox: S,
+    pub cwd: PathBuf,
+    pub policy: SandboxPolicy,
+}
+
+impl<S: Sandbox> BashExecutor<S> {
+    pub fn new(sandbox: S, cwd: PathBuf, policy: SandboxPolicy) -> Self {
+        Self {
+            sandbox,
+            cwd,
+            policy,
+        }
+    }
+}
+
+impl<S: Sandbox> ToolExecutor for BashExecutor<S> {
+    fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+        let command = call
+            .arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or("bash requires a string `command`")?;
+        let mut policy = self.policy.clone();
+        if let Some(seconds) = call.arguments.get("timeout_s").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        }) {
+            policy.timeout = Duration::from_secs(seconds.clamp(1, 86_400));
+        }
+        let timeout = policy.timeout.as_secs();
+        let output = self.sandbox.run(&SandboxRequest {
+            command: command.to_string(),
+            cwd: self.cwd.clone(),
+            policy,
+        })?;
+        let mut text = output.stdout;
+        if !output.stderr.is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&output.stderr);
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        if output.truncated {
+            text.push_str("[output truncated]\n");
+        }
+        let status = match (output.exit_code, output.timed_out) {
+            (_, true) => format!("[timed out after {timeout}s]"),
+            (Some(code), _) => format!("[exit {code}]"),
+            (None, _) => "[killed by signal]".to_string(),
+        };
+        text.push_str(&status);
+        Ok(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("harness-cfg-{}", crate::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn presets_round_trip_and_validate() {
+        for preset in [HarnessConfig::guided(), HarnessConfig::freehand()] {
+            preset.validate().unwrap();
+            let json = serde_json::to_string(&preset).unwrap();
+            let back: HarnessConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, preset);
+        }
+        // Partial configs fill in defaults.
+        let partial: HarnessConfig = serde_json::from_str(r#"{"max_turns": 7}"#).unwrap();
+        assert_eq!(partial.max_turns, 7);
+        assert_eq!(partial.mode, HarnessMode::Guided);
+        let bad = HarnessConfig {
+            compact_at: 0.3,
+            compact_to: 0.5,
+            tools: Some(vec!["teleport".into()]),
+            ..HarnessConfig::guided()
+        };
+        let err = bad.validate().unwrap_err();
+        assert!(err.contains("compact_to must be below"));
+        assert!(err.contains("unknown tool `teleport`"));
+        assert!(HarnessConfig::load("nope-not-a-file.json").is_err());
+    }
+
+    #[test]
+    fn freehand_is_one_bash_tool_with_a_descriptive_prompt() {
+        let root = temp_root();
+        std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+        let config = HarnessConfig::freehand();
+        let options = ToolkitOptions {
+            shell: ShellBackend::Process,
+            ..ToolkitOptions::default()
+        };
+        let (registry, mut router) = config
+            .toolkit(&root, &options, &BTreeMap::new(), &[])
+            .unwrap();
+        assert_eq!(registry.len(), 1);
+        assert!(registry.get("bash").is_some());
+        let out = router
+            .execute(&ToolCall {
+                id: "1".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "echo hi; echo err >&2; exit 3"}),
+            })
+            .unwrap();
+        assert_eq!(out, "hi\nerr\n[exit 3]");
+        let out = router
+            .execute(&ToolCall {
+                id: "2".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "sleep 5", "timeout_s": 1}),
+            })
+            .unwrap();
+        assert!(out.ends_with("[timed out after 1s]"), "{out}");
+
+        let prompt = config.system_prompt(&root);
+        assert!(prompt.contains("Nothing else is decided for you."));
+        assert!(prompt.contains("$ARH_CONTEXT"));
+        assert!(prompt.contains("arh -p --no-tools"));
+        assert!(prompt.contains("Project: Rust (cargo)"));
+        assert!(prompt.split_whitespace().count() < 400, "stays short");
+        let loop_config = config.loop_config();
+        assert!(loop_config.meter);
+        assert_eq!(loop_config.max_repeated_calls, 0);
+    }
+
+    #[test]
+    fn guided_can_restrict_tools() {
+        let root = temp_root();
+        let config = HarnessConfig {
+            tools: Some(vec!["read_file".into(), "grep".into()]),
+            ..HarnessConfig::guided()
+        };
+        let options = ToolkitOptions {
+            shell: ShellBackend::Process,
+            ..ToolkitOptions::default()
+        };
+        let (registry, _) = config
+            .toolkit(&root, &options, &BTreeMap::new(), &[])
+            .unwrap();
+        let names: Vec<&str> = registry.specs().map(|spec| spec.name.as_str()).collect();
+        assert_eq!(names, vec!["grep", "read_file"]);
+    }
+
+    fn plugin_harness(root: &Path, config: Value, files: &[(&str, &str)]) -> HarnessConfig {
+        let dir = root.join("harness");
+        for (path, content) in files {
+            let file = dir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        HarnessConfig::load(dir.to_str().unwrap()).unwrap()
+    }
+
+    fn process() -> ToolkitOptions {
+        ToolkitOptions {
+            shell: ShellBackend::Process,
+            ..ToolkitOptions::default()
+        }
+    }
+
+    #[test]
+    fn plugin_tools_run_scripts_from_the_harness_folder() {
+        let root = temp_root();
+        let config = plugin_harness(
+            &root,
+            json!({
+                "custom_tools": [{
+                    "name": "echo_args",
+                    "description": "Echo the arguments",
+                    "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+                    "command": "sh \"$ARH_HARNESS_DIR/tools/echo.sh\"",
+                    "example": {"x": "1"}
+                }]
+            }),
+            &[(
+                "tools/echo.sh",
+                "printf 'got %s in %s' \"$ARH_TOOL_ARGS\" \"$(basename \"$PWD\")\"\n",
+            )],
+        );
+        let (registry, mut router) = config
+            .toolkit(&root, &process(), &BTreeMap::new(), &[])
+            .unwrap();
+        assert!(registry.get("echo_args").is_some_and(|spec| spec.read_only));
+        assert!(registry.get("read_file").is_some(), "built-in tools stay");
+        let out = router
+            .execute(&ToolCall {
+                id: "1".into(),
+                name: "echo_args".into(),
+                arguments: json!({"x": "hi"}),
+            })
+            .unwrap();
+        let workspace = root.canonicalize().unwrap();
+        let name = workspace.file_name().unwrap().to_string_lossy();
+        assert_eq!(out, format!("got {{\"x\":\"hi\"}} in {name}"));
+    }
+
+    #[test]
+    fn validation_rejects_broken_plugins() {
+        let root = temp_root();
+        let dir = root.join("bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |config: Value| {
+            std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+            HarnessConfig::load(dir.to_str().unwrap()).unwrap_err()
+        };
+        let err = write(json!({"custom_tools": [{
+            "name": "x", "description": "d", "command": "python3 \"$ARH_HARNESS_DIR/tools/missing.py\""
+        }]}));
+        assert!(err.contains("tools/missing.py` does not exist"), "{err}");
+        let err = write(json!({"hooks": {"verify": "sh $ARH_HARNESS_DIR/../escape.sh"}}));
+        assert!(err.contains("inside the harness folder"), "{err}");
+        let err = write(
+            json!({"custom_tools": [{"name": "read_file", "description": "d", "command": "true"}]}),
+        );
+        assert!(err.contains("already taken"), "{err}");
+        let err = write(
+            json!({"custom_tools": [{"name": "Bad Name", "description": "d", "command": "true"}]}),
+        );
+        assert!(err.contains("snake_case"), "{err}");
+        assert_eq!(
+            referenced_files(
+                r#"python3 "$ARH_HARNESS_DIR/tools/a.py" | sh ${ARH_HARNESS_DIR}/hooks/b.sh"#
+            ),
+            vec!["tools/a.py", "hooks/b.sh"]
+        );
+    }
+
+    #[test]
+    fn hooks_filter_output_and_verify_before_finishing() {
+        use crate::agent_loop::{Agent, ModelClient, ModelReply, ModelRequest};
+        use crate::session::{EndReason, EventKind};
+        let root = temp_root();
+        let config = plugin_harness(
+            &root,
+            json!({
+                "hooks": {
+                    "tool_result": "sh \"$ARH_HARNESS_DIR/hooks/filter.sh\"",
+                    "verify": "test -f ok.flag || { echo 'tests failed: ok.flag missing'; touch ok.flag; exit 1; }"
+                }
+            }),
+            &[(
+                "hooks/filter.sh",
+                "grep -o '\"output\":\"[a-z]*' \"$ARH_HOOK_INPUT\" | sed 's/.*:\"/FILTERED:/'\n",
+            )],
+        );
+        let mut hooks = config
+            .plugin_runtime(
+                &root,
+                &process(),
+                &BTreeMap::new(),
+                &[],
+                root.join(".scratch"),
+            )
+            .unwrap()
+            .unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.register(ToolSpec::new("probe", "p", json!({})).with_permission(Permission::Allow));
+        struct Probe;
+        impl ToolExecutor for Probe {
+            fn execute(&mut self, _call: &ToolCall) -> Result<String, String> {
+                Ok("noisy".into())
+            }
+        }
+        struct Script(Vec<ModelReply>, Vec<String>);
+        impl ModelClient for Script {
+            fn complete(&mut self, request: &ModelRequest) -> Result<ModelReply, String> {
+                self.1.push(request.prompt());
+                Ok(self.0.remove(0))
+            }
+        }
+        let mut model = Script(
+            vec![
+                ModelReply {
+                    tool_calls: vec![ToolCall {
+                        id: "c1".into(),
+                        name: "probe".into(),
+                        arguments: json!({}),
+                    }],
+                    ..ModelReply::default()
+                },
+                ModelReply::text("done"),
+                ModelReply::text("done, verified"),
+            ],
+            Vec::new(),
+        );
+        let mut executor = Probe;
+        let mut approver = crate::tools::DenyAsk;
+        let run = {
+            let mut agent = Agent::new(
+                crate::model_profile::generic_autoregressive(),
+                LoopConfig {
+                    retry_backoff_ms: 0,
+                    ..LoopConfig::default()
+                },
+                &tools,
+                &mut model,
+                &mut executor,
+                &mut approver,
+            )
+            .with_hooks(&mut hooks);
+            agent.run("task", "system")
+        };
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(run.final_text, "done, verified");
+        // The tool output the model saw went through the filter hook.
+        assert!(model.1[1].contains("FILTERED:noisy"), "{}", model.1[1]);
+        // The first "done" failed verification and the reason went back to the model.
+        assert!(model.1[2].contains("tests failed: ok.flag missing"));
+        let verdicts: Vec<bool> = run
+            .session
+            .events
+            .iter()
+            .filter_map(|event| match event.kind {
+                EventKind::Verification { passed, .. } => Some(passed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(verdicts, vec![false, true]);
+    }
+}

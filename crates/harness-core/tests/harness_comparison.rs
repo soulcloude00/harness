@@ -44,7 +44,8 @@ impl ModelClient for EvidenceModel {
             .transcript
             .items
             .iter()
-            .filter(|item| matches!(item, TranscriptItem::ToolResult { .. }))
+            // Only successful results are evidence; a rejected or failed call teaches nothing.
+            .filter(|item| matches!(item, TranscriptItem::ToolResult { ok: true, .. }))
             .count();
         if self.requires_tool && saw_tool_results < self.tool_rounds {
             return Ok(ModelReply {
@@ -163,12 +164,18 @@ impl BenchmarkScaffold for AblationScaffold {
                 compact_at: 0.5,
                 compact_to: 0.3,
                 max_cost: None,
+                retry_backoff_ms: 0,
+                // The scripted policy gathers evidence by re-reading one file; the repeat guard
+                // would (correctly) cut that short, so it is off for this synthetic task.
+                max_repeated_calls: 0,
+                meter: false,
             }
         } else if self.full {
             LoopConfig {
                 max_turns: 6,
                 max_retries: 2,
                 reserve_output: 2_000,
+                retry_backoff_ms: 0,
                 ..LoopConfig::default()
             }
         } else {

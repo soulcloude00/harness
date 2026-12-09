@@ -138,17 +138,29 @@ impl Transcript {
     /// are attached to the assistant turn that produced them. Compaction summaries are not
     /// recoverable from the log, so masked content is reconstructed from the original events.
     pub fn from_session(session: &SessionLog) -> Self {
+        // Calls whose outcome is logged as a tool result; for those, a rejection is replayed from
+        // the result (which carries the call id), not as a free-standing policy note.
+        let answered: std::collections::BTreeSet<&str> = session
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
         let mut transcript = Self::new();
         for event in &session.events {
             match &event.kind {
                 EventKind::UserMessage { text } => {
                     transcript.push(TranscriptItem::User { text: text.clone() });
                 }
-                EventKind::ModelReply { text, .. } => {
-                    if !text.is_empty() {
+                EventKind::ModelReply {
+                    text, tool_calls, ..
+                } => {
+                    if !text.is_empty() || !tool_calls.is_empty() {
                         transcript.push(TranscriptItem::Assistant {
                             text: text.clone(),
-                            tool_calls: Vec::new(),
+                            tool_calls: tool_calls.clone(),
                         });
                     }
                 }
@@ -157,6 +169,10 @@ impl Transcript {
                     tool,
                     arguments,
                 } => {
+                    // Newer logs carry the calls on the reply itself; older logs only have these.
+                    if transcript.has_tool_call(call_id) {
+                        continue;
+                    }
                     let call = ToolCall {
                         id: call_id.clone(),
                         name: tool.clone(),
@@ -187,11 +203,22 @@ impl Transcript {
                         truncated: *truncated,
                     });
                 }
+                EventKind::TranscriptEdited { items, .. } => {
+                    transcript.items = items.clone();
+                }
+                EventKind::Verification {
+                    passed: false,
+                    output,
+                } => {
+                    transcript.push(TranscriptItem::User {
+                        text: crate::agent_loop::verification_feedback(output),
+                    });
+                }
                 EventKind::Approval {
+                    call_id,
                     tool,
                     decision: crate::tools::ApprovalDecision::Rejected,
-                    ..
-                } => {
+                } if !answered.contains(call_id.as_str()) => {
                     transcript.push(TranscriptItem::PolicyRejection {
                         tool: tool.clone(),
                         reason: "rejected by policy".into(),
@@ -201,6 +228,15 @@ impl Transcript {
             }
         }
         transcript
+    }
+
+    fn has_tool_call(&self, call_id: &str) -> bool {
+        self.items.iter().any(|item| match item {
+            TranscriptItem::Assistant { tool_calls, .. } => {
+                tool_calls.iter().any(|call| call.id == call_id)
+            }
+            _ => false,
+        })
     }
 }
 
@@ -224,6 +260,7 @@ mod tests {
             text: "I will read it".into(),
             usage: crate::cost::Usage::default(),
             trace: None,
+            tool_calls: Vec::new(),
         });
         log.record(EventKind::ToolCall {
             call_id: "c1".into(),
@@ -247,6 +284,7 @@ mod tests {
             text: "done".into(),
             usage: crate::cost::Usage::default(),
             trace: None,
+            tool_calls: Vec::new(),
         });
         log
     }
@@ -295,6 +333,47 @@ mod tests {
         assert!(matches!(
             &transcript.items[0],
             TranscriptItem::PolicyRejection { tool, .. } if tool == "write_file"
+        ));
+    }
+
+    #[test]
+    fn replays_rejected_calls_as_answered_tool_results() {
+        let call = ToolCall {
+            id: "c9".into(),
+            name: "shell".into(),
+            arguments: serde_json::json!({"command": "rm -rf /"}),
+        };
+        let mut log = SessionLog::new();
+        log.record(EventKind::ModelReply {
+            request_id: "r1".into(),
+            text: String::new(),
+            usage: crate::cost::Usage::default(),
+            trace: None,
+            tool_calls: vec![call],
+        });
+        log.record(EventKind::Approval {
+            call_id: "c9".into(),
+            tool: "shell".into(),
+            decision: ApprovalDecision::Rejected,
+        });
+        log.record(EventKind::ToolResult {
+            call_id: "c9".into(),
+            tool: "shell".into(),
+            ok: false,
+            output: "rejected by policy".into(),
+            truncated: false,
+        });
+        let transcript = Transcript::from_session(&log);
+        // Every proposed call is answered by a result carrying its id, which is what
+        // OpenAI/Anthropic require of the next request.
+        assert_eq!(transcript.len(), 2);
+        assert!(matches!(
+            &transcript.items[0],
+            TranscriptItem::Assistant { tool_calls, .. } if tool_calls[0].id == "c9"
+        ));
+        assert!(matches!(
+            &transcript.items[1],
+            TranscriptItem::ToolResult { call_id, ok: false, .. } if call_id == "c9"
         ));
     }
 

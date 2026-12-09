@@ -9,6 +9,8 @@ SubQ Savant 1.4 (4M-token window).
   log, tools/sandbox, provider adapters, cost accounting, benchmarks).
 - `harness-cli` (`arh`): the command-line interface.
 - `harness-app` (`research-harness`): the native desktop UI.
+- `harness-tui`: flokr-style terminal dashboard components (agent sidebar with live status,
+  approval cards, braille graphs) used by `arh swarm` and `arh watch`.
 
 ## Requirements
 
@@ -17,60 +19,137 @@ campaign evaluators), `curl` (HTTP transports and source ingestion), `pdftotext`
 
 ## Quick start
 
-From the repository root:
-
 ```bash
-# Run the CLI without installing anything:
-cargo run -p harness-cli -- --help
-
-# Or install the `arh` binary into ~/.cargo/bin:
-cargo install --path crates/harness-cli
-arh --help
+cargo install --path crates/harness-cli     # installs `arh`
+cd your-project
+arh                                         # that's it
 ```
 
-Open the desktop UI with:
+`arh` is the whole interface: an interactive coding agent in the terminal. Everything else
+lives inside it behind `/`. For scripts there is one headless form, `arh -p`.
 
 ```bash
-cargo run -p harness-app
+arh                                   # open the UI in this directory
+arh "fix the failing test"            # open it and send a prompt
+arh -c                                # continue this project's last session
+arh -p "make the tests pass"          # headless: run to completion, print, exit 0 on success
+cat build.log | arh -p --no-tools "list the distinct errors"   # one bounded model call
 ```
 
-## Talk to a model
+## Inside the UI
 
-`arh chat` is an interactive REPL with streaming output, a sandboxed shell tool (asks before each
-command), and resumable sessions. `arh ask` is the one-shot form.
+| Command | What it does |
+|---|---|
+| `/model` | pick a model (live list with context window, price, owner; `tab` → endpoints) |
+| `/endpoint NAME [URL]` | switch provider: `local`, `anthropic`, `openai`, `gemini`, `openrouter`, `ollama`, `opencode-free`, `demo`, … |
+| `/key KEY` | store an API key for the current endpoint (per endpoint, file mode 0600, never shown) |
+| `/harness` | show or switch the harness: `guided`, `freehand`, or an evolved one |
+| `/improve [N]` | let the harness improve itself (below); `/improve stop` cancels |
+| `/settings` | tool display, animations, smooth streaming, mouse, approvals |
+| `/resume`, `/clear` | saved sessions (per project) / new session |
+| `/copy` | copy the last reply · or drag across any text to select it, which copies on release |
+| `/cost`, `/diff`, `/tools`, `/approve`, `/view`, `/expand`, `/help` | the rest |
 
-```bash
-export OPENCODE_API_KEY=...            # OpenCode Console / Zen free models
-arh chat --endpoint opencode --model subq-savant-1.4-free
+Keys:
+- `esc` interrupts the agent mid-stream; anything you type while it works is queued.
+- `@` attaches a file (fuzzy completion).
+- `ctrl+t` cycles tool display: full / compact / hidden. `ctrl+o` expands tool output.
+- `shift+enter` adds a new line.
+- Approval cards: `y` once, `a` always (per tool, or per program for shell), `n` deny.
 
-# Keyless free-tier relay (no API key; subject to OpenCode's free usage limits):
-arh chat --endpoint opencode-free --model <free-model-id>
+Settings and the active harness per model live in `~/.config/arh/config.json`. API keys live separately in `keys.json` (mode 0600). Sessions live in `~/.local/share/arh/`.
 
-# Any OpenAI-compatible server, keyless (llama.cpp, Ollama, LM Studio, vLLM):
-arh chat --base-url http://localhost:8080/v1 --keyless --model <model-id>
+**Security model**
+- The agent's shell, Freehand's `bash`, every plugin script, and the `/improve` proposer run in a sandbox. On macOS that's Seatbelt, which confines writes to the workspace and **denies reading `keys.json`**, so neither a model nor a prompt injection can read your stored keys.
+- The shell environment never carries credentials.
+- Destructive commands are always denied.
+- `arh -p` sub-calls made from inside the sandbox get a key only if you turn on `/settings` → *Share key with sub-calls*. Otherwise sub-calls are simply not offered for endpoints that need a key.
+- Linux currently uses the process backend, which provides timeouts, a clean environment, and cwd containment but no OS-level read/write confinement, so run agents in a container there.
 
-# Override one preset field instead:
-arh ask --endpoint opencode-free --model <free-model-id> --base-url https://opencode.ai/zen/v1 "hi"
+## The harness improves itself
 
-# One-shot:
-arh ask --endpoint opencode --model subq-savant-1.4-free "explain this error: ..."
+`/improve` runs a Meta-Harness search (arXiv 2603.28052) for the model you are using. It can change **anything about the harness that doesn't need recompiling**: prompts and settings, and also **new code**, meaning new tools and loop hooks written as scripts. That's what makes it work the same on any machine where `arh` is installed, with no Rust toolchain.
 
-# SubQ's own endpoint:
-export SUBQ_API_KEY=...
-arh chat --endpoint subq --model subq-savant-1.4 --profile subq-savant-1.4
+1. **Seeds.** The `guided` and `freehand` presets, plus your current harness, run against a task suite with executable checks. The suite is your project's `.arh/suite.jsonl` (`/improve init` writes a starter one), or a bundled coding suite.
+2. **Proposals.** A proposer agent reads every candidate's config, scripts, scores, and raw traces, then writes new harness folders. On macOS it also gets a sandboxed shell, confined to its proposals folder, so it can test its scripts. It can write nothing else.
+3. **Validation gate.** Each proposal must pass before it costs any evaluation:
+   - the config validates;
+   - referenced scripts exist inside the folder;
+   - scripts parse;
+   - every new tool runs its example successfully.
+4. **Scoring.** Survivors run in a sandbox, and the evaluator (which the search cannot change) scores them on a Pareto frontier of pass rate against tokens.
+5. **Confirmation.** If a challenger beats the current harness, both re-run on fresh attempts before anything changes. In testing, two *identical* configs differed by about 30% in tokens between draws, so a single lucky run must not count. Identical proposals are rejected before evaluation.
+6. **Guarded adoption.** The winner is adopted only if, on the combined runs:
+   - its pass rate is at least the current harness's;
+   - it is clearly better (a higher pass rate, or at least 20% fewer tokens per solved task);
+   - it holds up on held-out tasks.
 
-# Persist and resume a chat:
-arh chat --endpoint opencode --model subq-savant-1.4-free --session .chat.jsonl
+   Adoption copies the whole folder (config and scripts) and swaps it in atomically.
+
+Adopted harnesses are kept **per model**, and each `/improve` builds on the previous search. One search runs per model at a time (it's locked), and scratch workspaces are cleaned up.
+
+## Write your own harness
+
+A harness is a folder: `config.json`, plus optional `tools/` and `hooks/` scripts. Select it with `/harness /path/to/folder` or `--harness`. `examples/harnesses/test-first/` is a complete example: a `run_tests` tool that shows only failures, and a `verify` hook that won't accept "done" while tests fail.
+
+```json
+{
+  "name": "test-first",
+  "mode": "guided",
+  "custom_tools": [{
+    "name": "run_tests",
+    "description": "Run the tests; show failures only",
+    "parameters": {"type": "object", "properties": {}},
+    "command": "sh \"$ARH_HARNESS_DIR/tools/run_tests.sh\"",
+    "read_only": true, "timeout_secs": 600, "example": {}
+  }],
+  "hooks": { "verify": "sh \"$ARH_HARNESS_DIR/hooks/verify.sh\"" }
+}
 ```
 
-Useful discovery commands:
+| Plugin | Input | Effect |
+|---|---|---|
+| tool | `$ARH_TOOL_ARGS` (JSON) | stdout is the result; a non-zero exit is an error |
+| `bootstrap` hook | none | stdout is appended to the system prompt once |
+| `tool_result` hook | `$ARH_HOOK_INPUT`: `{tool, arguments, ok, output}` | stdout replaces what the model sees |
+| `context` hook | `$ARH_HOOK_INPUT`: the context as a JSON array | stdout is the new context (validated), or empty to keep it |
+| `verify` hook | none (runs in the workspace) | exit 0 accepts "done"; otherwise the output goes back to the model (up to 2 rounds) |
 
-```bash
-arh models          # capability profiles: window, modes, caching, pricing
-arh endpoints       # endpoint presets, base URLs, and the env var each reads
-```
+Every plugin runs inside the same sandbox as the agent, with a timeout. Scripts are referenced as `$ARH_HARNESS_DIR/...` and must stay inside the folder.
 
-`chat` requires `--model`; `REPL` is not an argument (the REPL is what `chat` opens).
+## Harness design: three papers
+
+The harness is one declarative `HarnessConfig` (prompt, tools, compaction, meter, context policy), selected with `/harness`, `--harness guided|freehand|file.json`, or adopted by `/improve`.
+
+- **Freehand** (Microsoft, arXiv 2612.02442). `freehand` gives the model:
+  - one `bash` tool, with a timeout the model chooses for each call;
+  - a short, descriptive prompt;
+  - a facts-only meter line after each turn;
+  - a self-managed context: the model may edit its history at `$ARH_CONTEXT`, and every edit is validated, logged, and replayable.
+
+  Compaction is last-resort only. The paper reports frontier models doing better with less scaffolding and weaker ones doing worse, which is why `guided` (typed tools, prescriptive prompt) stays the default until `/improve` finds otherwise for your model.
+- **Meta-Harness** (Stanford/MIT, arXiv 2603.28052): `/improve`, above. The proposer sees raw traces, not summaries, and the evaluator is immutable.
+- **The Mismanaged Geniuses Hypothesis** (Zhang, Li, Khattab, 2026). Decomposition through code:
+  - agents can call `arh -p --no-tools "q" < file` (one bounded model call) or `arh -p "subtask"` (a sub-agent) from the shell, and fan them out with loops;
+  - nesting is capped at depth 3, and sub-call cost rolls into the parent's meter.
+
+All front ends share one agent loop. It provides:
+- cache-aware context planning and a compaction ladder;
+- retries with backoff, never repeating a call that can't succeed;
+- schema validation before tools run, and a repeat-call guard;
+- cancellation that aborts in-flight requests;
+- a sandboxed shell (Seatbelt on macOS) with a credential-free environment, and workspace-confined file tools;
+- a policy that always denies destructive commands;
+- an event-sourced, replayable session log.
+
+## Advanced commands
+
+These are hidden from `--help` but stay available for automation:
+- `arh swarm` (parallel agents on a dashboard);
+- `arh evolve` (the search behind `/improve`);
+- `arh config`, `arh replay`, `arh models`, `arh endpoints`, `arh tools`;
+- `arh swebench`;
+- the research-campaign commands below.
 
 ## Research campaigns
 
@@ -82,6 +161,7 @@ arh run /tmp/demo --iterations 5         # several iterations
 arh report /tmp/demo                    # markdown report
 arh ingest /tmp/demo https://example.com/paper.pdf
 arh prompt /tmp/demo                    # prompt for the next agent iteration
+arh watch /tmp/demo --run 5             # live dashboard while iterations run
 ```
 
 Modes: `training`, `literature`, `benchmark`, `meta`.

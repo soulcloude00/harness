@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod glyphs;
 mod state;
 mod view;
 mod worker;
@@ -12,8 +13,13 @@ fn setup(s: &mut AppState, waker: Waker) {
     worker::start_discovery(s);
 }
 
-fn poll(s: &mut AppState, _: f64, _: &mut Tx) -> bool {
-    worker::drain_events(s)
+fn poll(s: &mut AppState, t: f64, _: &mut Tx) -> bool {
+    let changed = worker::drain_events(s);
+    // Animate the spinner only while something is running, and only when its frame changes.
+    let frame = glyphs::frame_index(t);
+    let animate = (s.busy() || s.auto_loop) && frame != s.spin_frame;
+    s.spin_frame = frame;
+    changed || animate
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
@@ -43,11 +49,89 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
     }
 }
 
+/// Snapshot scene: a ledger with every status the UI distinguishes, plus a running job.
+fn sample_campaign(s: &mut AppState) {
+    use harness_core::{CampaignLedger, ExperimentRecord, ExperimentStatus, default_config};
+    use std::path::PathBuf;
+    let root = PathBuf::from("/tmp/arh-demo");
+    let config = default_config(
+        harness_core::ResearchMode::Benchmark,
+        root.clone(),
+        "Tokenizer speedups",
+    );
+    let mut ledger = CampaignLedger::new(config);
+    let rows = [
+        (
+            ExperimentStatus::Keep,
+            Some(15.14),
+            "Establish the untouched baseline",
+        ),
+        (
+            ExperimentStatus::Keep,
+            Some(15.62),
+            "Cache merge ranks in a flat table",
+        ),
+        (
+            ExperimentStatus::Discard,
+            Some(15.40),
+            "Unroll the pair-merge loop",
+        ),
+        (ExperimentStatus::Crash, None, "Switch to SIMD byte classes"),
+        (
+            ExperimentStatus::Keep,
+            Some(16.31),
+            "Reuse the scratch buffer across calls",
+        ),
+        (
+            ExperimentStatus::WaitingForHuman,
+            None,
+            "Agent prompt written; waiting for edits",
+        ),
+        (
+            ExperimentStatus::Running,
+            None,
+            "Batch pre-tokenization by script",
+        ),
+    ];
+    for (index, (status, metric, hypothesis)) in rows.into_iter().enumerate() {
+        ledger.experiments.push(ExperimentRecord {
+            id: format!("exp-{index}"),
+            iteration: index + 1,
+            created_at: 0,
+            finished_at: None,
+            is_baseline: index == 0,
+            hypothesis: hypothesis.into(),
+            mutation_summary: String::new(),
+            status,
+            metric_value: metric,
+            memory_mb: Some(8.0),
+            metrics: Default::default(),
+            duration_secs: metric.map(|_| 2.0),
+            commit_before: None,
+            commit_after: None,
+            artifact_dir: root.join(format!("artifacts/exp-{index}")),
+            prompt_file: root.join("prompt.md"),
+            log_file: root.join("run.log"),
+            decision_reason: format!("{} decision", status.label()),
+            log_tail: String::new(),
+            tags: Vec::new(),
+        });
+    }
+    s.campaigns = vec![root.clone()];
+    s.selected_root = Some(root);
+    s.ledger = Some(ledger);
+    s.select_latest_experiment();
+    s.composer_open = false;
+    s.auto_loop = true;
+    s.busy_jobs = 1;
+    s.spin_frame = 2;
+}
+
 fn main() {
     #[cfg(target_os = "macos")]
     rune::prewarm_gpu();
     rune::run(AppSpec::<AppState> {
-        scenes: &[("default", |_| {})],
+        scenes: &[("default", |_| {}), ("campaign", sample_campaign)],
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),

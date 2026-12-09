@@ -63,6 +63,10 @@ pub enum EventKind {
         usage: Usage,
         #[serde(default)]
         trace: Option<GenerationTrace>,
+        /// Tool calls proposed in this reply, so replay can rebuild the exact assistant turn even
+        /// for calls that were rejected and never executed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_calls: Vec<crate::tools::ToolCall>,
     },
     ToolCall {
         call_id: String,
@@ -89,6 +93,22 @@ pub enum EventKind {
     },
     Error {
         message: String,
+    },
+    /// The model edited its own context file and the edit was adopted.
+    TranscriptEdited {
+        items_before: usize,
+        items: Vec<crate::transcript::TranscriptItem>,
+    },
+    /// A verify hook judged the model's finished work.
+    Verification {
+        passed: bool,
+        output: String,
+    },
+    /// The loop refused to repeat an identical tool call.
+    LoopGuard {
+        call_id: String,
+        tool: String,
+        repeats: usize,
     },
     TurnFinished {
         turn: usize,
@@ -227,6 +247,7 @@ mod tests {
                 output_tokens: 20,
             },
             trace: None,
+            tool_calls: Vec::new(),
         });
         log.record(EventKind::ToolCall {
             call_id: "call-1".into(),

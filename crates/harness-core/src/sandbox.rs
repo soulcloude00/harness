@@ -90,6 +90,31 @@ pub trait Sandbox {
     fn run(&mut self, request: &SandboxRequest) -> Result<SandboxOutput, String>;
 }
 
+impl<T: Sandbox + ?Sized> Sandbox for Box<T> {
+    fn backend(&self) -> &'static str {
+        (**self).backend()
+    }
+
+    fn isolation(&self) -> SandboxIsolation {
+        (**self).isolation()
+    }
+
+    fn run(&mut self, request: &SandboxRequest) -> Result<SandboxOutput, String> {
+        (**self).run(request)
+    }
+}
+
+/// The strongest sandbox available on this platform.
+pub fn best_sandbox() -> Box<dyn Sandbox + Send> {
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/usr/bin/sandbox-exec").exists() {
+            return Box::new(SeatbeltSandbox::default());
+        }
+    }
+    Box::new(ProcessSandbox)
+}
+
 fn validate_request(request: &SandboxRequest) -> Result<(), String> {
     if !request.cwd.is_dir() {
         return Err(format!("cwd is not a directory: {}", request.cwd.display()));

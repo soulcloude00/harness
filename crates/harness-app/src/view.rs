@@ -5,6 +5,7 @@ use rune_kit::{
     SegmentedControl, TextInput, glyphs,
 };
 
+use crate::glyphs as marks;
 use crate::state::AppState;
 use crate::worker;
 
@@ -80,9 +81,11 @@ fn titlebar(s: &AppState, k: &Kit) -> El {
         .build(k)
         .key("toggle-composer");
     let busy = if s.busy() {
-        format!("{} job(s)", s.busy_jobs)
+        format!("{} {} job(s)", marks::spin(s.spin_frame), s.busy_jobs)
+    } else if s.auto_loop {
+        format!("{} loop running", marks::spin(s.spin_frame))
     } else {
-        "idle".to_string()
+        format!("{} idle", marks::QUIET)
     };
     row()
         .key("titlebar")
@@ -158,11 +161,22 @@ fn sidebar(s: &AppState, k: &Kit) -> El {
                 s.auto_loop = false;
                 worker::load_campaign(s, path.clone());
             })
-            .child(el().size(7.0, 7.0).radius(4.0).fill(if selected {
-                k.c.success.icon
-            } else {
-                k.c.icon_faint
-            }))
+            .child(
+                text(if selected && (s.busy() || s.auto_loop) {
+                    marks::spin(s.spin_frame)
+                } else if selected {
+                    marks::LED
+                } else {
+                    marks::QUIET
+                })
+                .font(TextStyle::new(18.0, 700.0))
+                .color(if selected {
+                    k.c.success.icon
+                } else {
+                    k.c.icon_faint
+                })
+                .w(14.0),
+            )
             .child(
                 col()
                     .grow(1.0)
@@ -588,7 +602,12 @@ fn experiment_row(s: &AppState, e: &ExperimentRecord, k: &Kit) -> El {
             },
         )
         .on_press(move |s: &mut AppState| s.selected_experiment = Some(id.clone()))
-        .child(el().size(8.0, 8.0).radius(4.0).fill(color))
+        .child(
+            text(marks::status(e.status, s.spin_frame))
+                .font(mark_font(e.status))
+                .color(color)
+                .w(14.0),
+        )
         .child(
             col()
                 .w(52.0)
@@ -930,4 +949,15 @@ fn h_rule(k: &Kit) -> El {
 
 fn v_rule(k: &Kit) -> El {
     el().w(1.0).h_full().fill(k.c.border_base)
+}
+
+/// Braille, the middle dot, and the chevron draw small in fallback fonts; ✓ and ● do not.
+fn mark_font(status: ExperimentStatus) -> TextStyle {
+    match status {
+        ExperimentStatus::Keep
+        | ExperimentStatus::Crash
+        | ExperimentStatus::Timeout
+        | ExperimentStatus::Blocked => TextStyle::new(14.0, 700.0),
+        _ => TextStyle::new(20.0, 800.0),
+    }
 }

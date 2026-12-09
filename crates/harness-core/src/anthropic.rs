@@ -94,6 +94,9 @@ impl<T: HttpTransport> AnthropicClient<T> {
         if let Some(top_p) = request.generation.sampling.top_p {
             body["top_p"] = json!(top_p);
         }
+        if let Some(effort) = &request.generation.sampling.reasoning_effort {
+            body["output_config"] = json!({ "effort": effort });
+        }
         let tools = anthropic_tools(&request.tools);
         if request.generation.tool_protocol == crate::generation::ToolProtocol::NativeJson
             && request
@@ -220,8 +223,8 @@ impl<T: HttpTransport> AnthropicClient<T> {
     }
 }
 
-impl<T: HttpTransport> ModelClient for AnthropicClient<T> {
-    fn complete(&mut self, request: &ModelRequest) -> Result<ModelReply, String> {
+impl<T: HttpTransport> AnthropicClient<T> {
+    fn complete_inner(&mut self, request: &ModelRequest) -> Result<ModelReply, String> {
         let headers = self.headers()?;
         let body = self.build_request(request).to_string();
         let raw = self
@@ -230,12 +233,34 @@ impl<T: HttpTransport> ModelClient for AnthropicClient<T> {
         self.parse_response(&raw)
     }
 
-    fn complete_streaming(
+    fn complete_streaming_inner(
         &mut self,
         request: &ModelRequest,
         on_event: &mut dyn FnMut(&StreamEvent),
     ) -> Result<ModelReply, String> {
         self.stream(request, on_event)
+    }
+}
+
+impl<T: HttpTransport> ModelClient for AnthropicClient<T> {
+    fn complete(&mut self, request: &ModelRequest) -> Result<ModelReply, String> {
+        let result = self.complete_inner(request);
+        match crate::provider::effort_fallback(request, &result) {
+            Some(plain) => self.complete_inner(&plain),
+            None => result,
+        }
+    }
+
+    fn complete_streaming(
+        &mut self,
+        request: &ModelRequest,
+        on_event: &mut dyn FnMut(&StreamEvent),
+    ) -> Result<ModelReply, String> {
+        let result = self.complete_streaming_inner(request, on_event);
+        match crate::provider::effort_fallback(request, &result) {
+            Some(plain) => self.complete_streaming_inner(&plain, on_event),
+            None => result,
+        }
     }
 }
 
@@ -294,16 +319,20 @@ pub fn build_messages(request: &ModelRequest) -> Vec<Value> {
                 }
             }
             TranscriptItem::ToolResult {
-                call_id, output, ..
+                call_id,
+                ok,
+                output,
+                ..
             } => {
-                messages.push(json!({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": call_id,
-                        "content": output,
-                    }],
-                }));
+                let mut block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "content": output,
+                });
+                if !ok {
+                    block["is_error"] = json!(true);
+                }
+                messages.push(json!({"role": "user", "content": [block]}));
             }
             TranscriptItem::PolicyRejection { tool, reason } => {
                 messages.push(json!({
@@ -322,7 +351,38 @@ pub fn build_messages(request: &ModelRequest) -> Vec<Value> {
     if !request.task.trim().is_empty() {
         messages.push(json!({"role": "user", "content": request.task}));
     }
-    messages
+    merge_same_role(messages)
+}
+
+/// Merge adjacent messages with the same role into one message of content blocks. All tool
+/// results answering one assistant turn must travel in a single user message (results first),
+/// and the Messages API expects user and assistant turns to alternate.
+fn merge_same_role(messages: Vec<Value>) -> Vec<Value> {
+    fn blocks(content: &Value) -> Vec<Value> {
+        match content {
+            Value::Array(items) => items.clone(),
+            Value::String(text) => vec![json!({"type": "text", "text": text})],
+            other => vec![json!({"type": "text", "text": other.to_string()})],
+        }
+    }
+    let mut merged: Vec<Value> = Vec::with_capacity(messages.len());
+    for message in messages {
+        if let Some(last) = merged.last_mut()
+            && last["role"] == message["role"]
+        {
+            let mut combined = blocks(&last["content"]);
+            let incoming = blocks(&message["content"]);
+            // tool_result blocks must precede any text in a user message.
+            let (results, rest): (Vec<Value>, Vec<Value>) = combined
+                .drain(..)
+                .chain(incoming)
+                .partition(|block| block["type"] == "tool_result");
+            last["content"] = Value::Array(results.into_iter().chain(rest).collect());
+            continue;
+        }
+        merged.push(message);
+    }
+    merged
 }
 
 fn anthropic_tools(tools: &[ToolSpec]) -> Vec<Value> {
@@ -580,8 +640,11 @@ mod tests {
         assert_eq!(body["messages"][0]["content"][1]["input"]["path"], "a.rs");
         assert_eq!(body["messages"][1]["content"][0]["type"], "tool_result");
         assert_eq!(body["messages"][1]["content"][0]["tool_use_id"], "toolu_1");
-        assert_eq!(body["messages"][2]["role"], "user");
-        assert_eq!(body["messages"][2]["content"], "do it");
+        // The live task joins the tool results in one user turn, after them.
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(body["messages"][1]["role"], "user");
+        assert_eq!(body["messages"][1]["content"][1]["type"], "text");
+        assert_eq!(body["messages"][1]["content"][1]["text"], "do it");
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
         assert!(body["temperature"].is_number());
     }
@@ -738,5 +801,58 @@ data: {"type":"message_stop"}
         });
         let error = client.stream(&sample_request(), &mut |_| {}).unwrap_err();
         assert!(error.contains("overloaded"), "{error}");
+    }
+
+    #[test]
+    fn groups_tool_results_into_one_user_turn_with_error_flags() {
+        use crate::tools::ToolCall;
+        let mut transcript = Transcript::new();
+        transcript.push(TranscriptItem::User { text: "go".into() });
+        transcript.push(TranscriptItem::Assistant {
+            text: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "a".into(),
+                    name: "shell".into(),
+                    arguments: json!({}),
+                },
+                ToolCall {
+                    id: "b".into(),
+                    name: "shell".into(),
+                    arguments: json!({}),
+                },
+            ],
+        });
+        for (id, ok) in [("a", true), ("b", false)] {
+            transcript.push(TranscriptItem::ToolResult {
+                call_id: id.into(),
+                tool: "shell".into(),
+                ok,
+                output: "out".into(),
+                truncated: false,
+            });
+        }
+        let request = ModelRequest {
+            profile: generic_autoregressive(),
+            generation: GenerationRequest::autoregressive(),
+            system: "s".into(),
+            task: "continue".into(),
+            transcript,
+            tools: Vec::new(),
+            context: ContextPlan::assemble(Vec::new(), ContextBudget::new(1_000)),
+        };
+        let messages = build_messages(&request);
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["user", "assistant", "user"]);
+        let last = messages[2]["content"].as_array().unwrap();
+        assert_eq!(last.len(), 3);
+        assert_eq!(last[0]["tool_use_id"], "a");
+        assert!(last[0].get("is_error").is_none());
+        assert_eq!(last[1]["tool_use_id"], "b");
+        assert_eq!(last[1]["is_error"], true);
+        assert_eq!(last[2]["type"], "text");
     }
 }
