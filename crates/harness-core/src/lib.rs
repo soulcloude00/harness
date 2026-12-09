@@ -12,6 +12,7 @@ pub mod evolve;
 pub mod gemini;
 pub mod generation;
 pub mod harness_config;
+pub mod memory;
 pub mod meta;
 pub mod metrics;
 pub mod model;
@@ -60,6 +61,10 @@ pub use generation::{
 pub use harness_config::{
     BashExecutor, CustomTool, HarnessConfig, HarnessMode, Hooks, PluginRuntime, bash_tool_spec,
     environment_snapshot, referenced_files,
+};
+pub use memory::{
+    MemoryIndex, MemoryTool, memory_note, recall, recall_id, recall_tool_spec, render_session,
+    save_session,
 };
 pub use meta::{MetaReport, analyze, choose_hypothesis, hypothesis_candidates};
 pub use metrics::{extract_all, extract_metric};

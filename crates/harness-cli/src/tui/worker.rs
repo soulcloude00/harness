@@ -324,7 +324,8 @@ fn serve(
                     .with_usage_ledger(ledger.clone())
                     .with_cancel(cancel.clone())
                     .with_stream_sink(&mut sink)
-                    .with_observer(&mut observe);
+                    .with_observer(&mut observe)
+                    .with_archive(session_file.clone());
                     if let Some(file) = &context_file {
                         agent_loop = agent_loop.with_context_file(file.clone());
                     }
@@ -337,7 +338,7 @@ fn serve(
                 if let Some(parent) = session_file.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                if let Err(error) = session.save(&session_file) {
+                if let Err(error) = harness_core::save_session(&session, &session_file) {
                     let _ = tx.send(Out::Fatal(format!("save session: {error}")));
                 }
                 if tx.send(Out::Done(run.end)).is_err() {

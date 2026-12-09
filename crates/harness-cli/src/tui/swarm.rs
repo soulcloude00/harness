@@ -167,6 +167,9 @@ impl Swarm {
         cancel: CancelToken,
         notify: Notify,
     ) -> Self {
+        // Team members work in scratch copies but share the project's memory.
+        let mut agent = agent;
+        agent.memory_root.get_or_insert_with(|| root.clone());
         Self {
             id,
             goal,

@@ -99,6 +99,8 @@ pub struct ToolkitOptions {
     /// Paths sandboxed commands may not read (stored credentials). Enforced by OS-level
     /// backends; the process backend cannot enforce it and is told nothing.
     pub read_deny: Vec<std::path::PathBuf>,
+    /// The project's session archive; enables the `recall` tool.
+    pub memory_dir: Option<std::path::PathBuf>,
 }
 
 impl ToolkitOptions {
@@ -122,6 +124,7 @@ impl Default for ToolkitOptions {
             extra_env: BTreeMap::new(),
             extra_writable: Vec::new(),
             read_deny: Vec::new(),
+            memory_dir: None,
         }
     }
 }

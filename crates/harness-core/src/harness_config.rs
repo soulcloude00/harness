@@ -55,6 +55,11 @@ pub struct HarnessConfig {
     pub self_managed_context: bool,
     /// Tell the model it can decompose work with `arh -p` sub-calls.
     pub decomposition: bool,
+    /// Project memory: earlier sessions and compacted turns are searchable (the `recall` tool in
+    /// guided mode, `arh recall` and the `$ARH_ARCHIVE` files in either mode).
+    pub memory: bool,
+    /// Include the workspace's `AGENTS.md` / `CLAUDE.md` in the system prompt.
+    pub project_notes: bool,
     pub max_turns: usize,
     pub max_tokens: usize,
     pub compact_at: f64,
@@ -158,6 +163,8 @@ impl HarnessConfig {
             meter: false,
             self_managed_context: false,
             decomposition: true,
+            memory: true,
+            project_notes: true,
             max_turns: 40,
             max_tokens: 8_192,
             compact_at: 0.8,
@@ -183,6 +190,8 @@ impl HarnessConfig {
             meter: true,
             self_managed_context: true,
             decomposition: true,
+            memory: true,
+            project_notes: true,
             max_turns: 1_000,
             max_tokens: 16_384,
             // Last resort only: the model manages its own context.
@@ -399,6 +408,12 @@ impl HarnessConfig {
             prompt.push_str("\n\n");
             prompt.push_str(&environment_snapshot(root));
         }
+        if self.project_notes
+            && let Some(notes) = project_notes(root)
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(&notes);
+        }
         if !self.prompt_appendix.trim().is_empty() {
             prompt.push_str("\n\n");
             prompt.push_str(self.prompt_appendix.trim());
@@ -416,6 +431,18 @@ impl HarnessConfig {
     ) -> Result<(ToolRegistry, ToolRouter<'static>), String> {
         let (mut registry, mut router) =
             self.base_toolkit(root, options, extra_env, extra_writable)?;
+        let wants_recall = self
+            .tools
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|name| name == "recall"));
+        if self.memory
+            && self.mode == HarnessMode::Guided
+            && wants_recall
+            && let Some(dir) = &options.memory_dir
+        {
+            registry.register(crate::memory::recall_tool_spec());
+            router = router.route(["recall"], crate::memory::MemoryTool::new(dir.clone()));
+        }
         if !self.custom_tools.is_empty() {
             let scratch = extra_writable
                 .first()
@@ -564,6 +591,42 @@ fn coding_toolkit_with(
         ..options.clone()
     };
     coding_toolkit(root, &options)
+}
+
+/// Project instruction files, in the order they are read.
+pub const PROJECT_NOTE_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".arh/AGENTS.md"];
+
+/// The workspace's instruction files (`AGENTS.md`, `CLAUDE.md`), capped, for the system prompt.
+pub fn project_notes(root: &Path) -> Option<String> {
+    const MAX_CHARS: usize = 24_000;
+    let mut out = String::new();
+    let mut seen = Vec::new();
+    for name in PROJECT_NOTE_FILES {
+        let path = root.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let text = text.trim();
+        // CLAUDE.md is often a symlink to, or a copy of, AGENTS.md.
+        if text.is_empty() || seen.contains(&text.to_string()) {
+            continue;
+        }
+        seen.push(text.to_string());
+        let room = MAX_CHARS.saturating_sub(out.len());
+        if room < 200 {
+            break;
+        }
+        let body: String = text.chars().take(room).collect();
+        let cut = if body.len() < text.len() {
+            "\n[truncated]"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "Project instructions from {name} (follow them; they override general habits):\n{body}{cut}\n\n"
+        ));
+    }
+    (!out.is_empty()).then(|| out.trim_end().to_string())
 }
 
 const DECOMPOSITION_NOTE: &str = "\

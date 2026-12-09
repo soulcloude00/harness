@@ -138,6 +138,16 @@ pub fn sessions_dir() -> PathBuf {
     data_dir().join("sessions")
 }
 
+/// One directory per workspace: its saved sessions, which are also its memory archive.
+pub fn project_sessions(root: &std::path::Path) -> PathBuf {
+    let slug: String = root
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    sessions_dir().join(slug.trim_matches('-'))
+}
+
 pub fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }

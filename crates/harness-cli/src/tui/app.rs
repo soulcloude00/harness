@@ -44,6 +44,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/tools", "Tools the agent can call"),
     ("/diff", "Workspace changes (git)"),
     (
+        "/memory",
+        "Project memory: what's archived · search <query> · forget <session> · clear",
+    ),
+    (
         "/swarm",
         "Hand a multi-file build to a background team (contract, builders, review): /swarm <goal> · stop · demo",
     ),
@@ -1614,6 +1618,7 @@ impl App {
                     .unwrap_or_default();
                 self.push(Block::Output(format!("```\n{}\n```", text.trim_end())));
             }
+            "memory" | "memories" => self.memory_command(arg),
             "diff" => {
                 let run = |args: &[&str]| {
                     std::process::Command::new("git")
@@ -2866,14 +2871,136 @@ fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
+impl App {
+    /// `/memory`: earlier sessions of this project are its memory (searchable by the agent).
+    fn memory_command(&mut self, arg: &str) {
+        let dir = sessions_for(&self.root);
+        let (verb, rest) = arg.split_once(' ').unwrap_or((arg, ""));
+        let rest = rest.trim();
+        match verb {
+            "" | "status" | "list" => {
+                let files = harness_core::memory::session_files(&dir);
+                if files.is_empty() {
+                    self.notice(
+                        Notice::Info,
+                        "Memory is empty. Every session in this project is archived when it's \
+                         saved, and the agent can search it later.",
+                    );
+                    return;
+                }
+                let bytes: u64 = files
+                    .iter()
+                    .filter_map(|path| std::fs::metadata(path).ok())
+                    .map(|meta| meta.len())
+                    .sum();
+                let mut text = format!(
+                    "**Project memory** · {} session(s) · {:.1} MB · `{}`\n\n\
+                     The agent searches it with `recall` (guided) or `arh recall` and plain-text \
+                     files at `$ARH_ARCHIVE` (any harness). Turns dropped by compaction stay \
+                     there too.\n\n",
+                    files.len(),
+                    bytes as f64 / 1_048_576.0,
+                    dir.display()
+                );
+                for path in files.iter().take(8) {
+                    let name = harness_core::memory::session_name(path);
+                    let first = first_user_message(path).unwrap_or_else(|| "(empty)".into());
+                    let current = if *path == self.session_file {
+                        " · current"
+                    } else {
+                        ""
+                    };
+                    text.push_str(&format!(
+                        "- `{name}`{current} — {}\n",
+                        clip(&first.replace('\n', " "), 70)
+                    ));
+                }
+                if files.len() > 8 {
+                    text.push_str(&format!("- … {} more\n", files.len() - 8));
+                }
+                text.push_str(
+                    "\n`/memory search <query>` · `/memory forget <session>` · `/memory clear`",
+                );
+                self.push(Block::Output(text));
+            }
+            "search" | "find" => {
+                if rest.is_empty() {
+                    self.flash("usage: /memory search <query>");
+                    return;
+                }
+                let found = harness_core::recall(&dir, rest, 6, 2_500);
+                self.push(Block::Output(format!("```text\n{found}\n```")));
+            }
+            "forget" | "rm" => {
+                if rest.is_empty() {
+                    self.flash("usage: /memory forget <session> (see /memory for names)");
+                    return;
+                }
+                let matches: Vec<PathBuf> = harness_core::memory::session_files(&dir)
+                    .into_iter()
+                    .filter(|path| harness_core::memory::session_name(path).starts_with(rest))
+                    .collect();
+                match matches.as_slice() {
+                    [] => self.notice(Notice::Warn, format!("no session named {rest}")),
+                    [path] if *path == self.session_file => self.notice(
+                        Notice::Warn,
+                        "that's the current session; /clear first, then forget it",
+                    ),
+                    [path] => {
+                        let _ = std::fs::remove_file(path.with_extension("md"));
+                        match std::fs::remove_file(path) {
+                            Ok(()) => self.notice(
+                                Notice::Info,
+                                format!(
+                                    "forgot {} (it's gone from memory and /resume)",
+                                    harness_core::memory::session_name(path)
+                                ),
+                            ),
+                            Err(error) => {
+                                self.notice(Notice::Error, format!("forget failed: {error}"))
+                            }
+                        }
+                    }
+                    _ => self.notice(
+                        Notice::Warn,
+                        format!(
+                            "{} sessions start with {rest}; be more specific",
+                            matches.len()
+                        ),
+                    ),
+                }
+            }
+            "clear" => {
+                if rest != "confirm" {
+                    self.notice(
+                        Notice::Warn,
+                        "This deletes every saved session of this project except the current \
+                         one (memory and /resume). Type `/memory clear confirm` to do it.",
+                    );
+                    return;
+                }
+                let mut removed = 0;
+                for path in harness_core::memory::session_files(&dir) {
+                    if path == self.session_file {
+                        continue;
+                    }
+                    let _ = std::fs::remove_file(path.with_extension("md"));
+                    if std::fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                    }
+                }
+                self.notice(Notice::Info, format!("forgot {removed} session(s)"));
+            }
+            other => self.flash(format!(
+                "unknown /memory {other}: try /memory, search, forget, clear"
+            )),
+        }
+    }
+}
+
 /// Sessions live under a directory per workspace, so `--continue` resumes this project's chat.
 pub fn sessions_for(root: &Path) -> PathBuf {
-    let slug: String = root
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    config::sessions_dir().join(slug.trim_matches('-'))
+    config::project_sessions(root)
 }
 
 pub fn new_session_file(root: &Path) -> PathBuf {

@@ -67,6 +67,13 @@ struct Cli {
     /// Resume a specific session file.
     #[arg(long)]
     resume: Option<PathBuf>,
+    /// With --print: run the prompt once per stdin line, in parallel. A line naming a file sends
+    /// that file's contents; any other line is sent as is. Prints one answer per item.
+    #[arg(long)]
+    map: bool,
+    /// With --map: how many items run at once.
+    #[arg(long, default_value_t = 4)]
+    jobs: usize,
 }
 
 #[derive(Subcommand)]
@@ -209,6 +216,24 @@ enum Commands {
         reset: bool,
     },
     #[command(hide = true)]
+    /// Search this project's memory (saved sessions), or read one archived turn with --id.
+    Recall {
+        /// What to look for; dates ("yesterday", "2026-12-03") and "latest" anchor the search.
+        query: Vec<String>,
+        /// Read one archived turn: `session#seq`, `#seq` (newest session), or a tool call id.
+        #[arg(long)]
+        id: Option<String>,
+        /// Max excerpts.
+        #[arg(long, default_value_t = 6)]
+        limit: usize,
+        /// Token budget for the answer.
+        #[arg(long, default_value_t = 2_500)]
+        budget: usize,
+        /// Workspace whose memory to search (default: $ARH_ARCHIVE, else the current directory).
+        #[arg(long, short = 'C')]
+        workspace: Option<PathBuf>,
+    },
+    #[command(hide = true)]
     /// List the tools an agent would get in a workspace, with permissions.
     Tools {
         #[command(flatten)]
@@ -274,6 +299,12 @@ fn real_main() -> Result<(), String> {
     let cli = Cli::parse();
     config::migrate();
     let Some(command) = cli.command else {
+        if cli.print && cli.map {
+            if !agent_cli::map(cli.jobs, cli.json)? {
+                std::process::exit(2);
+            }
+            return Ok(());
+        }
         if cli.print {
             let prompt = cli.prompt.unwrap_or_default();
             let approve = cli.approve.unwrap_or(ApprovalMode::Ask);
@@ -403,6 +434,36 @@ fn real_main() -> Result<(), String> {
             verbose,
         } => agent_cli::replay(&session, profile.as_deref(), verbose),
         Commands::Tools { agent } => agent_cli::list_tools(&agent),
+        Commands::Recall {
+            query,
+            id,
+            limit,
+            budget,
+            workspace,
+        } => {
+            let dir = match (workspace, std::env::var_os("ARH_ARCHIVE")) {
+                (Some(path), _) => config::project_sessions(
+                    &path
+                        .canonicalize()
+                        .map_err(|e| format!("workspace {}: {e}", path.display()))?,
+                ),
+                (None, Some(dir)) => PathBuf::from(dir),
+                (None, None) => config::project_sessions(
+                    &std::env::current_dir()
+                        .and_then(|dir| dir.canonicalize())
+                        .map_err(|e| format!("current dir: {e}"))?,
+                ),
+            };
+            let text = match id {
+                Some(id) => harness_core::recall_id(&dir, &id, budget),
+                None if query.is_empty() => {
+                    return Err("give a query, or --id to read one turn".into());
+                }
+                None => harness_core::recall(&dir, &query.join(" "), limit.clamp(1, 50), budget),
+            };
+            println!("{text}");
+            Ok(())
+        }
         Commands::Config {
             endpoint,
             base_url,

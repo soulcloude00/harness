@@ -264,6 +264,9 @@ pub struct Agent<'a> {
     pub usage_ledger: Option<std::path::PathBuf>,
     /// Programmable hooks (see [`LoopHooks`]).
     pub hooks: Option<&'a mut dyn LoopHooks>,
+    /// Session file in the project archive. The session is saved here before anything leaves
+    /// the context (compaction, context edits), so dropped turns stay recallable.
+    pub archive: Option<std::path::PathBuf>,
     emitted: usize,
     last_call: Option<String>,
     repeats: usize,
@@ -300,10 +303,24 @@ impl<'a> Agent<'a> {
             context_file: None,
             usage_ledger: None,
             hooks: None,
+            archive: None,
             started: None,
             live_usage: Usage::default(),
             last_context: 0,
             context_written: None,
+        }
+    }
+
+    /// Save the session to `path` (with its text rendering) before context is dropped.
+    pub fn with_archive(mut self, path: std::path::PathBuf) -> Self {
+        self.archive = Some(path);
+        self
+    }
+
+    fn archive_now(&self, session: &SessionLog) -> bool {
+        match &self.archive {
+            Some(path) => crate::memory::save_session(session, path).is_ok(),
+            None => false,
         }
     }
 
@@ -463,10 +480,12 @@ impl<'a> Agent<'a> {
                     * self.config.compact_to.clamp(0.05, 0.95))
                     as usize;
                 let compaction = plan_compaction(&preplan.sections, target);
-                apply_compaction(&mut transcript, &compaction, &mut session);
+                let archived = !compaction.is_noop() && self.archive_now(&session);
+                apply_compaction(&mut transcript, &compaction, &mut session, archived);
                 self.apply_summaries(&mut transcript, &compaction, &mut session);
             }
 
+            let archive = self.archive.clone();
             if let Some(hooks) = self.hooks.as_mut()
                 && let Some(proposal) = hooks.context(&transcript)
             {
@@ -479,6 +498,9 @@ impl<'a> Agent<'a> {
                                 items_before: before,
                                 items: transcript.items.clone(),
                             });
+                            if let Some(path) = &archive {
+                                let _ = crate::memory::save_session(&session, path);
+                            }
                         }
                     }
                     Err(problem) => session.record(EventKind::Error {
@@ -693,6 +715,7 @@ impl<'a> Agent<'a> {
                     items_before: before,
                     items: transcript.items.clone(),
                 });
+                self.archive_now(session);
             }
             Err(problem) => {
                 session.record(EventKind::Error {
@@ -1107,7 +1130,14 @@ pub fn is_retryable_error(error: &str) -> bool {
     !PERMANENT.iter().any(|marker| lower.contains(marker))
 }
 
-fn apply_compaction(transcript: &mut Transcript, plan: &CompactionPlan, session: &mut SessionLog) {
+/// Compaction placeholders. When the session was archived first, they say how to get the text
+/// back; otherwise they point at what the model can redo.
+fn apply_compaction(
+    transcript: &mut Transcript,
+    plan: &CompactionPlan,
+    session: &mut SessionLog,
+    archived: bool,
+) {
     let ids: Vec<String> = transcript
         .to_sections("tx")
         .iter()
@@ -1120,12 +1150,18 @@ fn apply_compaction(transcript: &mut Transcript, plan: &CompactionPlan, session:
                 reclaims,
             } => {
                 for index in target_indices(&ids, section_ids) {
-                    if let Some(TranscriptItem::ToolResult { output, .. }) =
-                        transcript.items.get_mut(index)
+                    if let Some(TranscriptItem::ToolResult {
+                        output, call_id, ..
+                    }) = transcript.items.get_mut(index)
                     {
-                        *output =
+                        *output = if archived {
+                            format!(
+                                "[tool result cleared; archived — recall id {call_id} to read it]"
+                            )
+                        } else {
                             "[tool result cleared; rerun the tool if the raw output is needed]"
-                                .into();
+                                .into()
+                        };
                     }
                 }
                 session.record(EventKind::Compaction {
@@ -1142,13 +1178,24 @@ fn apply_compaction(transcript: &mut Transcript, plan: &CompactionPlan, session:
                 for index in target_indices(&ids, section_ids) {
                     match transcript.items.get_mut(index) {
                         Some(TranscriptItem::Assistant { text, .. }) => {
-                            *text = "[observation masked; the raw turn remains in the session log]"
-                                .into();
-                        }
-                        Some(TranscriptItem::ToolResult { output, .. }) => {
-                            *output =
+                            *text = if archived {
+                                "[earlier reasoning masked; archived — `recall` can find it]"
+                            } else {
                                 "[observation masked; the raw turn remains in the session log]"
-                                    .into();
+                            }
+                            .into();
+                        }
+                        Some(TranscriptItem::ToolResult {
+                            output, call_id, ..
+                        }) => {
+                            *output = if archived {
+                                format!(
+                                    "[observation masked; archived — recall id {call_id} to read it]"
+                                )
+                            } else {
+                                "[observation masked; the raw turn remains in the session log]"
+                                    .into()
+                            };
                         }
                         Some(TranscriptItem::Summary { text, .. }) => {
                             *text = "[summary masked]".into();
@@ -1806,6 +1853,58 @@ mod tests {
                 .iter()
                 .any(|event| matches!(&event.kind, EventKind::Compaction { .. }))
         );
+    }
+
+    #[test]
+    fn compaction_archives_before_dropping_context() {
+        let mut tools = ToolRegistry::new();
+        tools.register(
+            ToolSpec::new("dump", "Dump data", serde_json::json!({}))
+                .with_permission(Permission::Allow)
+                .with_max_result_tokens(300),
+        );
+        let replies = (0..6)
+            .map(|i| ModelReply {
+                tool_calls: vec![call(&format!("c{i}"), "dump")],
+                ..ModelReply::default()
+            })
+            .chain(std::iter::once(ModelReply::text("done")))
+            .collect();
+        let mut model = ScriptedModel::new(replies);
+        let mut executor = RecordingExecutor::new(format!("needle-{}", "y".repeat(1_000)));
+        let mut approver = DenyAsk;
+        let mut profile = generic_autoregressive();
+        profile.context_window = 2_000;
+        let config = LoopConfig {
+            max_turns: 10,
+            reserve_output: 100,
+            safety_margin: 0,
+            compact_at: 0.5,
+            compact_to: 0.3,
+            retry_backoff_ms: 0,
+            max_repeated_calls: 0,
+            ..LoopConfig::default()
+        };
+        let dir = std::env::temp_dir().join(crate::model::new_id("archive"));
+        let path = dir.join("1-s_test.jsonl");
+        let run = {
+            let mut agent = Agent::new(
+                profile,
+                config,
+                &tools,
+                &mut model,
+                &mut executor,
+                &mut approver,
+            )
+            .with_archive(path.clone());
+            agent.run("dump repeatedly", "be helpful")
+        };
+        assert_eq!(run.end, EndReason::Completed);
+        // Saved mid-run, before the first result left the context, with its text rendering.
+        assert!(path.exists() && path.with_extension("md").exists());
+        let recalled = crate::memory::recall_id(&dir, "c0", 2_000);
+        assert!(recalled.contains("needle-"), "{recalled}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -169,6 +169,10 @@ pub struct AgentArgs {
     /// Default shell command timeout in seconds (default: the harness's).
     #[arg(long)]
     pub timeout: Option<u64>,
+    /// The project whose memory this agent reads, when it runs in a copy of the workspace
+    /// (swarm builders). Defaults to the workspace itself.
+    #[arg(skip)]
+    pub memory_root: Option<PathBuf>,
 }
 
 impl Default for AgentArgs {
@@ -186,6 +190,7 @@ impl Default for AgentArgs {
             max_cost: None,
             max_tokens: None,
             timeout: None,
+            memory_root: None,
         }
     }
 }
@@ -229,6 +234,16 @@ pub struct Prepared {
 }
 
 impl AgentArgs {
+    /// The memory archive for an agent working in `root`.
+    pub fn archive_dir(&self, root: &Path) -> PathBuf {
+        if current_depth() > 0
+            && let Some(dir) = std::env::var_os("ARH_ARCHIVE")
+        {
+            return PathBuf::from(dir);
+        }
+        crate::config::project_sessions(self.memory_root.as_deref().unwrap_or(root))
+    }
+
     pub fn workspace(&self) -> Result<PathBuf, String> {
         let path = match &self.workspace {
             Some(path) => absolutize(path),
@@ -330,6 +345,11 @@ impl AgentArgs {
         if let Some(key) = &shared_key {
             env.insert("ARH_SUBCALL_KEY".to_string(), key.clone());
         }
+        // Sub-calls inherit their parent's archive; otherwise it's this project's sessions.
+        let archive = harness.memory.then(|| self.archive_dir(root));
+        if let Some(dir) = &archive {
+            env.insert("ARH_ARCHIVE".to_string(), dir.display().to_string());
+        }
         let read_deny = vec![crate::config::keys_path()];
         let (tools, executor) = if self.no_tools {
             (ToolRegistry::new(), ToolRouter::new())
@@ -340,11 +360,25 @@ impl AgentArgs {
                 read_deny: read_deny.clone(),
                 allow_network: !self.no_network,
                 read_only: self.read_only,
+                memory_dir: archive.clone(),
                 ..ToolkitOptions::default()
             };
             harness.toolkit(root, &options, &env, std::slice::from_ref(&live))?
         };
         let mut system = harness.system_prompt(root);
+        if let Some(dir) = &archive
+            && !self.no_tools
+        {
+            let sessions = harness_core::memory::session_files(dir).len();
+            if sessions > 0 {
+                system.push_str("\n\n");
+                system.push_str(&harness_core::memory_note(
+                    dir,
+                    sessions,
+                    tools.get("recall").is_some(),
+                ));
+            }
+        }
         if let Some((_, model)) = &sidekick
             && harness.decomposition
         {
@@ -607,6 +641,164 @@ pub fn usage_line(profile: &ModelProfile, session: &SessionLog) -> String {
 /// appended as input (clipped to fit the window, so every call stays in-distribution). With
 /// `--no-tools` this is a single bounded model call: the sub-call primitive agents use from the
 /// shell to decompose work. Returns whether the run completed.
+/// Largest input one `--map` item may send, in characters.
+const MAP_ITEM_CHARS: usize = 400_000;
+
+/// `arh -p --map "question"`: the same call over every stdin line, `jobs` at a time, like RLM's
+/// `llm_batch`. Each item re-runs this command (same flags, without `--map`) with the item as
+/// stdin, so depth limits, endpoint settings, and usage accounting apply unchanged.
+pub fn map(jobs: usize, json: bool) -> Result<bool, String> {
+    use std::io::{BufRead, Read, Write};
+    check_depth()?;
+    if io::stdin().is_terminal() {
+        return Err("--map reads items from stdin: one file path or text per line".into());
+    }
+    let items: Vec<String> = io::stdin()
+        .lock()
+        .lines()
+        .map_while(Result::ok)
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if items.is_empty() {
+        return Err("--map got no items on stdin".into());
+    }
+    if items.len() > 500 {
+        return Err(format!("--map got {} items; the limit is 500", items.len()));
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("locate arh: {e}"))?;
+    // Same flags minus --map/--jobs; the prompt stays where it was.
+    let mut args: Vec<String> = Vec::new();
+    let mut raw = std::env::args().skip(1);
+    while let Some(arg) = raw.next() {
+        match arg.as_str() {
+            "--map" => {}
+            "--jobs" => {
+                raw.next();
+            }
+            _ if arg.starts_with("--jobs=") => {}
+            _ => args.push(arg),
+        }
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<(bool, String)>>> =
+        items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let printed = std::sync::Mutex::new(0usize);
+    let emit = || {
+        // Print in input order as soon as each prefix is complete.
+        let mut done = printed.lock().unwrap_or_else(|e| e.into_inner());
+        while *done < items.len() {
+            let slot = results[*done].lock().unwrap_or_else(|e| e.into_inner());
+            let Some((ok, answer)) = slot.as_ref() else {
+                break;
+            };
+            let item = &items[*done];
+            let mut out = io::stdout().lock();
+            if json {
+                let line = serde_json::json!({"item": item, "ok": ok, "answer": answer});
+                let _ = writeln!(out, "{line}");
+            } else {
+                let mark = if *ok { "" } else { " (failed)" };
+                let _ = writeln!(
+                    out,
+                    "=== {item}{mark} ===
+{}
+",
+                    answer.trim_end()
+                );
+            }
+            let _ = out.flush();
+            drop(slot);
+            *done += 1;
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.clamp(1, 16).min(items.len()) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(item) = items.get(index) else {
+                        break;
+                    };
+                    let input = match std::fs::File::open(item) {
+                        Ok(mut file) if Path::new(item).is_file() => {
+                            let mut text = String::new();
+                            match file.read_to_string(&mut text) {
+                                Ok(_) => {
+                                    if text.chars().count() > MAP_ITEM_CHARS {
+                                        let cut: String =
+                                            text.chars().take(MAP_ITEM_CHARS).collect();
+                                        format!("{cut}\n[truncated at {MAP_ITEM_CHARS} characters]")
+                                    } else {
+                                        text
+                                    }
+                                }
+                                Err(error) => format!("(could not read {item}: {error})"),
+                            }
+                        }
+                        _ => item.clone(),
+                    };
+                    let outcome = run_item(&exe, &args, &input);
+                    *results[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                    emit();
+                }
+            });
+        }
+    });
+    Ok(results.iter().all(|slot| {
+        slot.lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|(ok, _)| *ok))
+            .unwrap_or(false)
+    }))
+}
+
+fn run_item(exe: &Path, args: &[String], input: &str) -> (bool, String) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let child = Command::new(exe)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => return (false, format!("could not start arh: {error}")),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let input = input.to_string();
+        // Write from a thread so a large input can't deadlock against a full stdout pipe.
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
+    match child.wait_with_output() {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if output.status.success() {
+                (true, stdout)
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let reason = stderr
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("failed");
+                (
+                    false,
+                    if stdout.is_empty() {
+                        reason.to_string()
+                    } else {
+                        stdout
+                    },
+                )
+            }
+        }
+        Err(error) => (false, format!("arh failed: {error}")),
+    }
+}
+
 pub fn print(
     endpoint: &EndpointArgs,
     agent: &AgentArgs,
@@ -713,10 +905,13 @@ pub fn print(
         if !json {
             agent_loop = agent_loop.with_stream_sink(&mut sink);
         }
+        if let Some(path) = session_path {
+            agent_loop = agent_loop.with_archive(path.to_path_buf());
+        }
         agent_loop.resume(session, task, &system)
     };
     if let Some(path) = session_path {
-        run.session.save(path)?;
+        harness_core::save_session(&run.session, path)?;
     }
     report_usage_to_parent(&run.usage, &ledger);
     if !json {
