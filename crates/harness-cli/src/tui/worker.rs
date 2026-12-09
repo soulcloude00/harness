@@ -48,6 +48,71 @@ pub enum Out {
     Fatal(String),
     /// The active harness changed (its name).
     Harness(String),
+    /// The agent delegated a goal to a background swarm.
+    Swarm(String),
+}
+
+/// Give the main agent a `swarm` tool: delegate a multi-file build to a background team and
+/// keep talking. The call returns at once; the team's report arrives later as a new message.
+fn with_swarm_tool(
+    tools: &mut harness_core::ToolRegistry,
+    executor: harness_core::ToolRouter<'static>,
+    tx: Sender<Out>,
+) -> harness_core::ToolRouter<'static> {
+    if tools.specs().next().is_none() {
+        return executor;
+    }
+    let names: Vec<String> = tools.specs().map(|spec| spec.name.clone()).collect();
+    tools.register(
+        harness_core::ToolSpec::new(
+            "swarm",
+            "Delegate a goal that splits into several files (a new module, a small app, a \
+             multi-file feature) to a background team: an orchestrator writes a contract, \
+             parallel builders write one file each, then checks, review, and fixes run. Returns \
+             immediately; the team's single report arrives later as a new message. Do not wait \
+             for it or do the same work yourself. Handle small or single-file changes directly.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "goal": {
+                        "type": "string",
+                        "description": "The complete brief: what to build, where, constraints, and how success is checked."
+                    }
+                },
+                "required": ["goal"]
+            }),
+        )
+        .with_permission(harness_core::Permission::Ask)
+        .with_read_only(false),
+    );
+    harness_core::ToolRouter::new()
+        .route(names, executor)
+        .route(["swarm"], SwarmTool { tx })
+}
+
+struct SwarmTool {
+    tx: Sender<Out>,
+}
+
+impl harness_core::ToolExecutor for SwarmTool {
+    fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+        let goal = call
+            .arguments
+            .get("goal")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|goal| !goal.is_empty())
+            .ok_or("missing `goal`")?;
+        self.tx
+            .send(Out::Swarm(goal.to_string()))
+            .map_err(|_| "the session is closing".to_string())?;
+        Ok(
+            "Swarm started in the background. Its report will arrive as a new message when it \
+            finishes. Tell the user in one line that the team is working on it, then end your \
+            turn."
+                .into(),
+        )
+    }
 }
 
 /// The key "always allow" remembers: the tool, or the program for shell commands.
@@ -169,7 +234,7 @@ fn serve(
     } = setup;
     let crate::agent_cli::Prepared {
         mut tools,
-        mut executor,
+        executor,
         mut system,
         mut loop_config,
         mut generation,
@@ -178,6 +243,7 @@ fn serve(
         mut hooks,
         harness,
     } = agent.prepare(&root, &spec)?;
+    let mut executor = with_swarm_tool(&mut tools, executor, tx.clone());
     let _ = tx.send(Out::Harness(harness.name.clone()));
     let mut approver = agent.policy(UiApprover {
         tx: tx.clone(),
@@ -202,7 +268,7 @@ fn serve(
                     Ok(prepared) => {
                         agent = next;
                         tools = prepared.tools;
-                        executor = prepared.executor;
+                        executor = with_swarm_tool(&mut tools, prepared.executor, tx.clone());
                         system = prepared.system;
                         loop_config = prepared.loop_config;
                         generation = prepared.generation;

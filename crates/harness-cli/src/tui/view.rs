@@ -157,13 +157,19 @@ fn paint_selection(frame: &mut Frame, app: &App, body: Rect) {
 }
 
 fn activity_height(app: &App) -> u16 {
-    if let Some((call, _)) = app.approvals.front() {
+    if let Some((call, _, _)) = app.approvals.front() {
         let (_, detail) = tool_title(&call.name, &call.arguments);
         let lines = detail.lines().count().clamp(1, 6) as u16;
         // detail + blank + key row, inside a two-row border.
         return lines + 4;
     }
     let mut rows = u16::from(app.improve.is_some());
+    rows += app
+        .swarms
+        .iter()
+        .filter(|j| j.finished.is_none())
+        .count()
+        .min(3) as u16;
     if app.running {
         rows += 1 + app.pending_calls.len().min(3) as u16;
     }
@@ -176,8 +182,12 @@ fn draw_activity(frame: &mut Frame, app: &App, area: Rect, spinner: &str, now_ms
     if area.height == 0 {
         return;
     }
-    if let Some((call, _)) = app.approvals.front() {
+    if let Some((call, _, origin)) = app.approvals.front() {
         let (label, detail) = tool_title(&call.name, &call.arguments);
+        let label = match origin {
+            Some(origin) => format!("{origin} · {label}"),
+            None => label,
+        };
         let key = super::worker::always_key(call);
         let always = key.strip_prefix("shell:").map_or_else(
             || format!("{} this session", call.name),
@@ -229,6 +239,34 @@ fn draw_activity(frame: &mut Frame, app: &App, area: Rect, spinner: &str, now_ms
         return;
     }
     let mut lines = Vec::new();
+    // One quiet line per background swarm; its agents' chatter never reaches the chat.
+    for job in app.swarms.iter().filter(|j| j.finished.is_none()).take(3) {
+        let secs = job.started.elapsed().as_secs();
+        let working = job
+            .status
+            .agents
+            .iter()
+            .filter(|(_, state)| state == "working")
+            .count();
+        let mut detail = format!("{}m{:02}s · {}", secs / 60, secs % 60, job.status.phase);
+        if working > 0 {
+            detail.push_str(&format!(" · {working} working"));
+        }
+        if job.status.tokens > 0 {
+            detail.push_str(&format!(" · {} tok", glyphs::tokens(job.status.tokens)));
+        }
+        let room = (area.width as usize).saturating_sub(detail.width() + 16);
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(format!("{spinner} "), Style::default().fg(t.tool)),
+            Span::styled(
+                "Swarm ",
+                Style::default().fg(t.tool).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(clip_width(&job.goal, room.max(8)), Style::default()),
+            Span::styled(format!(" ({detail})"), Style::default().fg(t.dim)),
+        ]));
+    }
     if let Some(job) = &app.improve {
         let elapsed = job.started.elapsed().as_secs();
         let status = clip_width(&job.status, (area.width as usize).saturating_sub(40));

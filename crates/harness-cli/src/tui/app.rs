@@ -45,7 +45,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/diff", "Workspace changes (git)"),
     (
         "/swarm",
-        "Run agents in parallel: one task per line, `3x task` for copies, `demo` to try it",
+        "Hand a multi-file build to a background team (contract, builders, review): /swarm <goal> · stop · demo",
     ),
     ("/expand", "Toggle full tool output (ctrl+o)"),
     ("/view", "Tool calls: full · compact · hidden (ctrl+t)"),
@@ -174,7 +174,23 @@ pub struct ImproveJob {
     pub has_test: bool,
 }
 
+/// One background swarm, as the chat tracks it.
+pub struct SwarmJob {
+    pub id: String,
+    pub goal: String,
+    pub started: Instant,
+    pub status: super::swarm::Status,
+    pub cancel: harness_core::CancelToken,
+    /// Set when it finished: the headline, or the error.
+    pub finished: Option<Result<super::swarm::Report, String>>,
+}
+
 pub enum Misc {
+    /// Progress, an approval request, or the final report from a background swarm.
+    Swarm {
+        id: String,
+        update: super::swarm::Update,
+    },
     Models(Result<Vec<Item>, String>),
     /// A progress line from `/improve`.
     Improve(String),
@@ -214,7 +230,8 @@ pub struct App {
     pub activity: String,
     /// Lines scrolled up from the bottom; 0 follows the tail.
     pub scroll: usize,
-    pub approvals: VecDeque<(ToolCall, Sender<Decision>)>,
+    /// Pending approvals; the label names who asks when it is not the main agent.
+    pub approvals: VecDeque<(ToolCall, Sender<Decision>, Option<String>)>,
     pub queue: VecDeque<(String, String)>,
     pub completion: Option<Completion>,
     dismissed_token: Option<String>,
@@ -228,8 +245,8 @@ pub struct App {
     pub files: Vec<String>,
     pub hint: Option<(String, Instant)>,
     pub quit: bool,
-    /// Set by `/swarm`: the UI steps aside, runs the swarm dashboard, then comes back.
-    pub swarm_request: Option<SwarmRequest>,
+    /// Background swarms (running and finished this session).
+    pub swarms: Vec<SwarmJob>,
     /// Name of the active harness config.
     pub harness_name: String,
     /// A running `/improve` search, if any.
@@ -293,7 +310,7 @@ impl App {
             files: Vec::new(),
             hint: None,
             quit: false,
-            swarm_request: None,
+            swarms: Vec::new(),
             harness_name: String::from("…"),
             improve: None,
             agent,
@@ -364,6 +381,179 @@ impl App {
             .lock()
             .map(|mode| *mode)
             .unwrap_or(ApprovalMode::Ask)
+    }
+
+    /// Start a background swarm. The chat stays free; one report comes back at the end.
+    pub fn start_swarm(&mut self, goal: String, demo: bool) {
+        let goal = goal.trim().to_string();
+        if goal.is_empty() {
+            self.swarm_status();
+            return;
+        }
+        let spec = if demo {
+            match EndpointSpec::resolve("demo", None, None, None, false) {
+                Ok(spec) => spec,
+                Err(error) => {
+                    self.notice(Notice::Error, error);
+                    return;
+                }
+            }
+        } else {
+            self.spec.clone()
+        };
+        let profile = if demo {
+            spec.profile(None).unwrap_or_else(|_| self.profile.clone())
+        } else {
+            self.profile.clone()
+        };
+        let id = harness_core::new_id("swarm");
+        let cancel = harness_core::CancelToken::new();
+        let tx = self.misc_tx.clone();
+        let notify_id = id.clone();
+        let notify: super::swarm::Notify = Arc::new(move |update| {
+            let _ = tx.send(Misc::Swarm {
+                id: notify_id.clone(),
+                update,
+            });
+        });
+        let swarm = super::swarm::Swarm::new(
+            id.clone(),
+            goal.clone(),
+            spec,
+            profile,
+            self.agent.clone(),
+            self.root.clone(),
+            self.handles.mode.clone(),
+            cancel.clone(),
+            notify,
+        );
+        if let Err(error) = std::thread::Builder::new()
+            .name(id.clone())
+            .spawn(move || swarm.run())
+        {
+            self.notice(Notice::Error, format!("start swarm: {error}"));
+            return;
+        }
+        self.swarms.push(SwarmJob {
+            id,
+            goal: goal.clone(),
+            started: Instant::now(),
+            status: super::swarm::Status {
+                phase: "starting".into(),
+                ..Default::default()
+            },
+            cancel,
+            finished: None,
+        });
+        self.notice(
+            Notice::Info,
+            format!(
+                "⬢ swarm started{}: {} · it works in the background; its report will come back \
+                 here (/swarm for status, /swarm stop to cancel)",
+                if demo { " (offline demo)" } else { "" },
+                clip(&goal, 80)
+            ),
+        );
+    }
+
+    fn on_swarm(&mut self, id: &str, update: super::swarm::Update) {
+        use super::swarm::Update;
+        match update {
+            Update::Status(status) => {
+                if let Some(job) = self.swarms.iter_mut().find(|j| j.id == id) {
+                    job.status = status;
+                }
+            }
+            Update::Approval { label, call, reply } => {
+                self.approvals.push_back((call, reply, Some(label)));
+            }
+            Update::Done(result) => {
+                let Some(index) = self.swarms.iter().position(|j| j.id == id) else {
+                    return;
+                };
+                let goal = self.swarms[index].goal.clone();
+                match &result {
+                    Ok(report) => {
+                        self.notice(
+                            if report.ok {
+                                Notice::Info
+                            } else {
+                                Notice::Warn
+                            },
+                            format!(
+                                "⬢ swarm finished: {} · {} · report sent to the agent \
+                                 (/swarm report to read it)",
+                                clip(&goal, 60),
+                                report.headline
+                            ),
+                        );
+                        // The report is the one thing that wakes the main session.
+                        let message = format!(
+                            "[Background swarm report — the user has not read it yet]\n\n{}\n\n\
+                             Tell the user the outcome in a few lines. Point out anything that \
+                             failed or needs their decision. Do not redo the swarm's work unless \
+                             they ask.",
+                            report.text
+                        );
+                        let display = format!("swarm report: {}", clip(&goal, 60));
+                        if self.running {
+                            self.queue.push_back((display, message));
+                        } else {
+                            self.start_run(display, message, false);
+                        }
+                    }
+                    Err(error) if error == "stopped" => {
+                        self.notice(
+                            Notice::Warn,
+                            format!("⬢ swarm stopped: {}", clip(&goal, 60)),
+                        );
+                    }
+                    Err(error) => {
+                        self.notice(Notice::Error, format!("⬢ swarm failed: {error}"));
+                    }
+                }
+                self.swarms[index].finished = Some(result);
+            }
+        }
+    }
+
+    /// `/swarm` with no goal: what each swarm is doing, or how to start one.
+    fn swarm_status(&mut self) {
+        if self.swarms.is_empty() {
+            self.push(Block::Output(
+                "**/swarm** hands a multi-file build to a background team, so this chat \
+                 stays free:\n\n\
+                 1. an orchestrator explores and writes a **contract** (interfaces, one owner \
+                 per file, checks)\n\
+                 2. **builders** write one file each, in parallel and isolated\n\
+                 3. the contract's **checks** run, **reviewers** read the result, a **fixer** \
+                 repairs what failed\n\
+                 4. one **report** comes back here; nothing else interrupts you\n\n\
+                 `/swarm build a calculator CLI with tests` · `/swarm demo` (offline) · \
+                 `/swarm stop` · `/swarm report`. The agent can also start one itself."
+                    .into(),
+            ));
+            return;
+        }
+        let mut text = String::from("**Swarms**\n\n");
+        for job in &self.swarms {
+            let secs = job.started.elapsed().as_secs();
+            let state = match &job.finished {
+                None => format!("{} · {}m{:02}s", job.status.phase, secs / 60, secs % 60),
+                Some(Ok(report)) => format!("finished · {}", report.headline),
+                Some(Err(error)) => format!("ended · {error}"),
+            };
+            text.push_str(&format!(
+                "- **{}** · {} · {} tokens\n",
+                clip(&job.goal, 70),
+                state,
+                harness_tui::glyphs::tokens(job.status.tokens)
+            ));
+            for (name, agent_state) in &job.status.agents {
+                text.push_str(&format!("  - {name}: {agent_state}\n"));
+            }
+        }
+        self.push(Block::Output(text));
     }
 
     fn set_mode(&mut self, mode: ApprovalMode) {
@@ -576,6 +766,7 @@ impl App {
         let now = Instant::now();
         moving |= self.running
             || self.improve.is_some()
+            || self.swarms.iter().any(|job| job.finished.is_none())
             || !self.approvals.is_empty()
             || self.hint.is_some()
             || self
@@ -606,6 +797,7 @@ impl App {
             changed = true;
             match misc {
                 Misc::Files(files) => self.files = files,
+                Misc::Swarm { id, update } => self.on_swarm(&id, update),
                 Misc::Improve(line) => {
                     if let Some(job) = self.improve.as_mut() {
                         job.status = line;
@@ -724,13 +916,14 @@ impl App {
             Out::Event(event) => self.apply_event(&event),
             Out::Approval { call, reply } => {
                 self.activity = "Waiting for you".into();
-                self.approvals.push_back((call, reply));
+                self.approvals.push_back((call, reply, None));
             }
             Out::Done(end) => self.finish_run(end),
             Out::Fatal(error) => {
                 self.running = false;
                 self.notice(Notice::Error, error);
             }
+            Out::Swarm(goal) => self.start_swarm(goal, false),
             Out::Harness(name) => {
                 self.harness_name = name;
                 if matches!(self.blocks.first(), Some(Block::Welcome { .. })) {
@@ -751,9 +944,13 @@ impl App {
         self.streaming.clear();
         self.stream_buf.clear();
         self.pending_calls.clear();
-        for (_, reply) in self.approvals.drain(..) {
-            let _ = reply.send(Decision::Deny);
-        }
+        // Only the main agent's requests; a background swarm keeps its own.
+        self.approvals.retain(|(_, reply, origin)| {
+            origin.is_some() || {
+                let _ = reply.send(Decision::Deny);
+                false
+            }
+        });
         for (index, block) in self.blocks.iter_mut().enumerate() {
             if let Block::Tool(tool) = block
                 && tool.state == ToolState::Running
@@ -973,13 +1170,13 @@ impl App {
                 _ => None,
             };
             if let Some(decision) = decision
-                && let Some((call, reply)) = self.approvals.pop_front()
+                && let Some((call, reply, _)) = self.approvals.pop_front()
             {
                 let _ = reply.send(decision);
                 if decision == Decision::Deny {
                     self.flash(format!("denied {}", call.name));
                 }
-                if self.approvals.is_empty() {
+                if self.approvals.is_empty() && self.running {
                     self.activity = "Thinking".into();
                 }
             }
@@ -1114,9 +1311,13 @@ impl App {
 
     pub fn interrupt(&mut self) {
         self.handles.cancel.cancel();
-        for (_, reply) in self.approvals.drain(..) {
-            let _ = reply.send(Decision::Deny);
-        }
+        // Only the main agent's requests; a background swarm keeps its own.
+        self.approvals.retain(|(_, reply, origin)| {
+            origin.is_some() || {
+                let _ = reply.send(Decision::Deny);
+                false
+            }
+        });
         self.queue.clear();
         self.activity = "Interrupting".into();
     }
@@ -1316,22 +1517,46 @@ impl App {
         match name {
             "help" | "?" => self.push(Block::Output(help_text())),
             "exit" | "quit" | "q" => self.quit = true,
-            "swarm" => {
-                if self.running {
-                    self.notice(
-                        Notice::Warn,
-                        "a turn is running; wait for it or press esc, then /swarm",
-                    );
-                    return;
-                }
-                match parse_swarm(arg) {
-                    Ok(request) => {
-                        self.swarm_request = Some(request);
-                        self.quit = true;
+            "swarm" | "team" => match arg {
+                "" | "status" => self.swarm_status(),
+                "stop" | "cancel" => {
+                    let running: Vec<&SwarmJob> = self
+                        .swarms
+                        .iter()
+                        .filter(|j| j.finished.is_none())
+                        .collect();
+                    for job in &running {
+                        job.cancel.cancel();
                     }
-                    Err(usage) => self.push(Block::Output(usage)),
+                    let count = running.len();
+                    // Pending swarm approvals would block its threads; deny them.
+                    self.approvals.retain(|(_, _, label)| label.is_none());
+                    self.flash(if count == 0 {
+                        "no swarm is running".to_string()
+                    } else {
+                        format!("stopping {count} swarm(s)")
+                    });
                 }
-            }
+                "report" => match self.swarms.iter().rev().find_map(|j| match &j.finished {
+                    Some(Ok(report)) => Some(report.text.clone()),
+                    _ => None,
+                }) {
+                    Some(text) => self.push(Block::Output(text)),
+                    None => self.flash("no swarm report yet"),
+                },
+                _ => match arg.strip_prefix("demo") {
+                    Some(rest) if rest.is_empty() || rest.starts_with(' ') => {
+                        let goal = rest.trim();
+                        let goal = if goal.is_empty() {
+                            "say hello and goodbye"
+                        } else {
+                            goal
+                        };
+                        self.start_swarm(goal.to_string(), true);
+                    }
+                    _ => self.start_swarm(arg.to_string(), false),
+                },
+            },
             "expand" => self.expanded = !self.expanded,
             "settings" | "config" => self.open_settings(),
             "copy" => {
@@ -2324,79 +2549,6 @@ fn add_usage(total: &mut Usage, delta: &Usage) {
     total.output_tokens += delta.output_tokens;
 }
 
-/// What `/swarm` asked for.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SwarmRequest {
-    pub tasks: Vec<String>,
-    /// Use the offline demo model instead of the current one.
-    pub demo: bool,
-    /// Give each agent its own git worktree.
-    pub worktree: bool,
-}
-
-const SWARM_USAGE: &str = "**/swarm** runs several agents in parallel on a live dashboard, \
-with your current model, harness, and approval mode.\n\n\
-- `/swarm fix the flaky test` (one agent)\n\
-- one task per line (`shift+enter` for a new line) for several agents\n\
-- `3x fix the flaky test` runs three copies of a task, to compare\n\
-- `/swarm worktree …` gives each agent its own git worktree, so edits never collide\n\
-- `/swarm demo` tries it offline with a scripted model: no network, no cost\n\n\
-In the dashboard: `↑↓` pick an agent · `y`/`n` approve · `i` follow up · `B` broadcast · \
-`c` cancel · `q` back to this session with a summary.";
-
-/// Parse `/swarm` arguments: `demo`, `worktree`, then one task per line with optional `Nx`.
-pub fn parse_swarm(arg: &str) -> Result<SwarmRequest, String> {
-    let mut request = SwarmRequest {
-        tasks: Vec::new(),
-        demo: false,
-        worktree: false,
-    };
-    let mut rest = arg.trim();
-    loop {
-        let (word, tail) = rest
-            .split_once(char::is_whitespace)
-            .map_or((rest, ""), |(w, t)| (w, t.trim_start()));
-        match word {
-            "demo" => request.demo = true,
-            "worktree" | "--worktree" => request.worktree = true,
-            _ => break,
-        }
-        rest = tail;
-    }
-    for line in rest.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let (count, task) = match line.split_once(char::is_whitespace) {
-            Some((head, task)) => match head
-                .strip_suffix(['x', '×'])
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => (n.max(1), task.trim()),
-                None => (1, line),
-            },
-            None => (1, line),
-        };
-        request
-            .tasks
-            .extend(std::iter::repeat_n(task.to_string(), count));
-    }
-    if request.demo && request.tasks.is_empty() {
-        request.tasks = vec![
-            "survey the repo".into(),
-            "find the docs".into(),
-            "check the build".into(),
-        ];
-    }
-    if request.tasks.is_empty() {
-        return Err(SWARM_USAGE.into());
-    }
-    if request.tasks.len() > 16 {
-        return Err(format!(
-            "{} agents is too many; 16 at most",
-            request.tasks.len()
-        ));
-    }
-    Ok(request)
-}
-
 fn help_text() -> String {
     let mut text = String::from("**Commands**\n\n");
     for (name, detail) in COMMANDS {
@@ -3106,23 +3258,6 @@ fn parse_models(stdout: &[u8], ok: bool, stderr: &[u8]) -> Result<Vec<Item>, Str
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn parses_swarm_requests() {
-        let request = super::parse_swarm("fix the test\n3x add docs").unwrap();
-        assert_eq!(request.tasks.len(), 4);
-        assert_eq!(request.tasks[3], "add docs");
-        let demo = super::parse_swarm("demo").unwrap();
-        assert!(demo.demo && demo.tasks.len() == 3);
-        let wt = super::parse_swarm("worktree 2× refactor").unwrap();
-        assert!(wt.worktree && wt.tasks == vec!["refactor", "refactor"]);
-        assert!(super::parse_swarm("").is_err());
-        assert!(super::parse_swarm("20x go").is_err());
-        // A count only counts when it is a prefix like `3x`.
-        assert_eq!(
-            super::parse_swarm("xx task").unwrap().tasks,
-            vec!["xx task"]
-        );
-    }
 
     use super::*;
 

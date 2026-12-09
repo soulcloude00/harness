@@ -45,6 +45,7 @@ cat build.log | arh -p --no-tools "list the distinct errors"   # one bounded mod
 | `/key KEY` | store an API key for the current endpoint (per endpoint, file mode 0600, never shown) |
 | `/harness` | show or switch the harness: `guided`, `freehand`, or an evolved one |
 | `/improve [N]` | let the harness improve itself (below); `/improve stop` cancels |
+| `/swarm GOAL` | hand a multi-file build to a background team (below); `/swarm` status · `stop` · `report` · `demo` |
 | `/settings` | tool display, animations, smooth streaming, mouse, approvals |
 | `/resume`, `/clear` | saved sessions (per project) / new session |
 | `/copy` | copy the last reply · or drag across any text to select it, which copies on release |
@@ -65,6 +66,28 @@ Settings and the active harness per model live in `~/.config/arh/config.json`. A
 - Destructive commands are always denied.
 - `arh -p` sub-calls made from inside the sandbox get a key only if you turn on `/settings` → *Share key with sub-calls*. Otherwise sub-calls are simply not offered for endpoints that need a key.
 - Linux currently uses the process backend, which provides timeouts, a clean environment, and cwd containment but no OS-level read/write confinement, so run agents in a container there.
+
+## Background swarms
+
+`/swarm build a calculator package with tests` (or the agent's own `swarm` tool, which it uses
+for work that splits into several files) hands the goal to an orchestrator that runs beside the
+chat. The chat stays free; you see one status line, plus an approval card only when an action
+needs you (in `ask` mode, labelled with the team member asking).
+
+1. **Contract.** An orchestrator explores the workspace and writes the shared interfaces, one
+   owner per file, and the shell checks that decide success.
+2. **Builders.** One agent per file, up to four at a time. Each works in a private copy of the
+   workspace and only its own file is merged back, so builders never collide and stray edits
+   never land (the report lists any it discarded).
+3. **Checks, review, fixes.** The contract's checks run, read-only reviewers compare the
+   files with the contract, and a fixer resolves failures and findings (up to two rounds).
+4. **Report.** One summary is the only thing that reaches the main session, which wakes up and
+   tells you the outcome. `/swarm report` shows it in full; contracts and every agent's session
+   are kept under `~/.local/share/arh/swarms/`.
+
+On a local 35B model, a calculator package took about 2 minutes and 142K tokens, absorbed by
+the team, while the main session used 4K. Both reviewers caught a precedence bug
+(`10 - 2 + 3`) that the checks missed, and the fixer repaired it.
 
 ## The harness improves itself
 
@@ -145,7 +168,7 @@ All front ends share one agent loop. It provides:
 ## Advanced commands
 
 These are hidden from `--help` but stay available for automation:
-- `arh swarm` (parallel agents on a dashboard);
+- `arh swarm` (independent parallel agents on a full-screen dashboard);
 - `arh evolve` (the search behind `/improve`);
 - `arh config`, `arh replay`, `arh models`, `arh endpoints`, `arh tools`;
 - `arh swebench`;

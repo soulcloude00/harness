@@ -4,6 +4,7 @@
 mod app;
 mod input;
 mod markdown;
+mod swarm;
 mod theme;
 mod transcript;
 mod view;
@@ -30,7 +31,7 @@ use ratatui::backend::CrosstermBackend;
 use crate::agent_cli::{AgentArgs, ApprovalMode, EndpointArgs};
 use crate::config;
 use app::{App, new_session_file, recent_sessions};
-use transcript::{Block, Notice};
+use transcript::Notice;
 
 pub struct TuiOptions {
     pub approve: Option<ApprovalMode>,
@@ -86,21 +87,17 @@ pub fn run(endpoint: &EndpointArgs, agent: &AgentArgs, options: TuiOptions) -> R
         ));
     }
 
-    let result = loop {
+    let result = {
         let guard = TerminalGuard::enter().map_err(|e| format!("terminal: {e}"))?;
         app.mouse_capture = guard.mouse;
         let outcome = event_loop(&mut app, guard.mouse);
         drop(guard);
-        // `/swarm` leaves the loop to hand the terminal to the swarm dashboard, then returns.
-        if let Some(request) = app.swarm_request.take()
-            && outcome.is_ok()
-        {
-            app.quit = false;
-            run_swarm(&mut app, endpoint, request);
-            continue;
-        }
-        break outcome;
+        outcome
     };
+    // Running swarms stop with the session.
+    for job in &app.swarms {
+        job.cancel.cancel();
+    }
     if app.running {
         app.interrupt();
     }
@@ -119,38 +116,6 @@ pub fn run(endpoint: &EndpointArgs, agent: &AgentArgs, options: TuiOptions) -> R
         }
     );
     result.map_err(|e| format!("terminal: {e}"))
-}
-
-/// Run a `/swarm` request with the session's current model, harness, and approval mode,
-/// then report back into the transcript.
-fn run_swarm(app: &mut App, endpoint: &EndpointArgs, request: app::SwarmRequest) {
-    let mut endpoint = endpoint.clone();
-    if request.demo {
-        endpoint.endpoint = Some("demo".into());
-        endpoint.model = None;
-        endpoint.base_url = None;
-    } else {
-        endpoint.endpoint = Some(app.spec.endpoint.clone());
-        endpoint.model = Some(app.spec.model.clone());
-        endpoint.base_url = Some(app.spec.base_url.clone());
-    }
-    let args = crate::swarm::SwarmArgs {
-        tasks: request.tasks.clone(),
-        tasks_file: None,
-        replicas: 1,
-        isolate: if request.worktree {
-            crate::swarm::Isolation::Worktree
-        } else {
-            crate::swarm::Isolation::Shared
-        },
-        approve: app.mode(),
-        headless: false,
-        out: None,
-    };
-    match crate::swarm::run_swarm(&endpoint, &app.agent, &args) {
-        Ok((report, _out)) => app.push(Block::Output(report)),
-        Err(error) => app.notice(Notice::Error, format!("swarm: {error}")),
-    }
 }
 
 /// Frame pacing: ~60 fps while anything animates or text is streaming in, otherwise redraw
