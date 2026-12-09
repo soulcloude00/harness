@@ -41,6 +41,33 @@ pub struct EndpointArgs {
 }
 
 /// Endpoint used when neither flags nor config pick one.
+/// Delete per-run scratch folders (usage ledgers, context files) not touched for `max_age`.
+/// Runs only ever write to their own folder, so anything this old is finished.
+pub fn prune_stale(root: &Path, max_age: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let newest = std::fs::read_dir(&path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|file| file.metadata().ok()?.modified().ok())
+            .chain(entry.metadata().ok().and_then(|m| m.modified().ok()))
+            .max();
+        let stale = newest
+            .and_then(|time| now.duration_since(time).ok())
+            .is_some_and(|age| age > max_age);
+        if stale && path.is_dir() && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub const DEFAULT_ENDPOINT: &str = "opencode-free";
 
 impl EndpointArgs {
@@ -265,7 +292,11 @@ impl AgentArgs {
         if needs_key && shared_key.is_none() {
             harness.decomposition = false;
         }
-        let live = crate::config::data_dir().join("live").join(new_id("run"));
+        let live_root = crate::config::data_dir().join("live");
+        if current_depth() == 0 {
+            prune_stale(&live_root, std::time::Duration::from_secs(3 * 24 * 3600));
+        }
+        let live = live_root.join(new_id("run"));
         std::fs::create_dir_all(&live).map_err(|e| format!("create {}: {e}", live.display()))?;
         let ledger = live.join("usage.jsonl");
         let context_file =
@@ -811,6 +842,26 @@ pub fn absolutize(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prunes_only_stale_run_folders() {
+        let root = std::env::temp_dir().join(format!("arh-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("fresh")).unwrap();
+        std::fs::write(root.join("fresh/usage.jsonl"), "").unwrap();
+        assert_eq!(
+            super::prune_stale(&root, std::time::Duration::from_secs(3600)),
+            0
+        );
+        assert!(root.join("fresh").exists());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            super::prune_stale(&root, std::time::Duration::from_millis(1)),
+            1
+        );
+        assert!(!root.join("fresh").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::*;
     use serde_json::json;
 

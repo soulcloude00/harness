@@ -115,6 +115,18 @@ struct Member {
 }
 
 pub fn swarm(endpoint: &EndpointArgs, agent: &AgentArgs, args: &SwarmArgs) -> Result<(), String> {
+    let (report, out) = run_swarm(endpoint, agent, args)?;
+    println!("{report}");
+    eprintln!("sessions and summary: {}", out.display());
+    Ok(())
+}
+
+/// Run the swarm (dashboard or headless) and return its summary report and log folder.
+pub fn run_swarm(
+    endpoint: &EndpointArgs,
+    agent: &AgentArgs,
+    args: &SwarmArgs,
+) -> Result<(String, PathBuf), String> {
     let mut tasks = args.tasks.clone();
     if let Some(file) = &args.tasks_file {
         let text =
@@ -221,9 +233,7 @@ pub fn swarm(endpoint: &EndpointArgs, agent: &AgentArgs, args: &SwarmArgs) -> Re
     let report_path = out.join("summary.md");
     std::fs::write(&report_path, &report)
         .map_err(|e| format!("write {}: {e}", report_path.display()))?;
-    println!("{report}");
-    eprintln!("sessions and summary: {}", out.display());
-    Ok(())
+    Ok((report, out))
 }
 
 #[derive(Clone, Debug, Default)]

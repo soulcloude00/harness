@@ -43,6 +43,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/cost", "Token usage and cost"),
     ("/tools", "Tools the agent can call"),
     ("/diff", "Workspace changes (git)"),
+    (
+        "/swarm",
+        "Run agents in parallel: one task per line, `3x task` for copies, `demo` to try it",
+    ),
     ("/expand", "Toggle full tool output (ctrl+o)"),
     ("/view", "Tool calls: full · compact · hidden (ctrl+t)"),
     (
@@ -224,6 +228,8 @@ pub struct App {
     pub files: Vec<String>,
     pub hint: Option<(String, Instant)>,
     pub quit: bool,
+    /// Set by `/swarm`: the UI steps aside, runs the swarm dashboard, then comes back.
+    pub swarm_request: Option<SwarmRequest>,
     /// Name of the active harness config.
     pub harness_name: String,
     /// A running `/improve` search, if any.
@@ -287,6 +293,7 @@ impl App {
             files: Vec::new(),
             hint: None,
             quit: false,
+            swarm_request: None,
             harness_name: String::from("…"),
             improve: None,
             agent,
@@ -1309,6 +1316,22 @@ impl App {
         match name {
             "help" | "?" => self.push(Block::Output(help_text())),
             "exit" | "quit" | "q" => self.quit = true,
+            "swarm" => {
+                if self.running {
+                    self.notice(
+                        Notice::Warn,
+                        "a turn is running; wait for it or press esc, then /swarm",
+                    );
+                    return;
+                }
+                match parse_swarm(arg) {
+                    Ok(request) => {
+                        self.swarm_request = Some(request);
+                        self.quit = true;
+                    }
+                    Err(usage) => self.push(Block::Output(usage)),
+                }
+            }
             "expand" => self.expanded = !self.expanded,
             "settings" | "config" => self.open_settings(),
             "copy" => {
@@ -2301,6 +2324,79 @@ fn add_usage(total: &mut Usage, delta: &Usage) {
     total.output_tokens += delta.output_tokens;
 }
 
+/// What `/swarm` asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwarmRequest {
+    pub tasks: Vec<String>,
+    /// Use the offline demo model instead of the current one.
+    pub demo: bool,
+    /// Give each agent its own git worktree.
+    pub worktree: bool,
+}
+
+const SWARM_USAGE: &str = "**/swarm** runs several agents in parallel on a live dashboard, \
+with your current model, harness, and approval mode.\n\n\
+- `/swarm fix the flaky test` (one agent)\n\
+- one task per line (`shift+enter` for a new line) for several agents\n\
+- `3x fix the flaky test` runs three copies of a task, to compare\n\
+- `/swarm worktree …` gives each agent its own git worktree, so edits never collide\n\
+- `/swarm demo` tries it offline with a scripted model: no network, no cost\n\n\
+In the dashboard: `↑↓` pick an agent · `y`/`n` approve · `i` follow up · `B` broadcast · \
+`c` cancel · `q` back to this session with a summary.";
+
+/// Parse `/swarm` arguments: `demo`, `worktree`, then one task per line with optional `Nx`.
+pub fn parse_swarm(arg: &str) -> Result<SwarmRequest, String> {
+    let mut request = SwarmRequest {
+        tasks: Vec::new(),
+        demo: false,
+        worktree: false,
+    };
+    let mut rest = arg.trim();
+    loop {
+        let (word, tail) = rest
+            .split_once(char::is_whitespace)
+            .map_or((rest, ""), |(w, t)| (w, t.trim_start()));
+        match word {
+            "demo" => request.demo = true,
+            "worktree" | "--worktree" => request.worktree = true,
+            _ => break,
+        }
+        rest = tail;
+    }
+    for line in rest.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let (count, task) = match line.split_once(char::is_whitespace) {
+            Some((head, task)) => match head
+                .strip_suffix(['x', '×'])
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                Some(n) => (n.max(1), task.trim()),
+                None => (1, line),
+            },
+            None => (1, line),
+        };
+        request
+            .tasks
+            .extend(std::iter::repeat_n(task.to_string(), count));
+    }
+    if request.demo && request.tasks.is_empty() {
+        request.tasks = vec![
+            "survey the repo".into(),
+            "find the docs".into(),
+            "check the build".into(),
+        ];
+    }
+    if request.tasks.is_empty() {
+        return Err(SWARM_USAGE.into());
+    }
+    if request.tasks.len() > 16 {
+        return Err(format!(
+            "{} agents is too many; 16 at most",
+            request.tasks.len()
+        ));
+    }
+    Ok(request)
+}
+
 fn help_text() -> String {
     let mut text = String::from("**Commands**\n\n");
     for (name, detail) in COMMANDS {
@@ -3010,6 +3106,24 @@ fn parse_models(stdout: &[u8], ok: bool, stderr: &[u8]) -> Result<Vec<Item>, Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_swarm_requests() {
+        let request = super::parse_swarm("fix the test\n3x add docs").unwrap();
+        assert_eq!(request.tasks.len(), 4);
+        assert_eq!(request.tasks[3], "add docs");
+        let demo = super::parse_swarm("demo").unwrap();
+        assert!(demo.demo && demo.tasks.len() == 3);
+        let wt = super::parse_swarm("worktree 2× refactor").unwrap();
+        assert!(wt.worktree && wt.tasks == vec!["refactor", "refactor"]);
+        assert!(super::parse_swarm("").is_err());
+        assert!(super::parse_swarm("20x go").is_err());
+        // A count only counts when it is a prefix like `3x`.
+        assert_eq!(
+            super::parse_swarm("xx task").unwrap().tasks,
+            vec!["xx task"]
+        );
+    }
+
     use super::*;
 
     #[test]
