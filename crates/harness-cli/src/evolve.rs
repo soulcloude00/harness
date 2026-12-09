@@ -62,6 +62,73 @@ pub struct EvolveArgs {
     /// again before adoption so a lucky draw cannot replace it.
     #[arg(long)]
     pub incumbent: Option<String>,
+    /// Write progress as JSON lines on stdout (what `/improve` follows). Always appended to
+    /// `events.jsonl` in the store as well.
+    #[arg(long)]
+    pub events: bool,
+}
+
+/// The search's progress as structured events: appended to `<store>/events.jsonl` (the record of
+/// what every search tried and why) and, with `--events`, streamed on stdout.
+#[derive(Clone)]
+pub struct Events {
+    file: Arc<Mutex<Option<std::fs::File>>>,
+    stdout: bool,
+}
+
+impl Events {
+    fn open(store: &Path, stdout: bool) -> Self {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(store.join("events.jsonl"))
+            .ok();
+        Self {
+            file: Arc::new(Mutex::new(file)),
+            stdout,
+        }
+    }
+
+    fn emit(&self, kind: &str, mut fields: serde_json::Value) {
+        use std::io::Write;
+        if let Some(map) = fields.as_object_mut() {
+            map.insert("type".into(), kind.into());
+            map.insert("at".into(), harness_core::unix_now().into());
+        }
+        let line = fields.to_string();
+        if let Ok(mut file) = self.file.lock()
+            && let Some(file) = file.as_mut()
+        {
+            let _ = writeln!(file, "{line}");
+        }
+        if self.stdout {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        }
+    }
+}
+
+/// One scored candidate as an event: rates, tokens, and a ✓/✗ string per task.
+fn score_event(id: &str, name: &str, score: &CandidateScore) -> serde_json::Value {
+    let mut tasks: BTreeMap<String, String> = BTreeMap::new();
+    for run in &score.runs {
+        tasks
+            .entry(run.task.clone())
+            .or_default()
+            .push(if run.passed { '✓' } else { '✗' });
+    }
+    serde_json::json!({
+        "id": id,
+        "name": name,
+        "split": score.split,
+        "pass_rate": score.pass_rate(),
+        "pass_k": score.pass_pow_k(),
+        "attempts": score.attempts(),
+        "tokens": score.tokens(),
+        "tokens_per_success": score.tokens_per_success(),
+        "tasks": tasks,
+    })
 }
 
 pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> Result<(), String> {
@@ -101,6 +168,7 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
 
     let spec = endpoint.spec()?;
     let profile = endpoint.profile(&spec)?;
+    let events = Events::open(&store, args.events);
     let ctx = EvalContext {
         store: store.clone(),
         spec: spec.clone(),
@@ -108,6 +176,32 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
         base: base.clone(),
         runs: args.runs.max(1),
         jobs: args.jobs.max(1),
+        events: events.clone(),
+    };
+    // Every change is described against the harness in use now (or guided, the default).
+    let reference = match &args.incumbent {
+        Some(incumbent) => HarnessConfig::load(incumbent)?,
+        None => HarnessConfig::guided(),
+    };
+    let reference_name = reference.name.clone();
+    let describe = |config: &HarnessConfig| -> Vec<String> { config.changes_from(&reference) };
+    events.emit(
+        "start",
+        serde_json::json!({
+            "model": spec.describe(),
+            "search_tasks": search.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            "test_tasks": test.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            "runs": ctx.runs,
+            "iterations": args.iterations,
+            "candidates": args.candidates,
+            "reference": reference_name,
+        }),
+    );
+    // Suppress the human-readable tables on stdout when it carries events.
+    let show = |text: String| {
+        if !args.events {
+            print!("{text}");
+        }
     };
     eprintln!(
         "evolve: {} · {} search / {} test task(s) · {} run(s) each · store {}",
@@ -125,24 +219,48 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
         } else {
             args.seeds.clone()
         };
+        events.emit(
+            "phase",
+            serde_json::json!({"phase": "seeds", "detail": format!("scoring {} starting harness(es)", seeds.len())}),
+        );
         for seed in seeds {
             let config = HarnessConfig::load(&seed)?;
             let id = add_candidate(&store, &config, harness_folder(&seed).as_deref())?;
             eprintln!("seed {id} ({}) …", config.name);
+            events.emit(
+                "candidate",
+                serde_json::json!({
+                    "id": id, "name": config.name, "origin": "seed",
+                    "notes": config.notes, "changes": describe(&config),
+                    "plugins": plugin_summary(&config),
+                }),
+            );
             let score = ctx.evaluate(&id, &search, "search")?;
             report(&id, &score);
+            events.emit("scored", score_event(&id, &config.name, &score));
         }
     }
-    print!("{}", refresh_frontier(&store)?);
+    show(refresh_frontier(&store)?);
 
     for iteration in 1..=args.iterations {
         eprintln!(
             "\n── iteration {iteration}: proposing {} config(s)",
             args.candidates
         );
+        events.emit(
+            "phase",
+            serde_json::json!({
+                "phase": "propose", "round": iteration, "rounds": args.iterations,
+                "detail": format!("the proposer is reading every candidate's traces and writing {} new harness(es)", args.candidates),
+            }),
+        );
         let before = proposal_files(&store);
         if let Err(error) = ctx.propose(args.candidates) {
             eprintln!("proposer failed: {error}");
+            events.emit(
+                "proposer",
+                serde_json::json!({"round": iteration, "error": error}),
+            );
             continue;
         }
         let fresh: Vec<PathBuf> = proposal_files(&store)
@@ -151,6 +269,7 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
             .collect();
         if fresh.is_empty() {
             eprintln!("the proposer wrote no proposals this iteration");
+            events.emit("no_proposals", serde_json::json!({"round": iteration}));
         }
         for path in fresh {
             let name = path
@@ -163,6 +282,10 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
                 Ok(config) => config,
                 Err(error) => {
                     eprintln!("rejected {name}: {error}");
+                    events.emit(
+                        "rejected",
+                        serde_json::json!({"name": name, "reason": error}),
+                    );
                     let _ = std::fs::write(
                         store.join("proposals").join(format!("{name}.rejected.txt")),
                         error,
@@ -173,6 +296,10 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
             let folder = path.is_dir().then(|| path.clone());
             if let Some(existing) = duplicate_of(&store, &config) {
                 eprintln!("rejected {name}: identical to {existing}");
+                events.emit(
+                    "rejected",
+                    serde_json::json!({"name": name, "reason": format!("identical to {existing}")}),
+                );
                 let _ = std::fs::write(
                     store.join("proposals").join(format!("{name}.rejected.txt")),
                     format!("identical to candidate {existing}; propose a real change"),
@@ -185,10 +312,19 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
                 config.name,
                 plugin_summary(&config)
             );
+            events.emit(
+                "candidate",
+                serde_json::json!({
+                    "id": id, "name": config.name, "origin": "proposal", "round": iteration,
+                    "notes": config.notes, "changes": describe(&config),
+                    "plugins": plugin_summary(&config),
+                }),
+            );
             let score = ctx.evaluate(&id, &search, "search")?;
             report(&id, &score);
+            events.emit("scored", score_event(&id, &config.name, &score));
         }
-        print!("{}", refresh_frontier(&store)?);
+        show(refresh_frontier(&store)?);
     }
 
     // Confirmation: a challenger must win again on fresh runs before it can replace the
@@ -204,9 +340,22 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
             && winner != incumbent_id
         {
             eprintln!("\n── confirming {winner} against the current harness {incumbent_id}");
+            events.emit(
+                "phase",
+                serde_json::json!({
+                    "phase": "confirm",
+                    "detail": format!("{winner} looks better than your harness ({incumbent_id}); re-running both on fresh attempts so a lucky draw can't win"),
+                }),
+            );
             for id in [&incumbent_id, &winner] {
                 let score = ctx.evaluate(id, &search, "confirm")?;
                 report(id, &score);
+                let name = infos
+                    .iter()
+                    .find(|info| &info.id == id)
+                    .map(|info| info.config.name.clone())
+                    .unwrap_or_default();
+                events.emit("scored", score_event(id, &name, &score));
             }
         }
     }
@@ -219,16 +368,31 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
             "\n── held-out test split: {} frontier candidate(s)",
             front.len()
         );
+        events.emit(
+            "phase",
+            serde_json::json!({
+                "phase": "test",
+                "detail": format!("checking {} best candidate(s) on held-out tasks the search never saw", front.len()),
+            }),
+        );
         let mut test_scores = Vec::new();
+        let names = candidate_notes(&store);
         for id in front {
             let score = ctx.evaluate(&id, &test, "test")?;
             report(&id, &score);
+            let name = candidates(&store)
+                .into_iter()
+                .find(|info| info.id == id)
+                .map(|info| info.config.name)
+                .unwrap_or_default();
+            events.emit("scored", score_event(&id, &name, &score));
             test_scores.push(score);
         }
-        let table = frontier_markdown(&test_scores, &candidate_notes(&store));
+        let table = frontier_markdown(&test_scores, &names);
         std::fs::write(store.join("test.md"), &table).map_err(|e| e.to_string())?;
-        println!("\nTest split (held out):\n{table}");
+        show(format!("\nTest split (held out):\n{table}\n"));
     }
+    events.emit("finished", serde_json::json!({}));
     Ok(())
 }
 
@@ -249,6 +413,7 @@ struct EvalContext {
     base: AgentArgs,
     runs: usize,
     jobs: usize,
+    events: Events,
 }
 
 impl EvalContext {
@@ -261,6 +426,10 @@ impl EvalContext {
     ) -> Result<CandidateScore, String> {
         let dir = self.store.join("candidates").join(id);
         let config_path = dir.clone();
+        self.events.emit(
+            "evaluate",
+            serde_json::json!({"id": id, "split": split, "total": tasks.len() * self.runs}),
+        );
         std::fs::create_dir_all(dir.join("traces")).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(dir.join("checks")).map_err(|e| e.to_string())?;
         let queue: Arc<Mutex<VecDeque<(SuiteTask, usize)>>> = Arc::new(Mutex::new(
@@ -415,6 +584,14 @@ impl EvalContext {
             record.end = format!("error: {error}");
         }
         record.seconds = started.elapsed().as_secs_f64();
+        self.events.emit(
+            "run",
+            serde_json::json!({
+                "id": id, "task": record.task, "run": run, "passed": record.passed,
+                "end": record.end, "turns": record.turns, "tokens": record.tokens,
+                "seconds": record.seconds,
+            }),
+        );
         eprintln!(
             "    {} {label} · {} · {} turn(s) · {} tokens",
             if record.passed { "✓" } else { "✗" },
@@ -474,6 +651,31 @@ impl EvalContext {
         };
         let log = self.store.join("proposer-log.jsonl");
         let _ = run.session.save(&log);
+        let read: Vec<String> = run
+            .session
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                harness_core::EventKind::ToolCall {
+                    tool, arguments, ..
+                } if tool == "read_file" => arguments
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .map(String::from),
+                _ => None,
+            })
+            .collect();
+        self.events.emit(
+            "proposer",
+            serde_json::json!({
+                "end": end_label(run.end),
+                "turns": run.turns,
+                "tool_calls": run.session.tool_call_count(),
+                "tokens": run.usage.total(),
+                "files_read": read,
+                "summary": run.final_text,
+            }),
+        );
         eprintln!(
             "proposer: {} after {} turn(s), {} tool call(s)",
             end_label(run.end),
@@ -776,8 +978,10 @@ fn proposer_task(count: usize, has_shell: bool, store: &Path) -> String {
          `arh` yourself and do not copy task files. Spend about 20 turns reading evidence, \
          write your proposals by turn 40, and stop. A proposal identical to an existing \
          candidate is rejected.\n\n\
-         Put your hypothesis in `notes`. Then reply with one line per proposal saying what you \
-         changed and why."
+         Put your hypothesis in `notes`, in one or two plain sentences a user can read. Your \
+         final reply is shown to the user: start with two or three lines on what the traces \
+         show (which tasks fail or waste tokens, and the cause you found), then one line per \
+         proposal saying what you changed and which problem it targets."
     )
 }
 
@@ -1062,6 +1266,9 @@ pub fn choose_adoption(
                 .then_with(|| tps(b).total_cmp(&tps(a)))
         })
         .ok_or("no candidate has been scored yet")?;
+    if best.pass_rate() <= 0.0 {
+        return Err("no candidate solved any search task".into());
+    }
     let incumbent = scored
         .iter()
         .find(|(info, _)| same_harness(&info.config, current));
@@ -1087,7 +1294,8 @@ pub fn choose_adoption(
             let more_reliable = best.pass_rate() > now.pass_rate() + 1e-9;
             // Beyond run-to-run noise: identical configs have differed by ~30% on small suites,
             // and confirmation doubles the sample, so ask for 20% on the combined runs.
-            let cheaper = tps(best) <= tps(now) * 0.8;
+            // Both unsolved means both are infinitely expensive, which is not "cheaper".
+            let cheaper = tps(best).is_finite() && tps(best) <= tps(now) * 0.8;
             if !more_reliable && !cheaper {
                 return Err("no candidate is clearly better than the current harness".into());
             }
@@ -1343,6 +1551,16 @@ mod tests {
             info("c001", brief, &[true, false], 1_000, Some(&[true, false])),
         ];
         assert!(choose_adoption(&infos, &guided, true).is_err());
+        // Nothing solved by anyone: unsolved is not "cheaper" (∞ ≤ 0.8·∞ must not count).
+        let infos = vec![
+            info("c000", guided.clone(), &[false, false], 7_000, None),
+            info("c001", freehand, &[false, false], 1_000, Some(&[false])),
+        ];
+        assert!(
+            choose_adoption(&infos, &guided, true)
+                .unwrap_err()
+                .contains("solved")
+        );
     }
 
     #[test]

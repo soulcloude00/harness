@@ -1,7 +1,7 @@
 //! TUI state and behaviour: what each key does, how agent events become transcript blocks, slash
 //! commands, pickers, `@file` mentions, the message queue, and approvals.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -34,7 +34,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/improve",
-        "Improve the harness itself: prompts, tools, hooks (init · stop)",
+        "Improve the harness itself: prompts, tools, hooks (status · show <id> · history · init · stop)",
     ),
     ("/key", "Store an API key for this endpoint"),
     ("/copy", "Copy the last reply (or drag to select text)"),
@@ -172,10 +172,45 @@ enum Role {
 /// A background self-improvement search.
 pub struct ImproveJob {
     pub started: Instant,
+    /// The one-line summary shown under the chat.
     pub status: String,
     pub pid: Arc<Mutex<Option<u32>>>,
     pub store: PathBuf,
     pub has_test: bool,
+    /// What the search is doing now, in words.
+    pub phase: String,
+    pub round: Option<(u64, u64)>,
+    /// The candidate being scored: (id, name, runs total, done, passed).
+    pub evaluating: Option<(String, String, u64, u64, u64)>,
+    pub names: BTreeMap<String, String>,
+    /// The candidate that is the user's current harness, for comparisons.
+    pub reference: Option<String>,
+    /// Latest search-split score event per candidate.
+    pub scores: BTreeMap<String, serde_json::Value>,
+    /// Structured events have arrived (older binaries only print text).
+    pub structured: bool,
+}
+
+impl ImproveJob {
+    fn refresh_status(&mut self) {
+        let mut parts = Vec::new();
+        if let Some((round, rounds)) = self.round {
+            parts.push(format!("round {round}/{rounds}"));
+        }
+        match &self.evaluating {
+            Some((id, name, total, done, passed)) => {
+                parts.push(format!("scoring {id} {name} {done}/{total}"));
+                if *done > 0 {
+                    parts.push(format!("{passed}✓ {}✗", done - passed));
+                }
+            }
+            None if !self.phase.is_empty() => parts.push(self.phase.clone()),
+            None => {}
+        }
+        if !parts.is_empty() {
+            self.status = parts.join(" · ");
+        }
+    }
 }
 
 /// One background swarm, as the chat tracks it.
@@ -198,6 +233,8 @@ pub enum Misc {
     Models(Result<Vec<Item>, String>),
     /// A progress line from `/improve`.
     Improve(String),
+    /// A structured progress event from `/improve` (see `evolve::Events`).
+    ImproveEvent(serde_json::Value),
     /// `/improve` finished: exit success or the reason it did not run.
     ImproveDone(Result<bool, String>),
     /// Whether the server accepted a reasoning-effort level for a model.
@@ -803,10 +840,13 @@ impl App {
                 Misc::Files(files) => self.files = files,
                 Misc::Swarm { id, update } => self.on_swarm(&id, update),
                 Misc::Improve(line) => {
-                    if let Some(job) = self.improve.as_mut() {
+                    if let Some(job) = self.improve.as_mut()
+                        && !job.structured
+                    {
                         job.status = line;
                     }
                 }
+                Misc::ImproveEvent(event) => self.on_improve_event(event),
                 Misc::ImproveDone(result) => self.finish_improve(result),
                 Misc::EffortProbe { key, level, result } => match result {
                     Ok(true) => self.flash(format!("{level} effort accepted by {key}")),
@@ -1668,6 +1708,9 @@ impl App {
             "improve" | "evolve" => match arg {
                 "stop" | "cancel" => self.stop_improve(),
                 "init" => self.improve_init(),
+                "status" | "board" | "scores" => self.improve_status(),
+                "history" | "log" => self.improve_history(),
+                _ if arg.starts_with("show ") => self.improve_show(arg[5..].trim()),
                 "" => self.start_improve(2),
                 n => match n.parse::<usize>() {
                     Ok(iterations) if (1..=20).contains(&iterations) => {
@@ -1948,6 +1991,7 @@ impl App {
             self.spec.model.clone(),
             "--base-url".into(),
             self.spec.base_url.clone(),
+            "--events".into(),
         ];
         // Seed with both presets and whatever this model runs today.
         let current = self.current_harness().harness_spec(&self.spec);
@@ -1974,6 +2018,13 @@ impl App {
             pid,
             store,
             has_test,
+            phase: String::new(),
+            round: None,
+            evaluating: None,
+            names: BTreeMap::new(),
+            reference: None,
+            scores: BTreeMap::new(),
+            structured: false,
         });
         self.push(Block::Output(format!(
             "**Improving the harness** for `{}` on {suite_label}: {iterations} round(s) of \
@@ -2022,23 +2073,51 @@ impl App {
             .harness_config(&self.spec)
             .unwrap_or_default();
         let verdict = crate::evolve::choose_adoption(&infos, &current, job.has_test);
-        let mut text = format!("**Harness search finished** ({minutes} min)\n\n{frontier}\n");
-        match verdict {
-            Ok(adoption) => match self.adopt(&adoption) {
-                Ok(path) => {
-                    text.push_str(&format!(
-                        "**Adopted {}** for `{}`. {}\n\nSaved to `{}`; new turns use it now. \
-                         `/harness` switches back any time.",
-                        adoption.name,
-                        self.spec.model,
-                        adoption.summary,
-                        path.display()
-                    ));
+        let _ = frontier;
+        let mut text = format!(
+            "**Harness search finished** ({minutes} min)\n\n```\n{}\n```\n\n",
+            improve_board(&infos, &current)
+        );
+        let outcome = match verdict {
+            Ok(adoption) => {
+                let changes = infos
+                    .iter()
+                    .find(|info| info.id == adoption.id)
+                    .map(|info| info.config.changes_from(&current))
+                    .unwrap_or_default();
+                match self.adopt(&adoption) {
+                    Ok(path) => {
+                        text.push_str(&format!(
+                            "**Adopted {}** for `{}`. {}\n\nWhat changes for you:\n{}\n\nSaved \
+                             to `{}`; new turns use it now. `/harness` switches back any time.",
+                            adoption.name,
+                            self.spec.model,
+                            adoption.summary,
+                            bullet_changes(&changes),
+                            path.display()
+                        ));
+                        serde_json::json!({
+                            "adopted": adoption.name, "candidate": adoption.id,
+                            "summary": adoption.summary, "changes": changes,
+                            "path": path.display().to_string(),
+                        })
+                    }
+                    Err(error) => {
+                        text.push_str(&format!("Could not adopt {}: {error}", adoption.id));
+                        serde_json::json!({"kept": current.name, "reason": error})
+                    }
                 }
-                Err(error) => text.push_str(&format!("Could not adopt {}: {error}", adoption.id)),
-            },
-            Err(reason) => text.push_str(&format!("Kept the current harness: {reason}.")),
-        }
+            }
+            Err(reason) => {
+                text.push_str(&format!(
+                    "Kept the current harness ({}): {reason}.",
+                    current.name
+                ));
+                serde_json::json!({"kept": current.name, "reason": reason})
+            }
+        };
+        text.push_str("\n\n`/improve show <id>` explains any candidate · `/improve history`");
+        record_improve_history(&self.spec.endpoint, &self.spec.model, minutes, outcome);
         self.push(Block::Output(text));
     }
 
@@ -2072,6 +2151,351 @@ impl App {
         self.agent.harness = None;
         let _ = self.handles.cmds.send(Cmd::Harness(None));
         Ok(target)
+    }
+
+    /// Follow the search: keep the status line current and narrate the milestones (what each
+    /// proposal changes and why, how it scored against the current harness, why one was
+    /// rejected) without echoing every task run.
+    fn on_improve_event(&mut self, event: serde_json::Value) {
+        let Some(job) = self.improve.as_mut() else {
+            return;
+        };
+        job.structured = true;
+        let text = |key: &str| {
+            event
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let number = |key: &str| event.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+        let kind = text("type");
+        let mut blocks: Vec<Block> = Vec::new();
+        match kind.as_str() {
+            "start" => {
+                let tasks: Vec<String> = event["search_tasks"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let held = event["test_tasks"].as_array().map_or(0, Vec::len);
+                job.phase = "starting".into();
+                blocks.push(Block::Notice(
+                    Notice::Info,
+                    format!(
+                        "Search tasks: {} ({} run(s) each){}. Changes are described against \
+                         your harness, {}.",
+                        tasks.join(", "),
+                        number("runs"),
+                        if held > 0 {
+                            format!(", plus {held} held-out task(s)")
+                        } else {
+                            String::new()
+                        },
+                        text("reference")
+                    ),
+                ));
+            }
+            "phase" => {
+                job.phase = text("detail");
+                job.evaluating = None;
+                if let (Some(round), Some(rounds)) =
+                    (event["round"].as_u64(), event["rounds"].as_u64())
+                {
+                    job.round = Some((round, rounds));
+                }
+                if matches!(text("phase").as_str(), "propose" | "confirm" | "test") {
+                    blocks.push(Block::Notice(
+                        Notice::Info,
+                        capitalize_first(&text("detail")),
+                    ));
+                }
+            }
+            "candidate" => {
+                let id = text("id");
+                let name = text("name");
+                job.names.insert(id.clone(), name.clone());
+                let changes: Vec<String> = event["changes"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if text("origin") == "seed" && changes.is_empty() && job.reference.is_none() {
+                    job.reference = Some(id.clone());
+                }
+                if text("origin") == "proposal" {
+                    let notes = text("notes");
+                    let mut body = format!("**Trying `{name}`** ({id})");
+                    if !notes.trim().is_empty() {
+                        body.push_str(&format!("\n\n*Hypothesis:* {}", notes.trim()));
+                    }
+                    body.push_str(&format!(
+                        "\n\nChanges vs your harness:\n{}",
+                        bullet_changes(&changes)
+                    ));
+                    blocks.push(Block::Output(body));
+                }
+            }
+            "evaluate" => {
+                let id = text("id");
+                let name = job.names.get(&id).cloned().unwrap_or_default();
+                job.evaluating = Some((id, name, number("total"), 0, 0));
+            }
+            "run" => {
+                if let Some((_, _, _, done, passed)) = job.evaluating.as_mut() {
+                    *done += 1;
+                    if event["passed"].as_bool() == Some(true) {
+                        *passed += 1;
+                    }
+                }
+            }
+            "scored" => {
+                let id = text("id");
+                job.evaluating = None;
+                let split = text("split");
+                let reference = job
+                    .reference
+                    .as_ref()
+                    .filter(|reference| **reference != id && split != "test")
+                    .and_then(|reference| job.scores.get(reference))
+                    .cloned();
+                if split == "search" {
+                    job.scores.insert(id.clone(), event.clone());
+                }
+                let mut line = format!("`{id}` {} · {}", text("name"), score_summary(&event));
+                if split != "search" {
+                    line.push_str(&format!(" ({split} run)"));
+                }
+                if let Some(reference) = reference {
+                    line.push_str(&format!(
+                        " · vs yours: {}",
+                        compare_scores(&event, &reference)
+                    ));
+                } else if job.reference.as_deref() == Some(id.as_str()) {
+                    line.push_str(" · your current harness");
+                }
+                blocks.push(Block::Output(line));
+            }
+            "no_proposals" => blocks.push(Block::Notice(
+                Notice::Warn,
+                "The proposer wrote no proposals this round.".to_string(),
+            )),
+            "rejected" => blocks.push(Block::Notice(
+                Notice::Warn,
+                format!(
+                    "Proposal {} rejected before scoring: {}",
+                    text("name"),
+                    clip(&text("reason"), 200)
+                ),
+            )),
+            "proposer" => {
+                if event.get("error").is_some() {
+                    blocks.push(Block::Notice(
+                        Notice::Warn,
+                        format!("The proposer failed: {}", clip(&text("error"), 200)),
+                    ));
+                } else {
+                    let read = event["files_read"].as_array().map_or(0, Vec::len);
+                    let summary = text("summary");
+                    let mut body = format!(
+                        "**Proposer** read {read} file(s) of traces and scores in {} turn(s) ({} \
+                         tokens).",
+                        number("turns"),
+                        harness_tui::glyphs::tokens(number("tokens"))
+                    );
+                    if !summary.trim().is_empty() {
+                        let quoted: Vec<String> = clip(summary.trim(), 1_500)
+                            .lines()
+                            .map(|line| format!("> {line}"))
+                            .collect();
+                        body.push_str(&format!("\n\n{}", quoted.join("\n")));
+                    }
+                    blocks.push(Block::Output(body));
+                }
+            }
+            _ => {}
+        }
+        job.refresh_status();
+        for block in blocks {
+            self.push(block);
+        }
+    }
+
+    fn improve_store(&self) -> PathBuf {
+        self.improve
+            .as_ref()
+            .map(|job| job.store.clone())
+            .unwrap_or_else(|| config::evolve_store(&self.spec.endpoint, &self.spec.model))
+    }
+
+    /// `/improve status`: every candidate so far, scored, with the current one marked.
+    fn improve_status(&mut self) {
+        let store = self.improve_store();
+        let infos = crate::evolve::candidates(&store);
+        let current = self
+            .current_harness()
+            .harness_config(&self.spec)
+            .unwrap_or_default();
+        let mut text = match &self.improve {
+            Some(job) => {
+                let elapsed = job.started.elapsed().as_secs();
+                format!(
+                    "**Improving** `{}` · {}m{:02}s · {}\n\n",
+                    self.spec.model,
+                    elapsed / 60,
+                    elapsed % 60,
+                    job.status
+                )
+            }
+            None => format!(
+                "**Harness search for** `{}` · not running (`/improve` starts one)\n\n",
+                self.spec.model
+            ),
+        };
+        if infos.is_empty() {
+            text.push_str("No candidates scored yet.");
+        } else {
+            text.push_str(&format!("```\n{}\n```", improve_board(&infos, &current)));
+            text.push_str("\n\n`/improve show <id>` for what a candidate changes, its per-task results, and failures.");
+        }
+        self.push(Block::Output(text));
+    }
+
+    /// `/improve show <id>`: what a candidate is, what it changes, how each task went, and why
+    /// the failures failed.
+    fn improve_show(&mut self, id: &str) {
+        let store = self.improve_store();
+        let infos = crate::evolve::candidates(&store);
+        let Some(info) = infos
+            .iter()
+            .find(|info| info.id == id || info.config.name == id)
+        else {
+            let ids: Vec<String> = infos.iter().map(|info| info.id.clone()).collect();
+            self.flash(format!("no candidate {id}; have: {}", ids.join(", ")));
+            return;
+        };
+        let current = self
+            .current_harness()
+            .harness_config(&self.spec)
+            .unwrap_or_default();
+        let mut text = format!("**{}** `{}`", info.id, info.config.name);
+        if !info.config.notes.trim().is_empty() {
+            text.push_str(&format!("\n\n*Notes:* {}", info.config.notes.trim()));
+        }
+        text.push_str(&format!(
+            "\n\nChanges vs your harness ({}):\n{}",
+            current.name,
+            bullet_changes(&info.config.changes_from(&current))
+        ));
+        let mut scripts = Vec::new();
+        for kind in ["tools", "hooks"] {
+            if let Ok(entries) = std::fs::read_dir(info.config_path.join(kind)) {
+                for entry in entries.flatten() {
+                    let lines = std::fs::read_to_string(entry.path())
+                        .map(|t| t.lines().count())
+                        .unwrap_or(0);
+                    scripts.push(format!(
+                        "`{kind}/{}` ({lines} lines)",
+                        entry.file_name().to_string_lossy()
+                    ));
+                }
+            }
+        }
+        if !scripts.is_empty() {
+            text.push_str(&format!("\n\nScripts: {}", scripts.join(", ")));
+        }
+        for (label, score) in [("Search", &info.search), ("Held-out", &info.test)] {
+            let Some(score) = score else { continue };
+            text.push_str(&format!("\n\n{label} runs:\n```\n"));
+            for run in &score.runs {
+                text.push_str(&format!(
+                    "{} {:<24} run {} · {:<10} · {:>2} turns · {:>7} tok · {:>4.0}s\n",
+                    if run.passed { "✓" } else { "✗" },
+                    clip(&run.task, 24),
+                    run.run,
+                    clip(&run.end, 10),
+                    run.turns,
+                    harness_tui::glyphs::tokens(run.tokens),
+                    run.seconds
+                ));
+            }
+            text.push_str("```");
+            for run in score.runs.iter().filter(|run| !run.passed).take(3) {
+                let log = info
+                    .config_path
+                    .join("checks")
+                    .join(format!("{}-{}.log", run.task, run.run));
+                if let Ok(body) = std::fs::read_to_string(&log) {
+                    let tail: Vec<&str> = body.lines().rev().take(8).collect();
+                    let tail: Vec<&str> = tail.into_iter().rev().collect();
+                    text.push_str(&format!(
+                        "\n\nWhy `{}` run {} failed (check output):\n```\n{}\n```",
+                        run.task,
+                        run.run,
+                        tail.join("\n")
+                    ));
+                }
+            }
+        }
+        text.push_str(&format!(
+            "\n\nFolder: `{}` (traces in `traces/`, check logs in `checks/`)",
+            info.config_path.display()
+        ));
+        self.push(Block::Output(text));
+    }
+
+    /// `/improve history`: every finished search and what it decided.
+    fn improve_history(&mut self) {
+        let path = config::harness_dir().join("history.jsonl");
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        if entries.is_empty() {
+            self.notice(
+                Notice::Info,
+                "No finished searches yet. `/improve` starts one.",
+            );
+            return;
+        }
+        let mut text = String::from("**Harness searches** (newest first)\n");
+        for entry in entries.iter().rev().take(15) {
+            let when = entry["at"]
+                .as_u64()
+                .map(harness_core::memory::format_time)
+                .unwrap_or_default();
+            let model = entry["model"].as_str().unwrap_or("");
+            let line = match entry["outcome"]["adopted"].as_str() {
+                Some(name) => format!(
+                    "adopted **{name}** — {}",
+                    entry["outcome"]["summary"].as_str().unwrap_or("")
+                ),
+                None => format!(
+                    "kept {} — {}",
+                    entry["outcome"]["kept"]
+                        .as_str()
+                        .unwrap_or("the current harness"),
+                    entry["outcome"]["reason"].as_str().unwrap_or("")
+                ),
+            };
+            text.push_str(&format!(
+                "\n- {when} · `{model}` · {} min: {line}",
+                entry["minutes"].as_u64().unwrap_or(0)
+            ));
+            if let Some(changes) = entry["outcome"]["changes"].as_array() {
+                for change in changes.iter().filter_map(|c| c.as_str()).take(6) {
+                    text.push_str(&format!("\n  {}", change.trim_start()));
+                }
+            }
+        }
+        self.push(Block::Output(text));
     }
 
     /// Write a starter task suite for this project.
@@ -2628,6 +3052,146 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A plain-text leaderboard: every scored candidate, best first, the current harness marked.
+fn improve_board(
+    infos: &[crate::evolve::CandidateInfo],
+    current: &harness_core::HarnessConfig,
+) -> String {
+    let mut rows: Vec<&crate::evolve::CandidateInfo> =
+        infos.iter().filter(|info| info.search.is_some()).collect();
+    let tps = |info: &crate::evolve::CandidateInfo| {
+        info.search
+            .as_ref()
+            .and_then(|s| s.tokens_per_success())
+            .unwrap_or(f64::INFINITY)
+    };
+    rows.sort_by(|a, b| {
+        let pass = |info: &crate::evolve::CandidateInfo| {
+            info.search.as_ref().map_or(0.0, |s| s.pass_rate())
+        };
+        pass(b).total_cmp(&pass(a)).then(tps(a).total_cmp(&tps(b)))
+    });
+    let mut out = format!(
+        "{:<5} {:<20} {:>5} {:>10} {:>8}\n",
+        "id", "harness", "pass", "tok/solved", "held-out"
+    );
+    for info in rows {
+        let Some(search) = &info.search else { continue };
+        let mine = if info.config.changes_from(current).is_empty() {
+            " ← yours"
+        } else {
+            ""
+        };
+        let test = info.test.as_ref().map_or("—".to_string(), |t| {
+            format!("{:.0}%", t.pass_rate() * 100.0)
+        });
+        out.push_str(&format!(
+            "{:<5} {:<20} {:>4.0}% {:>10} {:>8}{mine}\n",
+            info.id,
+            clip(&info.config.name, 20),
+            search.pass_rate() * 100.0,
+            search
+                .tokens_per_success()
+                .map_or("—".to_string(), |t| harness_tui::glyphs::tokens(t as u64)),
+            test,
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+fn bullet_changes(changes: &[String]) -> String {
+    if changes.is_empty() {
+        return "- nothing (behaves the same as your harness)".into();
+    }
+    changes
+        .iter()
+        .map(|change| {
+            if change.starts_with("  ") {
+                format!("  {}", change.trim_start())
+            } else {
+                format!("- {change}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `83% (10/12) · 7.4k tok/solved · task ✓✓ · …` from a `scored` event.
+fn score_summary(event: &serde_json::Value) -> String {
+    let rate = event["pass_rate"].as_f64().unwrap_or(0.0);
+    let attempts = event["attempts"].as_u64().unwrap_or(0);
+    let passed = (rate * attempts as f64).round() as u64;
+    let tps = event["tokens_per_success"]
+        .as_f64()
+        .map_or("—".to_string(), |t| harness_tui::glyphs::tokens(t as u64));
+    let tasks: Vec<String> = event["tasks"]
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .map(|(task, marks)| format!("{task} {}", marks.as_str().unwrap_or("")))
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "**{:.0}%** ({passed}/{attempts}) · {tps} tok/solved · {}",
+        rate * 100.0,
+        tasks.join(" · ")
+    )
+}
+
+/// `+17 pts, 61% fewer tokens` between two `scored` events.
+fn compare_scores(event: &serde_json::Value, reference: &serde_json::Value) -> String {
+    let rate = |v: &serde_json::Value| v["pass_rate"].as_f64().unwrap_or(0.0) * 100.0;
+    let delta = rate(event) - rate(reference);
+    let mut parts = vec![if delta.abs() < 0.5 {
+        "same pass rate".to_string()
+    } else {
+        format!("{delta:+.0} pts")
+    }];
+    if let (Some(mine), Some(theirs)) = (
+        event["tokens_per_success"].as_f64(),
+        reference["tokens_per_success"].as_f64(),
+    ) && theirs > 0.0
+    {
+        let change = (mine - theirs) / theirs * 100.0;
+        parts.push(if change <= 0.0 {
+            format!("{:.0}% fewer tokens", -change)
+        } else {
+            format!("{change:.0}% more tokens")
+        });
+    }
+    parts.join(", ")
+}
+
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Append a finished search's decision to `<data>/harness/history.jsonl`.
+fn record_improve_history(endpoint: &str, model: &str, minutes: u64, outcome: serde_json::Value) {
+    use std::io::Write;
+    let dir = config::harness_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("history.jsonl"))
+    {
+        let entry = serde_json::json!({
+            "at": harness_core::unix_now(),
+            "endpoint": endpoint,
+            "model": model,
+            "minutes": minutes,
+            "outcome": outcome,
+        });
+        let _ = writeln!(file, "{entry}");
+    }
+}
+
 /// Run `arh evolve` as a child process, forwarding progress lines. Returns whether it exited
 /// cleanly.
 fn run_improve(
@@ -2664,10 +3228,16 @@ fn run_improve(
         }
     });
     if let Some(stdout) = child.stdout.take() {
-        for _ in std::io::BufReader::new(stdout)
+        for line in std::io::BufReader::new(stdout)
             .lines()
             .map_while(Result::ok)
-        {}
+        {
+            if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line)
+                && event.get("type").is_some()
+            {
+                let _ = tx.send(Misc::ImproveEvent(event));
+            }
+        }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     let _ = reader.join();
@@ -2929,7 +3499,7 @@ impl App {
                     return;
                 }
                 let found = harness_core::recall(&dir, rest, 6, 2_500);
-                self.push(Block::Output(format!("```text\n{found}\n```")));
+                self.push(Block::Output(format!("```\n{found}\n```")));
             }
             "forget" | "rm" => {
                 if rest.is_empty() {

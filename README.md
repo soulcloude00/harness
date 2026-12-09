@@ -44,7 +44,8 @@ cat build.log | arh -p --no-tools "list the distinct errors"   # one bounded mod
 | `/endpoint NAME [URL]` | switch provider: `local`, `anthropic`, `openai`, `gemini`, `openrouter`, `ollama`, `opencode-free`, `demo`, … |
 | `/key KEY` | store an API key for the current endpoint (per endpoint, file mode 0600, never shown) |
 | `/harness` | show or switch the harness: `guided`, `freehand`, or an evolved one |
-| `/improve [N]` | let the harness improve itself (below); `/improve stop` cancels |
+| `/improve [N]` | let the harness improve itself (below); `status` · `show ID` · `history` · `stop` |
+| `/memory` | what this project remembers; `search QUERY` · `forget SESSION` · `clear` |
 | `/swarm GOAL` | hand a multi-file build to a background team (below); `/swarm` status · `stop` · `report` · `demo` |
 | `/settings` | tool display, animations, smooth streaming, mouse, approvals |
 | `/resume`, `/clear` | saved sessions (per project) / new session |
@@ -89,6 +90,26 @@ On a local 35B model, a calculator package took about 2 minutes and 142K tokens,
 the team, while the main session used 4K. Both reviewers caught a precedence bug
 (`10 - 2 + 3`) that the checks missed, and the fixer repaired it.
 
+## Project memory
+
+Every session in a project is kept as its memory, and the agent can look things up in it:
+decisions, failed approaches, and what a command printed three sessions ago. Nothing is
+summarised away. When compaction removes a turn from the context, the session is saved first,
+and the placeholder tells the model which id to recall.
+
+There are two ways in, over the same files:
+- **Recall** (after memo): a BM25 search over past turns. It understands dates ("yesterday",
+  "last week", "2026-12-03") and "latest", ranks a newer near-duplicate above the fact it
+  replaces, and packs the best excerpts into a token budget. It makes no model calls. Guided
+  harnesses get it as the `recall` tool; any harness can run `arh recall "query"`.
+- **Read** (after RLM, Zhang/Kraska/Khattab, and Prime Intellect's RLMEnv): each session is also
+  a plain-text file at `$ARH_ARCHIVE`, so the model can grep it or fan a question out over many
+  sessions: `ls "$ARH_ARCHIVE"/*.md | arh -p --no-tools --map "what did we decide about X?"`.
+  `--map` runs one sub-call per item in parallel, like RLM's `llm_batch`.
+
+Swarm builders and sub-agents share the project's memory. The system prompt also includes the
+workspace's `AGENTS.md` / `CLAUDE.md`.
+
 ## The harness improves itself
 
 `/improve` runs a Meta-Harness search (arXiv 2603.28052) for the model you are using. It can change **anything about the harness that doesn't need recompiling**: prompts and settings, and also **new code**, meaning new tools and loop hooks written as scripts. That's what makes it work the same on any machine where `arh` is installed, with no Rust toolchain.
@@ -108,6 +129,17 @@ the team, while the main session used 4K. Both reviewers caught a precedence bug
    - it holds up on held-out tasks.
 
    Adoption copies the whole folder (config and scripts) and swaps it in atomically.
+
+**You can watch it.** While a search runs, the chat shows:
+- what it is doing now (for example "round 1/2 · scoring c4 freehand-brief 5/12 · 4✓ 1✗");
+- the proposer's reading of the traces: which tasks fail or waste tokens, and why;
+- each proposal's hypothesis and exactly what it changes compared with your harness;
+- every score next to yours ("+17 pts, 61% fewer tokens"), and every rejection with its reason;
+- the final decision, with the list of changes if a harness is adopted.
+
+`/improve status` shows the leaderboard. `/improve show c4` shows one candidate's changes, its
+per-task runs, and the check output that explains each failure. `/improve history` lists past
+searches and what each decided. The full event log is `events.jsonl` in the search's store.
 
 Adopted harnesses are kept **per model**, and each `/improve` builds on the previous search. One search runs per model at a time (it's locked), and scratch workspaces are cleaned up.
 
@@ -153,7 +185,7 @@ The harness is one declarative `HarnessConfig` (prompt, tools, compaction, meter
   Compaction is last-resort only. The paper reports frontier models doing better with less scaffolding and weaker ones doing worse, which is why `guided` (typed tools, prescriptive prompt) stays the default until `/improve` finds otherwise for your model.
 - **Meta-Harness** (Stanford/MIT, arXiv 2603.28052): `/improve`, above. The proposer sees raw traces, not summaries, and the evaluator is immutable.
 - **The Mismanaged Geniuses Hypothesis** (Zhang, Li, Khattab, 2026). Decomposition through code:
-  - agents can call `arh -p --no-tools "q" < file` (one bounded model call) or `arh -p "subtask"` (a sub-agent) from the shell, and fan them out with loops;
+  - agents can call `arh -p --no-tools "q" < file` (one bounded model call) or `arh -p "subtask"` (a sub-agent) from the shell, and fan them out with `--map` or loops;
   - nesting is capped at depth 3, and sub-call cost rolls into the parent's meter.
 
 All front ends share one agent loop. It provides:
@@ -170,6 +202,7 @@ All front ends share one agent loop. It provides:
 These are hidden from `--help` but stay available for automation:
 - `arh swarm` (independent parallel agents on a full-screen dashboard);
 - `arh evolve` (the search behind `/improve`);
+- `arh recall` (project memory search, used by agents from the shell);
 - `arh config`, `arh replay`, `arh models`, `arh endpoints`, `arh tools`;
 - `arh swebench`;
 - the research-campaign commands below.

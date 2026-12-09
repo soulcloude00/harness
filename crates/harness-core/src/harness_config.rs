@@ -593,6 +593,236 @@ fn coding_toolkit_with(
     coding_toolkit(root, &options)
 }
 
+/// Lines in `new` but not `old` (`+`) and the reverse (`-`), clipped, for showing prompt edits.
+fn line_changes(old: &str, new: &str, max: usize) -> Vec<String> {
+    let old_lines: Vec<&str> = old
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let new_lines: Vec<&str> = new
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let clip = |line: &str| -> String {
+        if line.chars().count() > 160 {
+            format!("{}…", line.chars().take(160).collect::<String>())
+        } else {
+            line.to_string()
+        }
+    };
+    let mut out: Vec<String> = new_lines
+        .iter()
+        .filter(|line| !old_lines.contains(line))
+        .map(|line| format!("  + {}", clip(line)))
+        .chain(
+            old_lines
+                .iter()
+                .filter(|line| !new_lines.contains(line))
+                .map(|line| format!("  - {}", clip(line))),
+        )
+        .collect();
+    if out.len() > max {
+        let more = out.len() - max;
+        out.truncate(max);
+        out.push(format!("  … {more} more line(s)"));
+    }
+    out
+}
+
+impl HarnessConfig {
+    /// What this harness does differently from `base`, one plain-English line per change
+    /// (prompt edits are followed by their added/removed lines). Empty when they behave the same.
+    pub fn changes_from(&self, base: &HarnessConfig) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.mode != base.mode {
+            out.push(
+                format!(
+                    "mode: {:?} → {:?} ({})",
+                    base.mode,
+                    self.mode,
+                    match self.mode {
+                        HarnessMode::Guided => "typed file tools and a prescriptive prompt",
+                        HarnessMode::Freehand =>
+                            "one bash tool, a short prompt, self-managed context",
+                    }
+                )
+                .to_lowercase(),
+            );
+        }
+        let flag = |name: &str, old: bool, new: bool, out: &mut Vec<String>| {
+            if old != new {
+                out.push(format!("{name}: {}", if new { "on" } else { "off" }));
+            }
+        };
+        flag(
+            "workspace snapshot in the prompt",
+            base.bootstrap,
+            self.bootstrap,
+            &mut out,
+        );
+        flag(
+            "meter line after each turn",
+            base.meter,
+            self.meter,
+            &mut out,
+        );
+        flag(
+            "self-managed context file",
+            base.self_managed_context,
+            self.self_managed_context,
+            &mut out,
+        );
+        flag(
+            "arh -p sub-calls (decomposition)",
+            base.decomposition,
+            self.decomposition,
+            &mut out,
+        );
+        flag("project memory", base.memory, self.memory, &mut out);
+        flag(
+            "AGENTS.md / CLAUDE.md in the prompt",
+            base.project_notes,
+            self.project_notes,
+            &mut out,
+        );
+        let number = |name: &str, old: String, new: String, out: &mut Vec<String>| {
+            if old != new {
+                out.push(format!("{name}: {old} → {new}"));
+            }
+        };
+        number(
+            "max turns",
+            base.max_turns.to_string(),
+            self.max_turns.to_string(),
+            &mut out,
+        );
+        number(
+            "max output tokens",
+            base.max_tokens.to_string(),
+            self.max_tokens.to_string(),
+            &mut out,
+        );
+        number(
+            "compaction",
+            format!(
+                "at {:.0}% → {:.0}%",
+                base.compact_at * 100.0,
+                base.compact_to * 100.0
+            ),
+            format!(
+                "at {:.0}% → {:.0}%",
+                self.compact_at * 100.0,
+                self.compact_to * 100.0
+            ),
+            &mut out,
+        );
+        number(
+            "repeat-call guard",
+            base.max_repeated_calls.to_string(),
+            self.max_repeated_calls.to_string(),
+            &mut out,
+        );
+        number(
+            "retries",
+            base.max_retries.to_string(),
+            self.max_retries.to_string(),
+            &mut out,
+        );
+        number(
+            "shell timeout",
+            format!("{}s", base.shell_timeout_secs),
+            format!("{}s", self.shell_timeout_secs),
+            &mut out,
+        );
+        if self.tools != base.tools {
+            let show = |tools: &Option<Vec<String>>| match tools {
+                Some(list) => list.join(", "),
+                None => "all".into(),
+            };
+            out.push(format!(
+                "tool set: {} → {}",
+                show(&base.tools),
+                show(&self.tools)
+            ));
+        }
+        if self.system_prompt != base.system_prompt {
+            match &self.system_prompt {
+                Some(prompt) => {
+                    out.push("replaces the system prompt:".into());
+                    out.extend(line_changes(
+                        base.system_prompt.as_deref().unwrap_or(""),
+                        prompt,
+                        8,
+                    ));
+                }
+                None => out.push("back to the built-in system prompt".into()),
+            }
+        }
+        if self.prompt_appendix.trim() != base.prompt_appendix.trim() {
+            out.push("prompt guidance:".into());
+            out.extend(line_changes(
+                &base.prompt_appendix,
+                &self.prompt_appendix,
+                8,
+            ));
+        }
+        for tool in &self.custom_tools {
+            match base.custom_tools.iter().find(|old| old.name == tool.name) {
+                None => out.push(format!(
+                    "new tool `{}`: {} (runs `{}`)",
+                    tool.name, tool.description, tool.command
+                )),
+                Some(old) if old != tool => out.push(format!("changed tool `{}`", tool.name)),
+                _ => {}
+            }
+        }
+        for tool in &base.custom_tools {
+            if !self.custom_tools.iter().any(|new| new.name == tool.name) {
+                out.push(format!("removed tool `{}`", tool.name));
+            }
+        }
+        let hooks = [
+            (
+                "bootstrap",
+                &base.hooks.bootstrap,
+                &self.hooks.bootstrap,
+                "adds to the prompt at start",
+            ),
+            (
+                "tool_result",
+                &base.hooks.tool_result,
+                &self.hooks.tool_result,
+                "rewrites tool output",
+            ),
+            (
+                "context",
+                &base.hooks.context,
+                &self.hooks.context,
+                "edits the context before each call",
+            ),
+            (
+                "verify",
+                &base.hooks.verify,
+                &self.hooks.verify,
+                "checks the work before \"done\"",
+            ),
+        ];
+        for (name, old, new, what) in hooks {
+            match (old, new) {
+                (None, Some(command)) => {
+                    out.push(format!("new `{name}` hook ({what}): `{command}`"))
+                }
+                (Some(_), None) => out.push(format!("removed `{name}` hook")),
+                (Some(a), Some(b)) if a != b => out.push(format!("changed `{name}` hook: `{b}`")),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 /// Project instruction files, in the order they are read.
 pub const PROJECT_NOTE_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".arh/AGENTS.md"];
 
@@ -1297,5 +1527,22 @@ mod tests {
             })
             .collect();
         assert_eq!(verdicts, vec![false, true]);
+    }
+
+    #[test]
+    fn describes_changes_in_plain_words() {
+        let base = HarnessConfig::guided();
+        assert!(base.changes_from(&base).is_empty());
+        let mut next = HarnessConfig::freehand();
+        next.prompt_appendix = "Run the tests before finishing.".into();
+        next.hooks.verify = Some("sh verify.sh".into());
+        let changes = next.changes_from(&base).join("\n");
+        assert!(changes.contains("mode: guided → freehand"), "{changes}");
+        assert!(changes.contains("max turns: 40 → 1000"), "{changes}");
+        assert!(
+            changes.contains("+ Run the tests before finishing."),
+            "{changes}"
+        );
+        assert!(changes.contains("new `verify` hook"), "{changes}");
     }
 }
