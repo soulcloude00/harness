@@ -768,26 +768,94 @@ impl CurlTransport {
     }
 }
 
+/// A request body in a private temp file (mode 0600), removed when dropped.
+struct BodyFile(std::path::PathBuf);
+
+impl BodyFile {
+    fn write(body: &str) -> Result<Self, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "arh-request-{}-{}-{}.json",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            crate::model::unix_now()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&path)
+            .map_err(|e| format!("write request body {}: {e}", path.display()))?;
+        file.write_all(body.as_bytes())
+            .map_err(|e| format!("write request body: {e}"))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for BodyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A value for a curl config file: double-quoted with `\` and `"` escaped.
+fn curl_quote(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 impl CurlTransport {
-    fn command(&self, url: &str, headers: &[(String, String)]) -> Command {
+    /// A curl invocation whose secrets never reach its argv: headers (API keys) go in a config
+    /// read from stdin, because any local process (a sandboxed agent's `ps` included) can read
+    /// another process's arguments. The body is a private temp file.
+    fn command(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &BodyFile,
+        stream: bool,
+    ) -> (Command, String) {
         let timeout = self.timeout_secs.to_string();
         let mut command = Command::new("curl");
-        command
-            .args([
-                "-sS",
-                "--fail-with-body",
-                "--max-time",
-                &timeout,
-                "-X",
-                "POST",
-                url,
-            ])
-            .arg("-H")
-            .arg("Content-Type: application/json");
-        for (key, value) in headers {
-            command.arg("-H").arg(format!("{key}: {value}"));
+        command.args(["-sS", "--fail-with-body", "--max-time", &timeout, "-K", "-"]);
+        if stream {
+            command.arg("--no-buffer");
         }
-        command
+        let mut config = format!(
+            "url = {}\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\n",
+            curl_quote(url)
+        );
+        // Adapters also send a content type; a second copy makes some servers (Fastify, as
+        // SubQ runs) reject the request as an invalid media type.
+        for (key, value) in headers {
+            if key.eq_ignore_ascii_case("content-type") {
+                continue;
+            }
+            config.push_str(&format!(
+                "header = {}\n",
+                curl_quote(&format!("{key}: {value}"))
+            ));
+        }
+        config.push_str(&format!(
+            "data-binary = {}\n",
+            curl_quote(&format!("@{}", body.0.display()))
+        ));
+        (command, config)
     }
 }
 
@@ -798,17 +866,17 @@ impl HttpTransport for CurlTransport {
         headers: &[(String, String)],
         body: &str,
     ) -> Result<String, String> {
-        let mut command = self.command(url, headers);
+        let body_file = BodyFile::write(body)?;
+        let (mut command, config) = self.command(url, headers, &body_file, false);
         command
-            .args(["--data-binary", "@-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|e| format!("spawn curl: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
-                .write_all(body.as_bytes())
-                .map_err(|e| format!("write request body: {e}"))?;
+                .write_all(config.as_bytes())
+                .map_err(|e| format!("write curl config: {e}"))?;
         }
         let output = child
             .wait_with_output()
@@ -833,17 +901,16 @@ impl HttpTransport for CurlTransport {
         body: &str,
         on_line: &mut dyn FnMut(&str) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut command = self.command(url, headers);
+        let body_file = BodyFile::write(body)?;
+        let (mut command, config) = self.command(url, headers, &body_file, true);
         command
-            .args(["--no-buffer", "--data-binary", "@-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|e| format!("spawn curl: {e}"))?;
         let mut stdin = child.stdin.take().ok_or("curl stdin unavailable")?;
-        let body = body.to_string();
         let writer = std::thread::spawn(move || {
-            let _ = stdin.write_all(body.as_bytes());
+            let _ = stdin.write_all(config.as_bytes());
         });
         let stdout = child.stdout.take().ok_or("curl stdout unavailable")?;
         // Watch the cancel flag off-thread: a blocked read cannot notice it.
@@ -920,6 +987,37 @@ impl HttpTransport for CurlTransport {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod curl_tests {
+    use super::*;
+
+    #[test]
+    fn secrets_stay_out_of_argv_and_content_type_is_sent_once() {
+        let body = BodyFile::write("{\"a\":\"b\\n\"}").unwrap();
+        let headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Authorization".to_string(), "Bearer secret-key".to_string()),
+        ];
+        let (command, config) =
+            CurlTransport::default().command("https://x.test/v1", &headers, &body, true);
+        let argv: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            argv.iter().all(|arg| !arg.contains("secret-key")),
+            "{argv:?}"
+        );
+        assert!(config.contains("header = \"Authorization: Bearer secret-key\""));
+        assert_eq!(config.matches("Content-Type").count(), 1, "{config}");
+        assert_eq!(curl_quote("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+        let path = body.0.clone();
+        assert!(path.exists());
+        drop(body);
+        assert!(!path.exists());
     }
 }
 
