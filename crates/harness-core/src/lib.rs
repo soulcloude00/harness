@@ -30,6 +30,7 @@ pub mod store;
 pub mod summarize;
 pub mod swebench;
 pub mod templates;
+pub mod text_tools;
 pub mod tokenizer;
 pub mod toolkit;
 pub mod tools;

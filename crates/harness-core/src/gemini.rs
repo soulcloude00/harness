@@ -172,6 +172,7 @@ impl<T: HttpTransport> GeminiClient<T> {
             tool_calls,
             usage: parse_usage(value.get("usageMetadata")),
             trace: None,
+            reasoning: String::new(),
         })
     }
 
@@ -286,7 +287,9 @@ pub fn build_contents(request: &ModelRequest) -> Vec<Value> {
             TranscriptItem::User { text } => {
                 push_content(&mut contents, "user", vec![json!({"text": text})])
             }
-            TranscriptItem::Assistant { text, tool_calls } => {
+            TranscriptItem::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut parts = Vec::new();
                 if !text.is_empty() {
                     parts.push(json!({"text": text}));
@@ -502,6 +505,7 @@ mod tests {
                 name: "read_file".into(),
                 arguments: serde_json::json!({"path": "a.rs"}),
             }],
+            reasoning: String::new(),
         });
         transcript.push(TranscriptItem::ToolResult {
             call_id: "c1".into(),

@@ -190,6 +190,12 @@ pub struct OpenAiCompatibleConfig {
     pub api_key: Option<String>,
     /// Environment variable holding the key.
     pub api_key_env: Option<String>,
+    /// Send the model's earlier reasoning back within the current task (turned off for good if
+    /// the server rejects it).
+    pub echo_reasoning: bool,
+    /// The field the server uses for reasoning (`reasoning` or `reasoning_content`); learned
+    /// from its replies.
+    pub reasoning_key: String,
 }
 
 impl OpenAiCompatibleConfig {
@@ -199,6 +205,8 @@ impl OpenAiCompatibleConfig {
             model: model.into(),
             api_key: None,
             api_key_env: None,
+            echo_reasoning: true,
+            reasoning_key: "reasoning".into(),
         }
     }
 
@@ -209,6 +217,8 @@ impl OpenAiCompatibleConfig {
             model: SUBQ_SAVANT_1_4.into(),
             api_key: None,
             api_key_env: Some("SUBQ_API_KEY".into()),
+            echo_reasoning: true,
+            reasoning_key: "reasoning".into(),
         }
     }
 
@@ -220,6 +230,8 @@ impl OpenAiCompatibleConfig {
             model: model.into(),
             api_key: None,
             api_key_env: Some("OPENCODE_API_KEY".into()),
+            echo_reasoning: true,
+            reasoning_key: "reasoning".into(),
         }
     }
 
@@ -230,6 +242,8 @@ impl OpenAiCompatibleConfig {
             model: model.into(),
             api_key: None,
             api_key_env: Some("OPENCODE_API_KEY".into()),
+            echo_reasoning: true,
+            reasoning_key: "reasoning".into(),
         }
     }
 
@@ -240,6 +254,8 @@ impl OpenAiCompatibleConfig {
             model: model.into(),
             api_key: None,
             api_key_env: None,
+            echo_reasoning: true,
+            reasoning_key: "reasoning".into(),
         }
     }
 
@@ -292,7 +308,10 @@ impl<T: HttpTransport> OpenAiCompatibleClient<T> {
     fn build_request_inner(&self, request: &ModelRequest, stream: bool) -> Value {
         let mut body = json!({
             "model": self.config.model,
-            "messages": build_messages(request),
+            "messages": build_messages_with_reasoning(
+                request,
+                self.config.echo_reasoning.then_some(self.config.reasoning_key.as_str()),
+            ),
             "max_tokens": request.generation.stop.max_tokens,
         });
         if request.profile.fixed_temperature.is_none()
@@ -344,12 +363,21 @@ impl<T: HttpTransport> OpenAiCompatibleClient<T> {
         let body = self.build_streaming_request(request).to_string();
         let mut accumulator = StreamAccumulator::default();
         let mut parse_error: Option<String> = None;
+        let mut key_seen: Option<&'static str> = None;
         let result =
             self.transport.post_json_stream(
                 &url,
                 &headers,
                 &body,
                 &mut |line| match parse_sse_line(line) {
+                    Ok(events) if key_seen.is_none() && line.contains("\"reasoning_content\"") => {
+                        key_seen = Some("reasoning_content");
+                        for event in events {
+                            on_event(&event);
+                            accumulator.apply(&event);
+                        }
+                        Ok(())
+                    }
                     Ok(events) => {
                         for event in events {
                             on_event(&event);
@@ -367,13 +395,19 @@ impl<T: HttpTransport> OpenAiCompatibleClient<T> {
             return Err(error);
         }
         result?;
+        if let Some(key) = key_seen {
+            self.config.reasoning_key = key.into();
+        }
         accumulator.finish()
     }
 }
 
 impl<T: HttpTransport> ModelClient for OpenAiCompatibleClient<T> {
     fn complete(&mut self, request: &ModelRequest) -> Result<ModelReply, String> {
-        let result = self.complete_once(request);
+        let mut result = self.complete_once(request);
+        if self.reasoning_rejected(request, &result) {
+            result = self.complete_once(request);
+        }
         match effort_fallback(request, &result) {
             Some(plain) => self.complete_once(&plain),
             None => result,
@@ -385,10 +419,43 @@ impl<T: HttpTransport> ModelClient for OpenAiCompatibleClient<T> {
         request: &ModelRequest,
         on_event: &mut dyn FnMut(&StreamEvent),
     ) -> Result<ModelReply, String> {
-        let result = self.stream(request, on_event);
+        let mut result = self.stream(request, on_event);
+        if self.reasoning_rejected(request, &result) {
+            result = self.stream(request, on_event);
+        }
         match effort_fallback(request, &result) {
             Some(plain) => self.stream(&plain, on_event),
             None => result,
+        }
+    }
+}
+
+impl<T: HttpTransport> OpenAiCompatibleClient<T> {
+    /// A server that rejects echoed reasoning (an unknown field to it) gets requests without it
+    /// from now on. Returns whether to retry.
+    fn reasoning_rejected<R>(
+        &mut self,
+        request: &ModelRequest,
+        result: &Result<R, String>,
+    ) -> bool {
+        let Err(error) = result else { return false };
+        let echoed = self.config.echo_reasoning
+            && request.transcript.items.iter().any(|item| {
+                matches!(item, TranscriptItem::Assistant { reasoning, .. } if !reasoning.is_empty())
+            });
+        let lower = error.to_ascii_lowercase();
+        if echoed && lower.contains("400") && lower.contains("reasoning") {
+            self.config.echo_reasoning = false;
+            return true;
+        }
+        false
+    }
+
+    fn learn_reasoning_key(&mut self, raw: &str) {
+        if raw.contains("\"reasoning_content\"") {
+            self.config.reasoning_key = "reasoning_content".into();
+        } else if raw.contains("\"reasoning\":") {
+            self.config.reasoning_key = "reasoning".into();
         }
     }
 }
@@ -400,6 +467,7 @@ impl<T: HttpTransport> OpenAiCompatibleClient<T> {
         let raw = self
             .transport
             .post_json(&self.config.chat_completions_url(), &headers, &body)?;
+        self.learn_reasoning_key(&raw);
         parse_chat_response(&raw)
     }
 }
@@ -442,20 +510,47 @@ pub fn supported_efforts(error: &str) -> Vec<String> {
 
 /// Map the typed transcript to OpenAI chat roles.
 pub fn build_messages(request: &ModelRequest) -> Vec<Value> {
+    build_messages_with_reasoning(request, None)
+}
+
+/// Like [`build_messages`], also passing each assistant turn's reasoning back under
+/// `reasoning_key`, but only for turns after the newest user message: the model keeps its line
+/// of thought across the tool calls of one task (DeepSeek's rule for thinking with tools), and
+/// old tasks' reasoning never accumulates in the context.
+pub fn build_messages_with_reasoning(
+    request: &ModelRequest,
+    reasoning_key: Option<&str>,
+) -> Vec<Value> {
+    let task_start = request
+        .transcript
+        .items
+        .iter()
+        .rposition(|item| matches!(item, TranscriptItem::User { .. }))
+        .unwrap_or(0);
     let mut messages = Vec::new();
     if !request.system.trim().is_empty() {
         messages.push(json!({"role": "system", "content": request.system}));
     }
-    for item in &request.transcript.items {
+    for (index, item) in request.transcript.items.iter().enumerate() {
         match item {
             TranscriptItem::User { text } => {
                 messages.push(json!({"role": "user", "content": text}));
             }
-            TranscriptItem::Assistant { text, tool_calls } => {
+            TranscriptItem::Assistant {
+                text,
+                tool_calls,
+                reasoning,
+            } => {
                 let mut message = json!({"role": "assistant", "content": text});
                 if !tool_calls.is_empty() {
                     message["tool_calls"] =
                         Value::Array(tool_calls.iter().map(tool_call_json).collect());
+                }
+                if let Some(key) = reasoning_key
+                    && index > task_start
+                    && !reasoning.is_empty()
+                {
+                    message[key] = json!(reasoning);
                 }
                 messages.push(message);
             }
@@ -567,11 +662,18 @@ pub fn parse_chat_response(body: &str) -> Result<ModelReply, String> {
             tool_calls.push(ToolCall::parse(id, name, arguments)?);
         }
     }
+    let reasoning = message
+        .get("reasoning")
+        .or_else(|| message.get("reasoning_content"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     Ok(ModelReply {
         text,
         tool_calls,
         usage: parse_usage(value.get("usage")),
         trace: None,
+        reasoning,
     })
 }
 
@@ -614,6 +716,7 @@ struct PartialToolCall {
 #[derive(Clone, Debug, Default)]
 pub struct StreamAccumulator {
     text: String,
+    reasoning: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
     usage: Usage,
     done: bool,
@@ -623,6 +726,7 @@ impl StreamAccumulator {
     pub fn apply(&mut self, event: &StreamEvent) {
         match event {
             StreamEvent::TextDelta(delta) => self.text.push_str(delta),
+            StreamEvent::ReasoningDelta(delta) => self.reasoning.push_str(delta),
             StreamEvent::ToolCallDelta {
                 index,
                 id,
@@ -670,6 +774,7 @@ impl StreamAccumulator {
             tool_calls,
             usage: self.usage,
             trace: None,
+            reasoning: self.reasoning,
         })
     }
 }
@@ -718,6 +823,15 @@ pub fn parse_sse_data(data: &str) -> Result<Vec<StreamEvent>, String> {
                 && !content.is_empty()
             {
                 events.push(StreamEvent::TextDelta(content.to_string()));
+            }
+            // SubQ and recent vLLM say `reasoning`; DeepSeek and older vLLM `reasoning_content`.
+            if let Some(thought) = delta
+                .get("reasoning")
+                .or_else(|| delta.get("reasoning_content"))
+                .and_then(Value::as_str)
+                && !thought.is_empty()
+            {
+                events.push(StreamEvent::ReasoningDelta(thought.to_string()));
             }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
@@ -1093,6 +1207,7 @@ mod tests {
                 name: "read_file".into(),
                 arguments: serde_json::json!({"path": "a.rs"}),
             }],
+            reasoning: String::new(),
         });
         transcript.push(TranscriptItem::ToolResult {
             call_id: "c1".into(),
@@ -1371,6 +1486,113 @@ data: [DONE]
                 .body
                 .contains("\"stream\":true")
         );
+    }
+
+    /// A transport whose first answer is a fixed error, then the scripted response.
+    struct RejectOnce {
+        error: Option<String>,
+        inner: MockTransport,
+    }
+
+    impl HttpTransport for RejectOnce {
+        fn post_json(
+            &mut self,
+            url: &str,
+            headers: &[(String, String)],
+            body: &str,
+        ) -> Result<String, String> {
+            let result = self.inner.post_json(url, headers, body);
+            match self.error.take() {
+                Some(error) => Err(error),
+                None => result,
+            }
+        }
+    }
+
+    fn reasoning_task() -> ModelRequest {
+        let mut request = sample_request(generic_autoregressive());
+        let mut transcript = Transcript::new();
+        transcript.push(TranscriptItem::User {
+            text: "old task".into(),
+        });
+        transcript.push(TranscriptItem::Assistant {
+            text: "done".into(),
+            tool_calls: Vec::new(),
+            reasoning: "old thoughts".into(),
+        });
+        transcript.push(TranscriptItem::User {
+            text: "new task".into(),
+        });
+        transcript.push(TranscriptItem::Assistant {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "ls"}),
+            }],
+            reasoning: "list first".into(),
+        });
+        transcript.push(TranscriptItem::ToolResult {
+            call_id: "c1".into(),
+            tool: "bash".into(),
+            ok: true,
+            output: "a".into(),
+            truncated: false,
+        });
+        request.transcript = transcript;
+        request
+    }
+
+    #[test]
+    fn reasoning_streams_in_and_goes_back_only_for_the_current_task() {
+        let mut acc = StreamAccumulator::default();
+        for data in [
+            r#"{"choices":[{"delta":{"reasoning":"think "}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"more"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+        ] {
+            for event in parse_sse_data(data).unwrap() {
+                acc.apply(&event);
+            }
+        }
+        let reply = acc.finish().unwrap();
+        assert_eq!(reply.reasoning, "think more");
+        assert_eq!(reply.text, "ok");
+        let whole = r#"{"choices":[{"message":{"content":"391","reasoning":"17*23"}}]}"#;
+        assert_eq!(parse_chat_response(whole).unwrap().reasoning, "17*23");
+
+        let messages = build_messages_with_reasoning(&reasoning_task(), Some("reasoning"));
+        let text = serde_json::to_string(&messages).unwrap();
+        assert!(text.contains("\"reasoning\":\"list first\""), "{text}");
+        assert!(
+            !text.contains("old thoughts"),
+            "an earlier task's reasoning stays out"
+        );
+        assert!(
+            !serde_json::to_string(&build_messages(&reasoning_task()))
+                .unwrap()
+                .contains("list first")
+        );
+    }
+
+    #[test]
+    fn a_server_that_rejects_echoed_reasoning_gets_requests_without_it() {
+        let mut client = OpenAiCompatibleClient::new(
+            OpenAiCompatibleConfig::new("https://x.test/v1", "m"),
+            RejectOnce {
+                error: Some("curl: (22) 400 {\"error\":\"unknown field reasoning\"}".into()),
+                inner: MockTransport {
+                    response: r#"{"choices":[{"message":{"content":"fine"}}]}"#.into(),
+                    requests: Vec::new(),
+                },
+            },
+        );
+        let reply = client.complete(&reasoning_task()).unwrap();
+        assert_eq!(reply.text, "fine");
+        assert!(!client.config.echo_reasoning);
+        let bodies = &client.transport.inner.requests;
+        assert!(bodies[0].body.contains("list first"));
+        assert!(!bodies[1].body.contains("list first"));
     }
 
     #[test]

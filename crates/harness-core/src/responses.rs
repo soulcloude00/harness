@@ -103,7 +103,9 @@ pub fn build_request(model: &str, request: &ModelRequest) -> Value {
     for item in &request.transcript.items {
         match item {
             TranscriptItem::User { text } => input.push(user(text)),
-            TranscriptItem::Assistant { text, tool_calls } => {
+            TranscriptItem::Assistant {
+                text, tool_calls, ..
+            } => {
                 if !text.is_empty() {
                     input.push(json!({
                         "role": "assistant",
@@ -347,6 +349,7 @@ mod tests {
                 name: "bash".into(),
                 arguments: json!({"command": "ls"}),
             }],
+            reasoning: String::new(),
         });
         transcript.push(TranscriptItem::ToolResult {
             call_id: "call_1".into(),

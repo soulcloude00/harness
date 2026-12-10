@@ -167,6 +167,7 @@ impl<T: HttpTransport> AnthropicClient<T> {
             tool_calls,
             usage: parse_usage(value.get("usage")),
             trace: None,
+            reasoning: String::new(),
         })
     }
 
@@ -312,7 +313,9 @@ pub fn build_messages(request: &ModelRequest) -> Vec<Value> {
             TranscriptItem::User { text } => {
                 messages.push(json!({"role": "user", "content": text}));
             }
-            TranscriptItem::Assistant { text, tool_calls } => {
+            TranscriptItem::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut blocks = Vec::new();
                 if !text.is_empty() {
                     blocks.push(json!({"type": "text", "text": text}));
@@ -623,6 +626,7 @@ mod tests {
                 name: "read_file".into(),
                 arguments: serde_json::json!({"path": "a.rs"}),
             }],
+            reasoning: String::new(),
         });
         transcript.push(TranscriptItem::ToolResult {
             call_id: "toolu_1".into(),
@@ -877,6 +881,7 @@ data: {"type":"message_stop"}
                     arguments: json!({}),
                 },
             ],
+            reasoning: String::new(),
         });
         for (id, ok) in [("a", true), ("b", false)] {
             transcript.push(TranscriptItem::ToolResult {

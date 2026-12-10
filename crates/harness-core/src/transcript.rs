@@ -24,6 +24,11 @@ pub enum TranscriptItem {
         text: String,
         #[serde(default)]
         tool_calls: Vec<ToolCall>,
+        /// The model's visible reasoning for this turn, when the provider returns it. Sent back
+        /// within the current task so a reasoning model continues its line of thought across
+        /// tool calls instead of re-deriving it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reasoning: String,
     },
     ToolResult {
         call_id: String,
@@ -90,7 +95,9 @@ impl Transcript {
                         text.clone(),
                     ));
                 }
-                TranscriptItem::Assistant { text, tool_calls } => {
+                TranscriptItem::Assistant {
+                    text, tool_calls, ..
+                } => {
                     let mut body = text.clone();
                     for call in tool_calls {
                         if !body.is_empty() {
@@ -155,12 +162,16 @@ impl Transcript {
                     transcript.push(TranscriptItem::User { text: text.clone() });
                 }
                 EventKind::ModelReply {
-                    text, tool_calls, ..
+                    text,
+                    tool_calls,
+                    reasoning,
+                    ..
                 } => {
                     if !text.is_empty() || !tool_calls.is_empty() {
                         transcript.push(TranscriptItem::Assistant {
                             text: text.clone(),
                             tool_calls: tool_calls.clone(),
+                            reasoning: reasoning.clone(),
                         });
                     }
                 }
@@ -185,6 +196,7 @@ impl Transcript {
                         _ => transcript.push(TranscriptItem::Assistant {
                             text: String::new(),
                             tool_calls: vec![call],
+                            reasoning: String::new(),
                         }),
                     }
                 }
@@ -261,6 +273,7 @@ mod tests {
             usage: crate::cost::Usage::default(),
             trace: None,
             tool_calls: Vec::new(),
+            reasoning: String::new(),
         });
         log.record(EventKind::ToolCall {
             call_id: "c1".into(),
@@ -285,6 +298,7 @@ mod tests {
             usage: crate::cost::Usage::default(),
             trace: None,
             tool_calls: Vec::new(),
+            reasoning: String::new(),
         });
         log
     }
@@ -298,7 +312,9 @@ mod tests {
         );
         assert!(matches!(
             &transcript.items[1],
-            TranscriptItem::Assistant { text, tool_calls }
+            TranscriptItem::Assistant {
+                text, tool_calls, ..
+            }
                 if text == "I will read it" && tool_calls.len() == 1
         ));
         assert!(matches!(
@@ -350,6 +366,7 @@ mod tests {
             usage: crate::cost::Usage::default(),
             trace: None,
             tool_calls: vec![call],
+            reasoning: String::new(),
         });
         log.record(EventKind::Approval {
             call_id: "c9".into(),

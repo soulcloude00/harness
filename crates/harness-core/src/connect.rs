@@ -255,6 +255,7 @@ impl DemoClient {
                     ..Usage::default()
                 },
                 trace: None,
+                reasoning: String::new(),
             };
         }
         let task = request
@@ -289,6 +290,7 @@ impl DemoClient {
                 ..Usage::default()
             },
             trace: None,
+            reasoning: String::new(),
         }
     }
 }

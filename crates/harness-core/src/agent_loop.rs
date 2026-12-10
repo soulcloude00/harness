@@ -66,6 +66,8 @@ impl ModelRequest {
 pub struct ModelReply {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
+    /// Visible reasoning the provider returned, if any (passed back within the task).
+    pub reasoning: String,
     pub usage: Usage,
     pub trace: Option<GenerationTrace>,
 }
@@ -74,6 +76,8 @@ pub struct ModelReply {
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamEvent {
     TextDelta(String),
+    /// Visible reasoning text (providers that stream it separately from the answer).
+    ReasoningDelta(String),
     ToolCallDelta {
         index: usize,
         id: Option<String>,
@@ -264,12 +268,16 @@ pub struct Agent<'a> {
     pub usage_ledger: Option<std::path::PathBuf>,
     /// Programmable hooks (see [`LoopHooks`]).
     pub hooks: Option<&'a mut dyn LoopHooks>,
+    /// Where full copies of truncated tool output go (the run's scratch folder).
+    pub spill_dir: Option<std::path::PathBuf>,
     /// Session file in the project archive. The session is saved here before anything leaves
     /// the context (compaction, context edits), so dropped turns stay recallable.
     pub archive: Option<std::path::PathBuf>,
     emitted: usize,
     last_call: Option<String>,
     repeats: usize,
+    /// Recent executed calls as (call signature, result digest), for alternation detection.
+    recent: std::collections::VecDeque<(String, u64)>,
     started: Option<Instant>,
     live_usage: Usage,
     last_context: usize,
@@ -304,10 +312,12 @@ impl<'a> Agent<'a> {
             emitted: 0,
             last_call: None,
             repeats: 0,
+            recent: std::collections::VecDeque::new(),
             context_file: None,
             usage_ledger: None,
             hooks: None,
             archive: None,
+            spill_dir: None,
             started: None,
             live_usage: Usage::default(),
             last_context: 0,
@@ -340,8 +350,33 @@ impl<'a> Agent<'a> {
     }
 
     pub fn with_usage_ledger(mut self, path: std::path::PathBuf) -> Self {
+        // The run's scratch folder also keeps full copies of truncated tool output.
+        self.spill_dir = path.parent().map(|dir| dir.join("spill"));
         self.usage_ledger = Some(path);
         self
+    }
+
+    /// Save a tool's full output before it is truncated, and say where it is. The model can
+    /// then read exactly the part it needs instead of re-running the command or losing it.
+    fn spill(&self, call: &ToolCall, output: &str) -> Option<String> {
+        let dir = self.spill_dir.as_ref()?;
+        std::fs::create_dir_all(dir).ok()?;
+        let name: String = call
+            .id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(64)
+            .collect();
+        let path = dir.join(format!("{}-{name}.txt", call.name));
+        let bytes = output.as_bytes();
+        std::fs::write(&path, &bytes[..bytes.len().min(SPILL_MAX_BYTES)]).ok()?;
+        let path = path.display();
+        Some(format!(
+            "\n[output truncated: all {} lines ({} chars) are saved at {path}; read parts with \
+             `sed -n 'START,ENDp' {path}` or `grep -n PATTERN {path}`]",
+            output.lines().count(),
+            output.chars().count(),
+        ))
     }
 
     pub fn with_generation(mut self, generation: GenerationRequest) -> Self {
@@ -424,6 +459,7 @@ impl<'a> Agent<'a> {
         self.emitted = session.events.len();
         self.last_call = None;
         self.repeats = 0;
+        self.recent.clear();
         self.started = Some(Instant::now());
         self.context_written = None;
         let start_turn = session
@@ -534,7 +570,7 @@ impl<'a> Agent<'a> {
                 context: plan,
             };
 
-            let reply = match self.complete_with_retries(&request, &mut session) {
+            let mut reply = match self.complete_with_retries(&request, &mut session) {
                 Ok(reply) => reply,
                 Err(_) => {
                     end = if self.cancelled() {
@@ -547,6 +583,21 @@ impl<'a> Agent<'a> {
                 }
             };
 
+            // A tool call written into the text (instead of the tool-call channel) is still a
+            // tool call; ending the run on it would throw the turn away.
+            if reply.tool_calls.is_empty() && !reply.text.trim().is_empty() {
+                let names: Vec<&str> = self.tools.specs().map(|spec| spec.name.as_str()).collect();
+                if let Some((calls, rest)) = crate::text_tools::extract(&reply.text, &names) {
+                    session.record(EventKind::Error {
+                        message: format!(
+                            "recovered {} tool call(s) the model wrote as text",
+                            calls.len()
+                        ),
+                    });
+                    reply.tool_calls = calls;
+                    reply.text = rest;
+                }
+            }
             add_usage(&mut usage, &reply.usage);
             self.live_usage = usage;
             let counted = reply.usage.total_input();
@@ -563,6 +614,7 @@ impl<'a> Agent<'a> {
             }
             session.record(EventKind::ModelReply {
                 request_id,
+                reasoning: reply.reasoning.clone(),
                 text: reply.text.clone(),
                 usage: reply.usage,
                 trace: reply.trace,
@@ -576,6 +628,7 @@ impl<'a> Agent<'a> {
                 transcript.push(TranscriptItem::Assistant {
                     text: reply.text.clone(),
                     tool_calls: reply.tool_calls.clone(),
+                    reasoning: reply.reasoning.clone(),
                 });
             }
             // An empty reply is not an answer. With always-on reasoning (SubQ Savant, o-series)
@@ -926,6 +979,36 @@ impl<'a> Agent<'a> {
         }
 
         let signature = format!("{}\u{1f}{}", call.name, call.arguments);
+        // A/B/A/B with unchanged results: the model is toggling between two actions that
+        // keep returning the same thing, which the exact-repeat check cannot see.
+        if self.config.max_repeated_calls > 0 && self.recent.len() >= 4 {
+            let n = self.recent.len();
+            let [a1, b1, a2, b2] = [
+                &self.recent[n - 4],
+                &self.recent[n - 3],
+                &self.recent[n - 2],
+                &self.recent[n - 1],
+            ];
+            if a1.0 != b1.0 && a1 == a2 && b1 == b2 && signature == a1.0 {
+                session.record(EventKind::LoopGuard {
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    repeats: 2,
+                });
+                answer(
+                    call,
+                    false,
+                    "loop guard: you are alternating between the same two calls and both keep \
+                     returning the same results, so repeating them will not help. Step back: \
+                     list a few other possible causes, try the most likely, or answer with what \
+                     you have."
+                        .to_string(),
+                    session,
+                    transcript,
+                );
+                return;
+            }
+        }
         if self.last_call.as_deref() == Some(signature.as_str()) {
             self.repeats += 1;
         } else {
@@ -973,8 +1056,24 @@ impl<'a> Agent<'a> {
             .map_or(2_000, |spec| spec.max_result_tokens);
         let mut truncated = false;
         if estimate_tokens(&output) > cap {
-            output = truncate_middle(&output, cap);
+            match self.spill(call, &output) {
+                Some(note) => {
+                    output = truncate_middle(&output, cap.saturating_sub(estimate_tokens(&note)));
+                    output.push_str(&note);
+                }
+                None => output = truncate_middle(&output, cap),
+            }
             truncated = true;
+        }
+        {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (ok, &output).hash(&mut hasher);
+            let signature = format!("{}\u{1f}{}", call.name, call.arguments);
+            self.recent.push_back((signature, hasher.finish()));
+            if self.recent.len() > 8 {
+                self.recent.pop_front();
+            }
         }
         session.record(EventKind::ToolResult {
             call_id: call.id.clone(),
@@ -1072,6 +1171,9 @@ fn answer_unexecuted(
         answer(call, false, reason.to_string(), session, transcript);
     }
 }
+
+/// Largest tool output kept in full when the model only sees a truncated view.
+const SPILL_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// How many empty replies in a row are retried before the run ends.
 pub const MAX_EMPTY_RETRIES: usize = 2;
@@ -1968,6 +2070,133 @@ mod tests {
                 .iter()
                 .any(|event| matches!(&event.kind, EventKind::Compaction { .. }))
         );
+    }
+
+    #[test]
+    fn alternating_between_two_calls_with_unchanged_results_is_stopped() {
+        let tools = registry();
+        let a = || ToolCall {
+            id: "a".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "a.rs"}),
+        };
+        let b = || ToolCall {
+            id: "b".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "b.rs"}),
+        };
+        let replies = [a(), b(), a(), b(), a()]
+            .into_iter()
+            .map(|call| ModelReply {
+                tool_calls: vec![call],
+                ..ModelReply::default()
+            })
+            .chain(std::iter::once(ModelReply::text("done")))
+            .collect();
+        struct Fixed(usize);
+        impl ToolExecutor for Fixed {
+            fn execute(&mut self, _call: &ToolCall) -> Result<String, String> {
+                self.0 += 1;
+                Ok("unchanged".into())
+            }
+        }
+        let mut model = ScriptedModel::new(replies);
+        let mut executor = Fixed(0);
+        let mut approver = AutoApprove;
+        let run = Agent::new(
+            generic_autoregressive(),
+            LoopConfig::default(),
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        )
+        .run("look", "sys");
+        assert_eq!(run.end, EndReason::Completed);
+        // Four calls ran; the fifth (A again) was refused with a nudge.
+        assert_eq!(executor.0, 4);
+        assert!(run.session.events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ToolResult { output, .. } if output.contains("alternating")
+        )));
+        // Results that change (progress) are never treated as a loop.
+        let replies = [a(), b(), a(), b(), a()]
+            .into_iter()
+            .map(|call| ModelReply {
+                tool_calls: vec![call],
+                ..ModelReply::default()
+            })
+            .chain(std::iter::once(ModelReply::text("done")))
+            .collect();
+        let mut model = ScriptedModel::new(replies);
+        let mut changing = RecordingExecutor::new("progress");
+        Agent::new(
+            generic_autoregressive(),
+            LoopConfig::default(),
+            &tools,
+            &mut model,
+            &mut changing,
+            &mut approver,
+        )
+        .run("look", "sys");
+        assert_eq!(changing.calls.len(), 5);
+    }
+
+    #[test]
+    fn truncated_output_is_saved_in_full_and_the_path_is_given() {
+        let mut tools = ToolRegistry::new();
+        tools.register(
+            ToolSpec::new("dump", "Dump data", serde_json::json!({}))
+                .with_permission(Permission::Allow)
+                .with_max_result_tokens(200),
+        );
+        let replies = vec![
+            ModelReply {
+                tool_calls: vec![call("c1", "dump")],
+                ..ModelReply::default()
+            },
+            ModelReply::text("done"),
+        ];
+        let mut model = ScriptedModel::new(replies);
+        let big: String = (0..2_000)
+            .map(|i| format!("line {i} of output\n"))
+            .collect();
+        let mut executor = RecordingExecutor::new(big.clone());
+        let mut approver = DenyAsk;
+        let dir = std::env::temp_dir().join(crate::model::new_id("spill"));
+        let run = Agent::new(
+            generic_autoregressive(),
+            LoopConfig::default(),
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        )
+        .with_usage_ledger(dir.join("usage.jsonl"))
+        .run("dump", "sys");
+        let shown = run
+            .session
+            .events
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::ToolResult { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            shown.contains("lines (") && shown.contains("are saved at"),
+            "{shown}"
+        );
+        let saved = dir.join("spill").join("dump-c1.txt");
+        assert!(shown.contains(&saved.display().to_string()));
+        // The recording executor decorates its output; the full text must be there.
+        assert!(std::fs::read_to_string(&saved).unwrap().contains(&big));
+        assert!(
+            estimate_tokens(&shown) <= 230,
+            "{}",
+            estimate_tokens(&shown)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

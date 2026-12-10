@@ -815,6 +815,7 @@ mod tests {
                     name: "shell".into(),
                     arguments: serde_json::json!({"command": "ls"}),
                 }],
+                reasoning: String::new(),
             }),
             &profile,
         );

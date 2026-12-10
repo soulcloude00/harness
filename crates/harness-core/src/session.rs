@@ -60,6 +60,9 @@ pub enum EventKind {
     ModelReply {
         request_id: String,
         text: String,
+        /// Visible reasoning returned with this reply, kept so a resumed session can pass it on.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reasoning: String,
         usage: Usage,
         #[serde(default)]
         trace: Option<GenerationTrace>,
@@ -248,6 +251,7 @@ mod tests {
             },
             trace: None,
             tool_calls: Vec::new(),
+            reasoning: String::new(),
         });
         log.record(EventKind::ToolCall {
             call_id: "call-1".into(),

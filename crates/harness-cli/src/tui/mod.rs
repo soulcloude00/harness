@@ -357,6 +357,7 @@ mod tests {
             usage: Usage::default(),
             trace: None,
             tool_calls: vec![call.clone()],
+            reasoning: String::new(),
         }))
         .unwrap();
         let (reply, _answer) = channel();
