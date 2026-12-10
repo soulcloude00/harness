@@ -273,6 +273,10 @@ pub struct Agent<'a> {
     started: Option<Instant>,
     live_usage: Usage,
     last_context: usize,
+    /// Server-counted input tokens per estimated token, learned from replies (>= 1). The
+    /// estimator runs ~20% low on some text (logs, code), which near a 4M window is the
+    /// difference between fitting and a rejected request.
+    calibration: f64,
     context_written: Option<String>,
 }
 
@@ -307,6 +311,7 @@ impl<'a> Agent<'a> {
             started: None,
             live_usage: Usage::default(),
             last_context: 0,
+            calibration: 1.0,
             context_written: None,
         }
     }
@@ -543,6 +548,15 @@ impl<'a> Agent<'a> {
 
             add_usage(&mut usage, &reply.usage);
             self.live_usage = usage;
+            let counted = reply.usage.total_input();
+            // A count above the window is not a measurement of this request (fakes, proxies
+            // that report whole-conversation totals); don't learn from it.
+            if counted > 0
+                && self.last_context >= 1_000
+                && counted <= self.profile.context_window as u64
+            {
+                self.calibration = (counted as f64 / self.last_context as f64).clamp(1.0, 2.0);
+            }
             if let Some(cost) = self.profile.cost(&reply.usage) {
                 spent += cost.total;
             }
@@ -733,8 +747,15 @@ impl<'a> Agent<'a> {
     }
 
     fn budget(&self) -> ContextBudget {
-        ContextBudget::for_profile(&self.profile, self.config.reserve_output)
-            .with_safety_margin(self.config.safety_margin)
+        let budget = ContextBudget::for_profile(&self.profile, self.config.reserve_output)
+            .with_safety_margin(self.config.safety_margin);
+        if self.calibration <= 1.0 {
+            return budget;
+        }
+        // Shrink the usable window by the estimator's measured undercount.
+        let limit = budget.input_limit() as f64;
+        let extra = (limit * (1.0 - 1.0 / self.calibration)) as usize;
+        budget.with_safety_margin(self.config.safety_margin + extra)
     }
 
     /// Retry a failed model call, logging every attempt. Content-level problems are the model's
@@ -1853,6 +1874,43 @@ mod tests {
                 .iter()
                 .any(|event| matches!(&event.kind, EventKind::Compaction { .. }))
         );
+    }
+
+    #[test]
+    fn budget_learns_the_servers_token_count() {
+        let tools = registry();
+        let reply = ModelReply {
+            usage: Usage {
+                input_tokens: 100_000,
+                output_tokens: 10,
+                ..Usage::default()
+            },
+            ..ModelReply::text("done")
+        };
+        let mut model = ScriptedModel::new(vec![reply]);
+        let mut executor = RecordingExecutor::new("x");
+        let mut approver = DenyAsk;
+        let mut profile = generic_autoregressive();
+        profile.context_window = 200_000;
+        let mut agent = Agent::new(
+            profile,
+            LoopConfig::default(),
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        );
+        let before = agent.budget().input_limit();
+        // ~1.5k estimated tokens of system prompt; the server "counts" far more.
+        let run = agent.run("hi", &"word ".repeat(1_500));
+        assert_eq!(run.end, EndReason::Completed);
+        assert!(
+            (agent.calibration - 2.0).abs() < 1e-9,
+            "{}",
+            agent.calibration
+        );
+        let after = agent.budget().input_limit();
+        assert!(after < before * 6 / 10, "{before} -> {after}");
     }
 
     #[test]

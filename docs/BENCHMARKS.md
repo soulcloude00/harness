@@ -63,6 +63,32 @@ The `test-first` plugin harness is guided plus a failures-only `run_tests` tool 
 hook. It brought guided to 9/9. Freehand solved the same run in 8 turns and stayed cheapest
 overall, so on this model `/improve` would keep freehand or an evolved variant of it.
 
+## Results: SubQ Savant 1.4 (api.subq.ai), December 2026
+
+All 13 tasks × 2 runs. arh, Codex CLI 0.172, and OpenCode 2.4.5 all ran on the same model, with
+the same prompts, the same starting files, and the same immutable checks
+(`examples/suites/compare_agents.py`). Tokens count every input token, cached or not, plus output.
+Cost uses SubQ's prices: $0.10 per million input tokens, $0.01 cached, $0.50 output.
+
+| Agent | Pass | Tokens per solved task | Cached share | Cost per 1,000 tasks |
+|---|---:|---:|---:|---:|
+| arh freehand | 100% (26/26) | **8.0K** | 7% | **$1.10** |
+| arh guided | 100% (26/26) | 15.8K | 18% | $1.75 |
+| Codex CLI | 100% (26/26) | 62.6K | 74% | $2.71 |
+| OpenCode | 100% (26/26) | 80.1K | 67% | $3.65 |
+
+This model saturates the suite, so the agents differ only in what each solve costs. arh
+freehand was the cheapest on all 13 tasks, at 3.5–12× fewer tokens than Codex. Most of Codex's
+and OpenCode's tokens are their large system prompts, re-sent on every call (about 24K and 13K
+tokens on a one-line task). SubQ serves those mostly from cache, so the dollar gap (2.5–3.3×) is
+smaller than the token gap. arh's own cache share is low; that is the next thing to improve.
+
+**Long context.** Through `arh -p --no-tools`, SubQ found a single line hidden in about 1.2M
+tokens of logs in 38 seconds, and in about 3.6M tokens in 104 seconds. The same test showed the
+token estimator counting about 20% low on log text (2.99M estimated, 3.62M counted by SubQ). The
+loop now calibrates its budget against the token counts the server reports, so a long session
+near the 4M limit compacts before the server would reject a request.
+
 ## Reproduce
 
 ```bash
@@ -75,3 +101,10 @@ arh evolve --store /tmp/bench --show         # the frontier table
 
 Use `--iterations N` instead of `0` to let the proposer search for better harnesses, which is
 what `/improve` does inside the UI.
+
+Comparing agents on SubQ (needs `codex` and `opencode` on PATH and `SUBQ_API_KEY` set):
+
+```bash
+python3 -I examples/suites/compare_agents.py examples/suites/hard.jsonl /tmp/cmp \
+  arh-freehand,arh-guided,codex,opencode 2 6
+```
