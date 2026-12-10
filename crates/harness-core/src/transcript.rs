@@ -226,6 +226,9 @@ impl Transcript {
                         text: crate::agent_loop::verification_feedback(output),
                     });
                 }
+                EventKind::Nudge { text, .. } => {
+                    transcript.push(TranscriptItem::User { text: text.clone() });
+                }
                 EventKind::Approval {
                     call_id,
                     tool,

@@ -189,6 +189,10 @@ pub struct LoopConfig {
     /// Append a facts-only meter line (turn, context, tokens, spend, elapsed) to each turn's
     /// last tool result, so the model can budget for itself (Freehand).
     pub meter: bool,
+    /// The first time a run that used tools tries to finish, send the model back once to
+    /// check each requirement against evidence. For unattended runs (`arh -p`), where nobody
+    /// reviews the answer before it counts.
+    pub finish_check: bool,
 }
 
 impl Default for LoopConfig {
@@ -204,6 +208,7 @@ impl Default for LoopConfig {
             retry_backoff_ms: 500,
             max_repeated_calls: 3,
             meter: false,
+            finish_check: false,
         }
     }
 }
@@ -503,6 +508,10 @@ impl<'a> Agent<'a> {
 
         let mut verify_rounds = 0usize;
         let mut empty_retries = 0usize;
+        // A resumed session that was already checked is not checked again.
+        let mut finish_checked = session.events.iter().any(
+            |event| matches!(&event.kind, EventKind::Nudge { reason, .. } if reason == FINISH_CHECK_REASON),
+        );
         for turn in start_turn..=self.config.max_turns {
             if self.cancelled() {
                 end = EndReason::Interrupted;
@@ -642,7 +651,10 @@ impl<'a> Agent<'a> {
                 empty_retries += 1;
                 let cap = self.generation.stop.max_tokens;
                 let hit_cap = cap > 0 && reply.usage.output_tokens as usize >= cap * 9 / 10;
-                if hit_cap {
+                // First ask for a smaller step at the same budget: doubling straight away let
+                // one task burn 16K and then 32K tokens of reasoning with nothing to show.
+                let grow = hit_cap && empty_retries > 1;
+                if grow {
                     let ceiling = self
                         .profile
                         .max_output_tokens
@@ -651,18 +663,54 @@ impl<'a> Agent<'a> {
                     self.generation.stop.max_tokens = (cap * 2).min(ceiling).max(cap);
                 }
                 session.record(EventKind::Error {
-                    message: if hit_cap {
+                    message: if grow {
                         format!(
                             "empty reply after using all {cap} output tokens (reasoning); \
                              retrying with {}",
                             self.generation.stop.max_tokens
                         )
+                    } else if hit_cap {
+                        format!(
+                            "empty reply after using all {cap} output tokens (reasoning); \
+                             asking for a smaller step"
+                        )
                     } else {
                         "empty reply; asking again".into()
                     },
                 });
+                session.record(EventKind::Nudge {
+                    reason: "empty_reply".into(),
+                    text: EMPTY_REPLY_NUDGE.into(),
+                });
                 transcript.push(TranscriptItem::User {
                     text: EMPTY_REPLY_NUDGE.into(),
+                });
+                session.record(EventKind::TurnFinished { turn });
+                self.flush(&session);
+                continue;
+            }
+            // The limit is on empty replies in a row; a long run may hit a few over its life.
+            if !reply.text.trim().is_empty() || !reply.tool_calls.is_empty() {
+                empty_retries = 0;
+            }
+            if reply.tool_calls.is_empty()
+                && self.config.finish_check
+                && !finish_checked
+                && turn < self.config.max_turns
+                && transcript
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, TranscriptItem::ToolResult { .. }))
+            {
+                // Unattended runs end on the model's word. Its summary is often confident and
+                // wrong ("complete and verified" with a 160x error), so ask once for evidence.
+                finish_checked = true;
+                session.record(EventKind::Nudge {
+                    reason: FINISH_CHECK_REASON.into(),
+                    text: FINISH_CHECK.into(),
+                });
+                transcript.push(TranscriptItem::User {
+                    text: FINISH_CHECK.into(),
                 });
                 session.record(EventKind::TurnFinished { turn });
                 self.flush(&session);
@@ -1180,9 +1228,23 @@ pub const MAX_EMPTY_RETRIES: usize = 2;
 /// The largest output budget an empty-reply retry grows to.
 const EMPTY_RETRY_MAX_TOKENS: usize = 65_536;
 const EMPTY_REPLY_NUDGE: &str = "[harness] Your last reply was empty: it used the whole output \
-budget on internal reasoning and produced nothing visible. Keep your reasoning short and reply \
-now with the answer itself (or your next tool call). If the answer is long, write it \
-concisely or to a file and summarise it.";
+budget on internal reasoning and produced nothing visible. Don't solve everything in one \
+thought: take the next small step now (one tool call that tests or builds one piece), or give \
+the answer if you have it. Write long answers to a file and summarise them.";
+
+const FINISH_CHECK_REASON: &str = "finish_check";
+/// Sent once when an unattended run first tries to finish.
+pub const FINISH_CHECK: &str = "[harness] Before this run ends, check the work. Nobody will \
+review it before it counts.\n\
+1. Re-read the original task. List every concrete requirement: files and paths, formats, \
+exact names, values, constraints, and how success will be judged.\n\
+2. For each one, run a command now that shows it holds. Don't rely on what you remember \
+doing.\n\
+3. Check results against something independent: tests, examples or reference data that came \
+with the task, a second method, or sanity limits (units, ranges, magnitudes, known cases). \
+A test you derived from your own approach can only confirm your own mistakes.\n\
+4. If anything fails or you can't show it, fix it and check again. When everything holds, \
+give your final answer.";
 
 /// The message a failed verification sends back to the model.
 pub fn verification_feedback(output: &str) -> String {
@@ -1620,6 +1682,7 @@ mod tests {
             retry_backoff_ms: 0,
             max_repeated_calls: 0,
             meter: false,
+            finish_check: false,
         };
         let run = {
             let mut agent = Agent::new(
@@ -2050,6 +2113,7 @@ mod tests {
             retry_backoff_ms: 0,
             max_repeated_calls: 0,
             meter: false,
+            finish_check: false,
         };
         let run = {
             let mut agent = Agent::new(
@@ -2070,6 +2134,73 @@ mod tests {
                 .iter()
                 .any(|event| matches!(&event.kind, EventKind::Compaction { .. }))
         );
+    }
+
+    #[test]
+    fn finish_check_sends_an_unattended_run_back_once() {
+        let tools = registry();
+        let read = || ModelReply {
+            tool_calls: vec![ToolCall {
+                id: "r".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+            }],
+            ..ModelReply::default()
+        };
+        let config = LoopConfig {
+            finish_check: true,
+            ..LoopConfig::default()
+        };
+        let mut model = ScriptedModel::new(vec![
+            read(),
+            ModelReply::text("done"),
+            read(),
+            ModelReply::text("checked: done"),
+        ]);
+        let mut executor = RecordingExecutor::new("ok");
+        let mut approver = AutoApprove;
+        let run = Agent::new(
+            generic_autoregressive(),
+            config,
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        )
+        .run("fix it", "sys");
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(run.final_text, "checked: done");
+        // Exactly one check, and the model saw it.
+        let nudges = run
+            .session
+            .events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::Nudge { .. }))
+            .count();
+        assert_eq!(nudges, 1);
+        assert!(format!("{:?}", model.requests[2]).contains("Re-read the original task"));
+        // Replay rebuilds the same transcript, so a resumed run continues where it was.
+        let replayed = Transcript::from_session(&run.session);
+        assert!(
+            replayed
+                .items
+                .iter()
+                .any(|item| matches!(item, TranscriptItem::User { text } if text == FINISH_CHECK))
+        );
+
+        // A plain answer with no tool use is not checked.
+        let mut model = ScriptedModel::new(vec![ModelReply::text("4")]);
+        let run = Agent::new(
+            generic_autoregressive(),
+            config,
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        )
+        .run("2+2?", "sys");
+        assert_eq!(run.turns, 1);
+        assert_eq!(run.final_text, "4");
     }
 
     #[test]
@@ -2210,7 +2341,8 @@ mod tests {
             },
             ..ModelReply::default()
         };
-        let mut model = ScriptedModel::new(vec![empty, ModelReply::text("the answer")]);
+        let mut model =
+            ScriptedModel::new(vec![empty.clone(), empty, ModelReply::text("the answer")]);
         let mut executor = RecordingExecutor::new("x");
         let mut approver = DenyAsk;
         let mut generation = GenerationRequest::autoregressive();
@@ -2227,7 +2359,12 @@ mod tests {
         let run = agent.run("summarise everything", "sys");
         assert_eq!(run.end, EndReason::Completed);
         assert_eq!(run.final_text, "the answer");
+        // The first retry asks for a smaller step at the same budget; the second grows it.
         assert_eq!(agent.generation.stop.max_tokens, 8_192);
+        assert!(run.session.events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Error { message } if message.contains("smaller step")
+        )));
         assert!(run.session.events.iter().any(|event| matches!(
             &event.kind,
             EventKind::Error { message } if message.contains("retrying with 8192")

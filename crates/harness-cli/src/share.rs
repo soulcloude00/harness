@@ -115,7 +115,19 @@ pub fn share(args: &ShareArgs) -> Result<(), String> {
         if platforms.is_empty() {
             "none".to_string()
         } else {
-            platforms.join(", ")
+            // A build older than this one is missing recent fixes; say so, so it gets rebuilt.
+            let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            let current = modified(&own);
+            platforms
+                .iter()
+                .map(|name| match (modified(&bins.join(name)), current) {
+                    (Some(at), Some(now)) if name != own_platform() && at < now => {
+                        format!("{name} (older than this arh)")
+                    }
+                    _ => name.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
         },
         args.max_parallel,
         log_path().display(),
@@ -172,10 +184,73 @@ fn share_token(rotate: bool) -> Result<String, String> {
 }
 
 /// This machine's address on the local network (no packet is sent).
+/// The address to advertise: the default route's, unless that is a VPN (Tailscale's
+/// 100.64/10, a tunnel), in which case a home/office network address is better.
 fn lan_ip() -> Option<std::net::IpAddr> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.0.2.1:80").ok()?;
-    Some(socket.local_addr().ok()?.ip())
+    let route = (|| {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect("192.0.2.1:80").ok()?;
+        Some(socket.local_addr().ok()?.ip())
+    })();
+    if let Some(std::net::IpAddr::V4(ip)) = route
+        && ip.is_private()
+    {
+        return route;
+    }
+    interface_addresses()
+        .into_iter()
+        .find(|ip| ip.is_private())
+        .map(std::net::IpAddr::V4)
+        .or(route)
+}
+
+/// IPv4 addresses of this machine's interfaces, from `ifconfig` (macOS, BSD) or `ip` (Linux).
+fn interface_addresses() -> Vec<std::net::Ipv4Addr> {
+    let output = Command::new("ifconfig")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .or_else(|| {
+            Command::new("ip")
+                .args(["-4", "-o", "addr", "show"])
+                .output()
+                .ok()
+        });
+    output
+        .map(|out| parse_inet(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or_default()
+}
+
+fn parse_inet(text: &str) -> Vec<std::net::Ipv4Addr> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words
+        .windows(2)
+        .filter(|pair| pair[0] == "inet")
+        .filter_map(|pair| {
+            let addr = pair[1].trim_start_matches("addr:");
+            addr.split('/').next()?.parse().ok()
+        })
+        .filter(|ip: &std::net::Ipv4Addr| !ip.is_loopback())
+        .collect()
+}
+
+/// The base URL as the client reached us (its `Host` header), so an install works on whichever
+/// network or address the friend used. Only plain host[:port] values are trusted: the value
+/// ends up inside a shell script.
+fn request_base(request: &Request, fallback: &str) -> String {
+    request
+        .headers
+        .iter()
+        .find(|(name, _)| name == "host")
+        .map(|(_, host)| host.as_str())
+        .filter(|host| {
+            !host.is_empty()
+                && host.len() <= 255
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+        })
+        .map_or_else(|| fallback.to_string(), |host| format!("http://{host}"))
 }
 
 fn own_platform() -> &'static str {
@@ -263,7 +338,7 @@ fn handle(share: &Share, mut stream: TcpStream, peer: &str) -> Result<(), String
         ("GET", "/") => {
             let text = format!(
                 "arh share. Install with:\n\n  curl -fsSL {}/install.sh | sh\n",
-                share.base
+                request_base(&request, &share.base)
             );
             respond(
                 &mut stream,
@@ -274,7 +349,8 @@ fn handle(share: &Share, mut stream: TcpStream, peer: &str) -> Result<(), String
         }
         ("GET", "/install.sh") => {
             println!("{peer}: install script");
-            let script = install_script(&share.base, &share.token, share.log_prompts);
+            let base = request_base(&request, &share.base);
+            let script = install_script(&base, &share.token, share.log_prompts);
             respond(
                 &mut stream,
                 "200 OK",
@@ -752,6 +828,46 @@ mod tests {
         assert!(script.contains("--api-key \"arh-share-abc\""));
         assert!(script.contains("Darwin-arm64) BIN=arh-darwin-arm64"));
         assert!(!script.contains("sk-"));
+    }
+
+    #[test]
+    fn installs_point_at_the_address_the_friend_used() {
+        let request = |host: &str| Request {
+            method: "GET".into(),
+            path: "/install.sh".into(),
+            headers: vec![("host".into(), host.into())],
+            body: Vec::new(),
+        };
+        let fallback = "http://100.91.0.1:8765";
+        assert_eq!(
+            request_base(&request("192.168.0.217:8765"), fallback),
+            "http://192.168.0.217:8765"
+        );
+        assert_eq!(
+            request_base(&request("mac.local:8765"), fallback),
+            "http://mac.local:8765"
+        );
+        // Anything that could break out of the shell string falls back.
+        assert_eq!(
+            request_base(&request("x\";rm -rf ~;\""), fallback),
+            fallback
+        );
+        assert_eq!(request_base(&request("a b"), fallback), fallback);
+    }
+
+    #[test]
+    fn finds_interface_addresses_on_macos_and_linux() {
+        let mac = "en0: flags=8863<UP>\n\tinet 192.168.0.217 netmask 0xffffff00\n\
+                   utun4: flags=8051\n\tinet 100.91.179.53 --> 100.91.179.53\n\
+                   lo0: flags\n\tinet 127.0.0.1 netmask 0xff000000";
+        let ips = parse_inet(mac);
+        assert_eq!(ips.len(), 2);
+        assert!(ips[0].is_private() && !ips[1].is_private());
+        let linux = "2: eth0    inet 10.0.0.5/24 brd 10.0.0.255 scope global eth0";
+        assert_eq!(
+            parse_inet(linux),
+            vec![std::net::Ipv4Addr::new(10, 0, 0, 5)]
+        );
     }
 
     #[test]

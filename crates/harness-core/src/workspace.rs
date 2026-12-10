@@ -71,6 +71,7 @@ pub struct WorkspaceTools {
     root: PathBuf,
     read: BTreeSet<PathBuf>,
     todos: Vec<TodoItem>,
+    read_lines: usize,
 }
 
 impl WorkspaceTools {
@@ -84,7 +85,14 @@ impl WorkspaceTools {
             root,
             read: BTreeSet::new(),
             todos: Vec::new(),
+            read_lines: DEFAULT_READ_LINES,
         })
+    }
+
+    /// Lines `read_file` returns when no limit is given.
+    pub fn with_read_lines(mut self, lines: usize) -> Self {
+        self.read_lines = lines.clamp(50, 5_000);
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -161,7 +169,7 @@ impl WorkspaceTools {
         let total = lines.len();
         let offset = usize_arg(args, "offset").unwrap_or(1).max(1);
         let limit = usize_arg(args, "limit")
-            .unwrap_or(DEFAULT_READ_LINES)
+            .unwrap_or(self.read_lines)
             .clamp(1, 5_000);
         if total == 0 {
             return Ok(format!("{} is empty", self.display(&path)));
@@ -521,11 +529,19 @@ pub fn render_todos(todos: &[TodoItem]) -> String {
 
 /// Specs for every workspace tool. Reads are allowed; writes ask.
 pub fn workspace_tool_specs() -> Vec<ToolSpec> {
+    workspace_tool_specs_with(DEFAULT_READ_LINES)
+}
+
+/// [`workspace_tool_specs`] with `read_file` paging `read_lines` lines at a time.
+pub fn workspace_tool_specs_with(read_lines: usize) -> Vec<ToolSpec> {
+    let read_lines = read_lines.clamp(50, 5_000);
     vec![
         ToolSpec::new(
             "read_file",
-            "Read a text file with line numbers. Pages large files: pass offset (1-based line) \
-             and limit (default 400).",
+            format!(
+                "Read a text file with line numbers. Pages large files: pass offset (1-based \
+                 line) and limit (default {read_lines})."
+            ),
             json!({
                 "type": "object",
                 "properties": {
@@ -537,7 +553,8 @@ pub fn workspace_tool_specs() -> Vec<ToolSpec> {
             }),
         )
         .with_permission(Permission::Allow)
-        .with_max_result_tokens(8_000),
+        // A full page plus line numbers; long lines are clipped at MAX_LINE_CHARS.
+        .with_max_result_tokens((read_lines * 20).max(8_000)),
         ToolSpec::new(
             "list_dir",
             "List a directory (directories first, with file sizes).",

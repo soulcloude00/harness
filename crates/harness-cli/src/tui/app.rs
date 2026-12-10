@@ -44,6 +44,18 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/copy", "Copy the last reply (or drag to select text)"),
     ("/clear", "Start a new session"),
     ("/resume", "Resume a saved session"),
+    (
+        "/revert",
+        "Undo the last prompt: its file changes and its turn in the conversation",
+    ),
+    (
+        "/fork",
+        "Continue in a copy of this conversation (the original stays in /resume)",
+    ),
+    (
+        "/plan",
+        "Ask for a plan before any changes: /plan <task>, then reply to go ahead",
+    ),
     ("/cost", "Token usage and cost"),
     ("/tools", "Tools the agent can call"),
     ("/diff", "Workspace changes (git)"),
@@ -287,6 +299,8 @@ pub struct App {
     pub profile: ModelProfile,
     pub root: PathBuf,
     pub session_file: PathBuf,
+    /// Workspace checkpoints taken before each prompt: (commit, session events before it).
+    pub checkpoints: Vec<(String, usize)>,
     pub usage: Usage,
     pub context: Option<(usize, usize)>,
     pub files: Vec<String>,
@@ -352,6 +366,7 @@ impl App {
             profile,
             root,
             session_file,
+            checkpoints: Vec::new(),
             usage: Usage::default(),
             context: None,
             files: Vec::new(),
@@ -975,6 +990,7 @@ impl App {
                 self.notice(Notice::Error, error);
             }
             Out::Swarm(goal) => self.start_swarm(goal, false),
+            Out::Checkpoint(commit, events) => self.checkpoints.push((commit, events)),
             Out::Harness(name) => {
                 self.harness_name = name;
                 if matches!(self.blocks.first(), Some(Block::Welcome { .. })) {
@@ -1131,6 +1147,10 @@ impl App {
             EventKind::LoopGuard { tool, repeats, .. } => self.notice(
                 Notice::Warn,
                 format!("loop guard: refused a {repeats}x-repeated {tool} call"),
+            ),
+            EventKind::Nudge { reason, .. } => self.notice(
+                Notice::Info,
+                format!("harness: {}", reason.replace('_', " ")),
             ),
             EventKind::Compaction {
                 action, reclaims, ..
@@ -1707,6 +1727,18 @@ impl App {
                 }
             }
             "resume" | "sessions" => self.open_resume_picker(),
+            "revert" | "undo" | "rewind" => self.revert(),
+            "fork" | "branch" => self.fork(),
+            "plan" => {
+                if arg.is_empty() {
+                    self.flash("usage: /plan <task>");
+                } else if self.running {
+                    self.flash("wait for the agent to finish (or esc)");
+                } else {
+                    let task = expand_mentions(arg, &self.root);
+                    self.start_run(format!("/plan {arg}"), format!("{PLAN_PROMPT}{task}"), true);
+                }
+            }
             "harness" => match arg {
                 "" => self.open_harness_picker(),
                 "reset" | "default" => self.set_harness(None),
@@ -1739,12 +1771,97 @@ impl App {
         }
     }
 
+    /// Undo the last prompt: restore the workspace checkpoint taken before it and drop that
+    /// prompt and everything after it from the conversation. The prompt goes back in the input.
+    fn revert(&mut self) {
+        if self.running {
+            self.flash("interrupt the agent first (esc)");
+            return;
+        }
+        let Some((commit, events)) = self.checkpoints.pop() else {
+            self.notice(
+                Notice::Info,
+                "nothing to revert: no prompt in this session has a checkpoint",
+            );
+            return;
+        };
+        let store = crate::config::data_dir().join("checkpoints");
+        let changed = match crate::checkpoint::Checkpoints::open(&self.root, &store)
+            .and_then(|checkpoints| checkpoints.restore(&commit))
+        {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.checkpoints.push((commit, events));
+                self.notice(Notice::Error, format!("revert failed: {error}"));
+                return;
+            }
+        };
+        let path = self.session_file.clone();
+        let mut prompt = None;
+        if let Ok(mut session) = SessionLog::load(&path) {
+            prompt = session.events.get(events..).and_then(|rest| {
+                rest.iter().find_map(|event| match &event.kind {
+                    EventKind::UserMessage { text } => Some(text.clone()),
+                    _ => None,
+                })
+            });
+            session.events.truncate(events);
+            if let Err(error) = harness_core::save_session(&session, &path) {
+                self.notice(Notice::Error, format!("revert: save session: {error}"));
+                return;
+            }
+        }
+        let kept = std::mem::take(&mut self.checkpoints);
+        self.resume(&path);
+        self.checkpoints = kept;
+        if let Some(text) = prompt {
+            self.editor.set(&text);
+        }
+        let files = match changed.len() {
+            0 => "no file changes".to_string(),
+            1 => format!("restored {}", changed[0]),
+            n => format!("restored {n} files"),
+        };
+        self.notice(
+            Notice::Info,
+            format!("reverted the last prompt · {files} · its text is back in the input"),
+        );
+    }
+
+    /// Continue in a copy of this conversation; the original stays as it is.
+    fn fork(&mut self) {
+        if self.running {
+            self.flash("interrupt the agent first (esc)");
+            return;
+        }
+        if !self.session_file.exists() {
+            self.flash("nothing to fork yet");
+            return;
+        }
+        let copy = new_session_file(&self.root);
+        if let Some(parent) = copy.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(error) = std::fs::copy(&self.session_file, &copy) {
+            self.notice(Notice::Error, format!("fork: {error}"));
+            return;
+        }
+        let kept = std::mem::take(&mut self.checkpoints);
+        self.resume(&copy);
+        self.checkpoints = kept;
+        self.notice(
+            Notice::Info,
+            "forked · you're in a copy now; the original is in /resume",
+        );
+    }
+
     fn new_session(&mut self) {
         if self.running {
             self.flash("interrupt the agent first (esc)");
             return;
         }
         self.session_file = new_session_file(&self.root);
+        self.checkpoints.clear();
         let _ = self.handles.cmds.send(Cmd::Reset(
             Box::new(SessionLog::new()),
             self.session_file.clone(),
@@ -2930,6 +3047,8 @@ impl App {
                 return;
             }
         };
+        // Checkpoints index this session's events; another session's don't line up.
+        self.checkpoints.clear();
         self.blocks.clear();
         self.cache.clear();
         self.push(self.welcome());
@@ -2999,6 +3118,11 @@ fn add_usage(total: &mut Usage, delta: &Usage) {
     total.cache_write_tokens += delta.cache_write_tokens;
     total.output_tokens += delta.output_tokens;
 }
+
+const PLAN_PROMPT: &str = "Plan this task before changing anything. Investigate as much as \
+you need (read files, run commands that don't modify anything), but do not edit, create, or \
+delete files yet. Reply with a short numbered plan, the files you expect to touch, risks, and \
+any questions. I'll reply to go ahead or adjust.\n\nTask: ";
 
 fn help_text() -> String {
     let mut text = String::from("**Commands**\n\n");

@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod agent_cli;
+mod attempts;
+mod checkpoint;
 mod config;
 mod evolve;
 mod share;
@@ -75,6 +77,10 @@ struct Cli {
     /// With --map: how many items run at once.
     #[arg(long, default_value_t = 4)]
     jobs: usize,
+    /// With --print: run the task this many times from the same starting workspace and keep
+    /// the best result (a verify hook decides, else a model judge). Costs N times as much.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=8))]
+    attempts: u64,
 }
 
 #[derive(Subcommand)]
@@ -309,6 +315,23 @@ fn real_main() -> Result<(), String> {
     let Some(command) = cli.command else {
         if cli.print && cli.map {
             if !agent_cli::map(cli.jobs, cli.json)? {
+                std::process::exit(2);
+            }
+            return Ok(());
+        }
+        if cli.print && cli.attempts > 1 {
+            let prompt = cli.prompt.unwrap_or_default();
+            let approve = cli.approve.unwrap_or(ApprovalMode::Ask);
+            let completed = attempts::best_of(
+                &cli.endpoint,
+                &cli.agent,
+                &prompt,
+                approve,
+                cli.json,
+                cli.verbose,
+                cli.attempts as usize,
+            )?;
+            if !completed {
                 std::process::exit(2);
             }
             return Ok(());

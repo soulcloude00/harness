@@ -70,6 +70,9 @@ pub struct HarnessConfig {
     pub max_repeated_calls: usize,
     pub max_retries: usize,
     pub shell_timeout_secs: u64,
+    /// Flow mode: a command that writes nothing for this long keeps running as a background job
+    /// and the model gets control back. 0 waits for the timeout instead.
+    pub quiet_return_secs: u64,
     /// Guided mode only: restrict the tool set to these names.
     pub tools: Option<Vec<String>>,
     /// Free-form rationale (written by people or by a search proposer).
@@ -175,6 +178,7 @@ impl HarnessConfig {
             max_repeated_calls: 3,
             max_retries: 2,
             shell_timeout_secs: 120,
+            quiet_return_secs: 30,
             tools: None,
             notes: "typed tools, prescriptive prompt, early compaction".into(),
             custom_tools: Vec::new(),
@@ -204,6 +208,7 @@ impl HarnessConfig {
             max_repeated_calls: 0,
             max_retries: 2,
             shell_timeout_secs: 120,
+            quiet_return_secs: 30,
             tools: None,
             notes: "one bash tool, descriptive prompt, meter, self-managed context".into(),
             custom_tools: Vec::new(),
@@ -255,6 +260,9 @@ impl HarnessConfig {
         }
         if self.shell_timeout_secs == 0 || self.shell_timeout_secs > 86_400 {
             problems.push("shell_timeout_secs must be in 1..=86400".to_string());
+        }
+        if self.quiet_return_secs > 3_600 {
+            problems.push("quiet_return_secs must be in 0..=3600".to_string());
         }
         if self.max_retries > 10 {
             problems.push("max_retries must be at most 10".to_string());
@@ -404,7 +412,9 @@ impl HarnessConfig {
         let mut prompt = match (&self.system_prompt, self.mode) {
             (Some(custom), _) => custom.clone(),
             (None, HarnessMode::Guided) => CODING_SYSTEM_PROMPT.to_string(),
-            (None, HarnessMode::Flow) => flow_prompt(self.self_managed_context),
+            (None, HarnessMode::Flow) => {
+                flow_prompt(self.self_managed_context, self.quiet_return_secs)
+            }
         };
         if self.decomposition {
             prompt.push_str("\n\n");
@@ -499,10 +509,10 @@ impl HarnessConfig {
             ShellBackend::Process => Box::new(crate::sandbox::ProcessSandbox),
             _ => crate::sandbox::best_sandbox(),
         };
-        let backend = if sandbox.backend() == "seatbelt" {
-            ShellBackend::Seatbelt
-        } else {
-            ShellBackend::Process
+        let backend = match sandbox.backend() {
+            "seatbelt" => ShellBackend::Seatbelt,
+            "bwrap" => ShellBackend::Bwrap,
+            _ => ShellBackend::Process,
         };
         let policy = SandboxPolicy {
             writable_roots: writable,
@@ -568,15 +578,23 @@ impl HarnessConfig {
                 };
                 let mut registry = ToolRegistry::new();
                 registry.register(bash_tool_spec());
+                let quiet = Some(Duration::from_secs(self.quiet_return_secs));
                 let router = match options.shell {
                     #[cfg(target_os = "macos")]
                     ShellBackend::Seatbelt => ToolRouter::new().route(
                         ["bash"],
-                        BashExecutor::new(crate::sandbox::SeatbeltSandbox::default(), root, policy),
+                        BashExecutor::new(crate::sandbox::SeatbeltSandbox::default(), root, policy)
+                            .with_quiet(quiet),
+                    ),
+                    ShellBackend::Bwrap => ToolRouter::new().route(
+                        ["bash"],
+                        BashExecutor::new(crate::sandbox::BwrapSandbox::default(), root, policy)
+                            .with_quiet(quiet),
                     ),
                     _ => ToolRouter::new().route(
                         ["bash"],
-                        BashExecutor::new(crate::sandbox::ProcessSandbox, root, policy),
+                        BashExecutor::new(crate::sandbox::ProcessSandbox, root, policy)
+                            .with_quiet(quiet),
                     ),
                 };
                 Ok((registry, router))
@@ -883,13 +901,24 @@ more than fits comfortably in your context. `arh -p --approve auto \"subtask\"` 
 sub-agent in this workspace and prints its result. Shell loops can fan these out over many \
 items. Sub-calls start with a fresh context, so pass them everything they need.";
 
-fn flow_prompt(self_managed: bool) -> String {
-    let mut prompt = String::from(
+fn flow_prompt(self_managed: bool, quiet_secs: u64) -> String {
+    let background = if quiet_secs > 0 {
+        format!(
+            "A command that prints nothing for {quiet_secs}s keeps running as a background job \
+             and you get control back; call bash with `job` (and `timeout_s`) to wait for it, or \
+             `job` with `kill: true` to stop it."
+        )
+    } else {
+        "To run something in the background, redirect its output to a file and check on it \
+         later."
+            .to_string()
+    };
+    let mut prompt = format!(
         "You are running inside a minimal agent harness. Each turn you may call the `bash` \
          tool. Commands run with `sh` in the workspace root (given below) and return their \
-         combined output and exit code. Pass `timeout_s` (1-86400, default 120) for long commands; to \
-         run something in the background, redirect its output to a file and check on it \
-         later.\n\nAfter each turn, a line starting with `[harness]` reports the turn number, \
+         combined output and exit code. Pass `timeout_s` (1-86400, default 120) for long \
+         commands. {background} Nothing can answer interactive prompts: pass input through \
+         flags, files, or pipes.\n\nAfter each turn, a line starting with `[harness]` reports the turn number, \
          context size, tokens used, spend, and elapsed time.",
     );
     if self_managed {
@@ -1202,9 +1231,10 @@ pub fn bash_tool_spec() -> ToolSpec {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "timeout_s": {"type": "integer", "minimum": 1, "maximum": 86400}
-            },
-            "required": ["command"]
+                "timeout_s": {"type": "integer", "minimum": 1, "maximum": 86400},
+                "job": {"type": "integer", "description": "Instead of a command: wait on (or with kill, stop) a background job"},
+                "kill": {"type": "boolean"}
+            }
         }),
     )
     .with_permission(Permission::Ask)
@@ -1212,11 +1242,20 @@ pub fn bash_tool_spec() -> ToolSpec {
     .with_max_result_tokens(6_000)
 }
 
-/// Executes `bash` calls with a per-call timeout chosen by the model.
+/// At most this many commands are kept running in the background at once.
+const MAX_JOBS: usize = 8;
+
+/// Executes `bash` calls with a per-call timeout chosen by the model. A command that goes quiet
+/// for `quiet` keeps running as a job and the model gets control back: a server waiting for
+/// requests, a prompt nobody will answer, or a hung download shouldn't hold the run until the
+/// timeout.
 pub struct BashExecutor<S: Sandbox> {
     pub sandbox: S,
     pub cwd: PathBuf,
     pub policy: SandboxPolicy,
+    pub quiet: Option<Duration>,
+    jobs: BTreeMap<u64, (crate::sandbox::Job, bool)>,
+    next_job: u64,
 }
 
 impl<S: Sandbox> BashExecutor<S> {
@@ -1225,30 +1264,113 @@ impl<S: Sandbox> BashExecutor<S> {
             sandbox,
             cwd,
             policy,
+            quiet: None,
+            jobs: BTreeMap::new(),
+            next_job: 1,
         }
     }
-}
 
-impl<S: Sandbox> ToolExecutor for BashExecutor<S> {
-    fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+    pub fn with_quiet(mut self, quiet: Option<Duration>) -> Self {
+        self.quiet = quiet.filter(|q| !q.is_zero());
+        self
+    }
+
+    fn run_or_resume(&mut self, call: &ToolCall) -> Result<String, String> {
+        let seconds = |key: &str| {
+            call.arguments.get(key).and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            })
+        };
+        let timeout = seconds("timeout_s")
+            .map(|s| Duration::from_secs(s.clamp(1, 86_400)))
+            .unwrap_or(self.policy.timeout);
+        if let Some(id) = seconds("job") {
+            let kill = call
+                .arguments
+                .get("kill")
+                .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+            let Some((job, announced)) = self.jobs.get_mut(&id) else {
+                let running: Vec<String> = self.jobs.keys().map(u64::to_string).collect();
+                return Err(format!(
+                    "no job {id}{}",
+                    if running.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (jobs: {})", running.join(", "))
+                    }
+                ));
+            };
+            *announced = true;
+            if kill {
+                job.kill();
+                let (text, truncated) = job.take_output();
+                self.jobs.remove(&id);
+                return Ok(finish_text(text, truncated, format!("[job {id} killed]")));
+            }
+            let exited = job.wait(timeout, None);
+            let (text, truncated) = job.take_output();
+            if exited {
+                let status = exit_label(job.status());
+                self.jobs.remove(&id);
+                return Ok(finish_text(text, truncated, status));
+            }
+            let note = format!(
+                "[job {id} still running after {}s; {{\"job\": {id}}} waits again, \
+                 {{\"job\": {id}, \"kill\": true}} stops it]",
+                job.elapsed().as_secs()
+            );
+            return Ok(finish_text(text, truncated, note));
+        }
+
         let command = call
             .arguments
             .get("command")
             .and_then(Value::as_str)
             .ok_or("bash requires a string `command`")?;
         let mut policy = self.policy.clone();
-        if let Some(seconds) = call.arguments.get("timeout_s").and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-        }) {
-            policy.timeout = Duration::from_secs(seconds.clamp(1, 86_400));
-        }
-        let timeout = policy.timeout.as_secs();
-        let output = self.sandbox.run(&SandboxRequest {
+        policy.timeout = timeout;
+        let request = SandboxRequest {
             command: command.to_string(),
             cwd: self.cwd.clone(),
             policy,
-        })?;
+        };
+        let quiet = self
+            .quiet
+            .filter(|q| *q < timeout && self.jobs.len() < MAX_JOBS);
+        let Some(built) = self.sandbox.command(&request) else {
+            return self.run_blocking(&request);
+        };
+        let mut job = crate::sandbox::Job::spawn(built?, &request.policy)?;
+        let exited = job.wait(timeout, quiet);
+        let (text, truncated) = job.take_output();
+        if exited {
+            return Ok(finish_text(text, truncated, exit_label(job.status())));
+        }
+        if job.elapsed() >= timeout || quiet.is_none() {
+            job.kill();
+            let (rest, more) = job.take_output();
+            return Ok(finish_text(
+                text + &rest,
+                truncated || more,
+                format!("[timed out after {}s]", timeout.as_secs()),
+            ));
+        }
+        let id = self.next_job;
+        self.next_job += 1;
+        let note = format!(
+            "[no output for {}s, so control is back with you; the command is still running as \
+             job {id}. {{\"job\": {id}}} waits for more (with timeout_s), \
+             {{\"job\": {id}, \"kill\": true}} stops it; other commands can run meanwhile]",
+            job.quiet_for().as_secs()
+        );
+        self.jobs.insert(id, (job, false));
+        Ok(finish_text(text, truncated, note))
+    }
+
+    /// For sandboxes that can only run a command to completion.
+    fn run_blocking(&mut self, request: &SandboxRequest) -> Result<String, String> {
+        let output = self.sandbox.run(request)?;
         let mut text = output.stdout;
         if !output.stderr.is_empty() {
             if !text.is_empty() && !text.ends_with('\n') {
@@ -1256,19 +1378,56 @@ impl<S: Sandbox> ToolExecutor for BashExecutor<S> {
             }
             text.push_str(&output.stderr);
         }
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        if output.truncated {
-            text.push_str("[output truncated]\n");
-        }
         let status = match (output.exit_code, output.timed_out) {
-            (_, true) => format!("[timed out after {timeout}s]"),
+            (_, true) => format!("[timed out after {}s]", request.policy.timeout.as_secs()),
             (Some(code), _) => format!("[exit {code}]"),
             (None, _) => "[killed by signal]".to_string(),
         };
-        text.push_str(&status);
-        Ok(text)
+        Ok(finish_text(text, output.truncated, status))
+    }
+
+    /// Background jobs that finished since the model last looked.
+    fn finished_jobs(&mut self) -> Option<String> {
+        let mut lines = Vec::new();
+        for (id, (job, announced)) in self.jobs.iter_mut() {
+            if !*announced && job.status().is_some() {
+                *announced = true;
+                lines.push(format!(
+                    "[job {id} finished: {}; {{\"job\": {id}}} shows its output]",
+                    exit_label(job.status()).trim_matches(['[', ']'])
+                ));
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
+fn exit_label(status: Option<std::process::ExitStatus>) -> String {
+    match status.and_then(|s| s.code()) {
+        Some(code) => format!("[exit {code}]"),
+        None => "[killed by signal]".to_string(),
+    }
+}
+
+fn finish_text(mut text: String, truncated: bool, status: String) -> String {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if truncated {
+        text.push_str("[output truncated]\n");
+    }
+    text.push_str(&status);
+    text
+}
+
+impl<S: Sandbox> ToolExecutor for BashExecutor<S> {
+    fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+        let result = self.run_or_resume(call);
+        match (result, self.finished_jobs()) {
+            (Ok(text), Some(note)) => Ok(format!("{text}\n{note}")),
+            (Err(error), Some(note)) => Err(format!("{error}\n{note}")),
+            (result, None) => result,
+        }
     }
 }
 
@@ -1280,6 +1439,87 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("harness-cfg-{}", crate::new_id("t")));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn bash(command: &str, extra: Value) -> ToolCall {
+        let mut arguments = json!({"command": command});
+        if let (Some(args), Value::Object(more)) = (arguments.as_object_mut(), extra) {
+            args.extend(more);
+        }
+        ToolCall {
+            id: "c".into(),
+            name: "bash".into(),
+            arguments,
+        }
+    }
+
+    fn job(id: u64) -> ToolCall {
+        ToolCall {
+            id: "j".into(),
+            name: "bash".into(),
+            arguments: json!({"job": id}),
+        }
+    }
+
+    fn quiet_executor(root: &Path, quiet_ms: u64) -> BashExecutor<crate::sandbox::ProcessSandbox> {
+        let policy = SandboxPolicy {
+            writable_roots: vec![root.to_path_buf()],
+            env: crate::toolkit::safe_env(),
+            ..SandboxPolicy::default()
+        };
+        BashExecutor::new(crate::sandbox::ProcessSandbox, root.to_path_buf(), policy)
+            .with_quiet(Some(Duration::from_millis(quiet_ms)))
+    }
+
+    #[test]
+    fn quiet_commands_return_control_and_keep_running_as_jobs() {
+        let root = temp_root();
+        let mut bash_tool = quiet_executor(&root, 300);
+        // Fast commands are unaffected.
+        let out = bash_tool.execute(&bash("echo hi", Value::Null)).unwrap();
+        assert_eq!(out, "hi\n[exit 0]");
+        // A command that goes quiet hands control back with what it printed so far.
+        let out = bash_tool
+            .execute(&bash("echo start; sleep 1; echo end", Value::Null))
+            .unwrap();
+        assert!(out.starts_with("start\n"), "{out}");
+        assert!(out.contains("still running as job 1"), "{out}");
+        // Waiting on the job returns the rest and its exit code.
+        let out = bash_tool.execute(&job(1)).unwrap();
+        assert_eq!(out, "end\n[exit 0]");
+        assert!(bash_tool.execute(&job(1)).is_err());
+        // A job can be stopped.
+        let out = bash_tool.execute(&bash("sleep 30", Value::Null)).unwrap();
+        assert!(out.contains("job 2"), "{out}");
+        let mut kill = job(2);
+        kill.arguments["kill"] = json!(true);
+        assert!(
+            bash_tool
+                .execute(&kill)
+                .unwrap()
+                .ends_with("[job 2 killed]")
+        );
+        // A job that finishes while the model does other work is announced once.
+        let out = bash_tool
+            .execute(&bash("sleep 0.6; echo done", Value::Null))
+            .unwrap();
+        assert!(out.contains("job 3"), "{out}");
+        std::thread::sleep(Duration::from_millis(700));
+        let out = bash_tool.execute(&bash("true", Value::Null)).unwrap();
+        assert!(out.contains("[job 3 finished: exit 0;"), "{out}");
+        let out = bash_tool.execute(&bash("true", Value::Null)).unwrap();
+        assert_eq!(out, "[exit 0]");
+        assert_eq!(bash_tool.execute(&job(3)).unwrap(), "done\n[exit 0]");
+    }
+
+    #[test]
+    fn without_quiet_return_a_command_times_out_as_before() {
+        let root = temp_root();
+        let mut bash_tool = quiet_executor(&root, 0);
+        let out = bash_tool
+            .execute(&bash("echo a; sleep 5", json!({"timeout_s": 1})))
+            .unwrap();
+        assert_eq!(out, "a\n[timed out after 1s]");
     }
 
     #[test]

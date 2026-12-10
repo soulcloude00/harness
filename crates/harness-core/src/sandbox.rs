@@ -88,6 +88,11 @@ pub trait Sandbox {
     /// What this backend actually enforces.
     fn isolation(&self) -> SandboxIsolation;
     fn run(&mut self, request: &SandboxRequest) -> Result<SandboxOutput, String>;
+    /// The confined command for `request`, unspawned, for callers that manage the process
+    /// themselves (background jobs). `None` when the backend can't hand one out.
+    fn command(&self, _request: &SandboxRequest) -> Option<Result<Command, String>> {
+        None
+    }
 }
 
 impl<T: Sandbox + ?Sized> Sandbox for Box<T> {
@@ -102,6 +107,10 @@ impl<T: Sandbox + ?Sized> Sandbox for Box<T> {
     fn run(&mut self, request: &SandboxRequest) -> Result<SandboxOutput, String> {
         (**self).run(request)
     }
+
+    fn command(&self, request: &SandboxRequest) -> Option<Result<Command, String>> {
+        (**self).command(request)
+    }
 }
 
 /// The strongest sandbox available on this platform.
@@ -112,7 +121,123 @@ pub fn best_sandbox() -> Box<dyn Sandbox + Send> {
             return Box::new(SeatbeltSandbox::default());
         }
     }
+    if bwrap_works() {
+        return Box::new(BwrapSandbox::default());
+    }
     Box::new(ProcessSandbox)
+}
+
+/// Whether bubblewrap is installed and allowed to create namespaces here. Containers often
+/// forbid it (Docker's default seccomp profile), so it is tried, not assumed. Checked once.
+pub fn bwrap_works() -> bool {
+    static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WORKS.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && Command::new("bwrap")
+                .args([
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "true",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+    })
+}
+
+/// Linux backend: bubblewrap. The filesystem is mounted read-only except the writable roots
+/// and a private /tmp, read-denied paths are hidden (an empty directory or /dev/null over
+/// them), and the network namespace is unshared unless the policy allows networking.
+#[derive(Clone, Debug)]
+pub struct BwrapSandbox {
+    pub executable: PathBuf,
+}
+
+impl Default for BwrapSandbox {
+    fn default() -> Self {
+        Self {
+            executable: PathBuf::from("bwrap"),
+        }
+    }
+}
+
+/// The bubblewrap arguments (before `sh -c`) for a policy and working directory.
+pub fn bwrap_args(policy: &SandboxPolicy, cwd: &Path) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for root in &policy.writable_roots {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        let root = root.display().to_string();
+        args.extend(["--bind".into(), root.clone(), root]);
+    }
+    for path in &policy.read_deny_roots {
+        if path.is_dir() {
+            args.extend(["--tmpfs".into(), path.display().to_string()]);
+        } else if path.exists() {
+            args.extend([
+                "--ro-bind".into(),
+                "/dev/null".into(),
+                path.display().to_string(),
+            ]);
+        }
+    }
+    if !policy.allow_network {
+        args.push("--unshare-net".into());
+    }
+    args.extend([
+        "--die-with-parent".into(),
+        "--chdir".into(),
+        cwd.display().to_string(),
+    ]);
+    args
+}
+
+impl Sandbox for BwrapSandbox {
+    fn backend(&self) -> &'static str {
+        "bwrap"
+    }
+
+    fn isolation(&self) -> SandboxIsolation {
+        SandboxIsolation::FilesystemAndNetwork
+    }
+
+    fn run(&mut self, request: &SandboxRequest) -> Result<SandboxOutput, String> {
+        let command = self.command(request).expect("bwrap builds commands")?;
+        run_process(command, &request.policy)
+    }
+
+    fn command(&self, request: &SandboxRequest) -> Option<Result<Command, String>> {
+        Some((|| {
+            validate_request(request)?;
+            let mut command = Command::new(&self.executable);
+            command
+                .args(bwrap_args(&request.policy, &request.cwd))
+                .arg("sh")
+                .arg("-c")
+                .arg(&request.command)
+                .current_dir(&request.cwd);
+            Ok(command)
+        })())
+    }
 }
 
 fn validate_request(request: &SandboxRequest) -> Result<(), String> {
@@ -154,18 +279,28 @@ impl Sandbox for ProcessSandbox {
     }
 
     fn run(&mut self, request: &SandboxRequest) -> Result<SandboxOutput, String> {
-        validate_request(request)?;
-        if !request.policy.read_deny_roots.is_empty() {
-            return Err(
-                "process sandbox cannot enforce read_deny_roots; use an OS-level backend".into(),
-            );
-        }
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg(&request.command)
-            .current_dir(&request.cwd);
+        let command = self
+            .command(request)
+            .expect("process sandbox builds commands")?;
         run_process(command, &request.policy)
+    }
+
+    fn command(&self, request: &SandboxRequest) -> Option<Result<Command, String>> {
+        Some((|| {
+            validate_request(request)?;
+            if !request.policy.read_deny_roots.is_empty() {
+                return Err(
+                    "process sandbox cannot enforce read_deny_roots; use an OS-level backend"
+                        .into(),
+                );
+            }
+            let mut command = Command::new("sh");
+            command
+                .arg("-c")
+                .arg(&request.command)
+                .current_dir(&request.cwd);
+            Ok(command)
+        })())
     }
 }
 
@@ -217,6 +352,172 @@ fn run_process(mut command: Command, policy: &SandboxPolicy) -> Result<SandboxOu
         truncated: stdout_truncated || stderr_truncated,
         duration_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+/// A command running in the background, with its combined output collected as it arrives.
+/// Dropping a job kills it (and everything it started).
+pub struct Job {
+    child: std::process::Child,
+    output: std::sync::Arc<std::sync::Mutex<JobOutput>>,
+    /// Bytes of `output` already handed to the caller.
+    read: usize,
+    started: Instant,
+    status: Option<std::process::ExitStatus>,
+}
+
+struct JobOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
+    last: Instant,
+    /// Reader threads still attached to the child's pipes.
+    open_streams: usize,
+}
+
+impl Job {
+    /// Spawn `command` with the policy's environment and output cap. It runs in its own
+    /// process group so a kill reaches what it started.
+    pub fn spawn(mut command: Command, policy: &SandboxPolicy) -> Result<Self, String> {
+        // One pipe for both streams, so output keeps the order the program wrote it in.
+        let (mut reader, writer) =
+            std::io::pipe().map_err(|e| format!("create output pipe: {e}"))?;
+        let stderr = writer
+            .try_clone()
+            .map_err(|e| format!("create output pipe: {e}"))?;
+        command
+            .env_clear()
+            .envs(&policy.env)
+            .stdin(Stdio::null())
+            .stdout(writer)
+            .stderr(stderr);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child = command
+            .spawn()
+            .map_err(|e| format!("spawn sandboxed command: {e}"))?;
+        // The parent's copies of the write end must close, or the reader never sees EOF.
+        drop(command);
+        let output = std::sync::Arc::new(std::sync::Mutex::new(JobOutput {
+            bytes: Vec::new(),
+            truncated: false,
+            last: Instant::now(),
+            open_streams: 1,
+        }));
+        let cap = policy.max_output_bytes.saturating_mul(2);
+        {
+            let output = output.clone();
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 8 * 1024];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
+                            out.last = Instant::now();
+                            let room = cap.saturating_sub(out.bytes.len());
+                            if n > room {
+                                out.truncated = true;
+                            }
+                            out.bytes.extend_from_slice(&buffer[..n.min(room)]);
+                        }
+                    }
+                }
+                let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
+                out.open_streams -= 1;
+            });
+        }
+        Ok(Self {
+            child,
+            output,
+            read: 0,
+            started: Instant::now(),
+            status: None,
+        })
+    }
+
+    /// The exit status, once the command has finished.
+    pub fn status(&mut self) -> Option<std::process::ExitStatus> {
+        if self.status.is_none() {
+            self.status = self.child.try_wait().ok().flatten();
+        }
+        self.status
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// Time since the command last wrote anything (or since it started).
+    pub fn quiet_for(&self) -> Duration {
+        self.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last
+            .elapsed()
+    }
+
+    /// Wait until the command exits, `limit` passes, or (with `quiet`) it has written nothing
+    /// for that long. Returns whether it exited.
+    pub fn wait(&mut self, limit: Duration, quiet: Option<Duration>) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            if self.status().is_some() {
+                // Let the readers drain what is left in the pipes. A background grandchild may
+                // hold them open indefinitely, so don't wait for it.
+                let drained = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < drained
+                    && self
+                        .output
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .open_streams
+                        > 0
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return true;
+            }
+            if Instant::now() >= deadline || quiet.is_some_and(|q| self.quiet_for() >= q) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Output written since the last call, and whether any was dropped at the cap.
+    pub fn take_output(&mut self) -> (String, bool) {
+        let out = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        let new =
+            String::from_utf8_lossy(&out.bytes[self.read.min(out.bytes.len())..]).into_owned();
+        self.read = out.bytes.len();
+        (new, out.truncated)
+    }
+
+    /// Stop the command and everything it started.
+    pub fn kill(&mut self) {
+        if self.status().is_some() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .arg("-KILL")
+                .arg(format!("-{}", self.child.id()))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = self.child.kill();
+        self.status = self.child.wait().ok();
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.kill();
+    }
 }
 
 /// Read a stream, keeping at most `cap` bytes but draining the rest so the child never blocks.
@@ -272,23 +573,30 @@ impl Sandbox for SeatbeltSandbox {
     }
 
     fn run(&mut self, request: &SandboxRequest) -> Result<SandboxOutput, String> {
-        validate_request(request)?;
-        if !self.executable.is_file() {
-            return Err(format!(
-                "Seatbelt backend unavailable: {} not found",
-                self.executable.display()
-            ));
-        }
-        let profile = seatbelt_profile(&request.policy);
-        let mut command = Command::new(&self.executable);
-        command
-            .arg("-p")
-            .arg(profile)
-            .arg("sh")
-            .arg("-c")
-            .arg(&request.command)
-            .current_dir(&request.cwd);
+        let command = self.command(request).expect("seatbelt builds commands")?;
         run_process(command, &request.policy)
+    }
+
+    fn command(&self, request: &SandboxRequest) -> Option<Result<Command, String>> {
+        Some((|| {
+            validate_request(request)?;
+            if !self.executable.is_file() {
+                return Err(format!(
+                    "Seatbelt backend unavailable: {} not found",
+                    self.executable.display()
+                ));
+            }
+            let profile = seatbelt_profile(&request.policy);
+            let mut command = Command::new(&self.executable);
+            command
+                .arg("-p")
+                .arg(profile)
+                .arg("sh")
+                .arg("-c")
+                .arg(&request.command)
+                .current_dir(&request.cwd);
+            Ok(command)
+        })())
     }
 }
 
@@ -427,6 +735,51 @@ mod tests {
         assert_eq!(output.stdout, "hello");
         assert!(!output.timed_out);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bwrap_args_confine_writes_hide_secrets_and_cut_the_network() {
+        let dir = temp_dir("bwrap-args");
+        let secret = dir.join("keys.json");
+        std::fs::write(&secret, "{}").unwrap();
+        let policy = SandboxPolicy {
+            writable_roots: vec![dir.clone()],
+            read_deny_roots: vec![secret.clone(), dir.join("missing")],
+            allow_network: false,
+            ..SandboxPolicy::default()
+        };
+        let args = bwrap_args(&policy, &dir).join(" ");
+        let root = std::fs::canonicalize(&dir).unwrap().display().to_string();
+        assert!(args.starts_with("--ro-bind / / --dev /dev --proc /proc --tmpfs /tmp"));
+        assert!(args.contains(&format!("--bind {root} {root}")));
+        assert!(args.contains(&format!("--ro-bind /dev/null {}", secret.display())));
+        assert!(!args.contains("missing"));
+        assert!(args.contains("--unshare-net"));
+        let open = bwrap_args(
+            &SandboxPolicy {
+                allow_network: true,
+                ..policy
+            },
+            &dir,
+        );
+        assert!(!open.iter().any(|a| a == "--unshare-net"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bwrap_confines_writes_when_available() {
+        if !bwrap_works() {
+            return;
+        }
+        let dir = temp_dir("bwrap-run");
+        let mut req = request(
+            &dir,
+            "echo ok > inside.txt && (echo no > /etc/arh-escape || echo denied)",
+        );
+        req.policy.writable_roots = vec![dir.clone()];
+        let out = BwrapSandbox::default().run(&req).unwrap();
+        assert!(out.stdout.contains("denied"), "{out:?}");
+        assert!(dir.join("inside.txt").exists());
     }
 
     #[test]

@@ -50,6 +50,9 @@ pub enum Out {
     Harness(String),
     /// The agent delegated a goal to a background swarm.
     Swarm(String),
+    /// The workspace was checkpointed before a prompt: the commit, and how many session
+    /// events there were before it (for `/revert`).
+    Checkpoint(String, usize),
 }
 
 /// Give the main agent a `swarm` tool: delegate a multi-file build to a background team and
@@ -252,6 +255,8 @@ fn serve(
     })?;
     let mut client = spec.client_with_cancel(Some(cancel.clone()));
     let mut session = session;
+    // Opened on the first prompt; `Err` (no git, huge workspace) turns `/revert` off quietly.
+    let mut checkpoints: Option<Result<crate::checkpoint::Checkpoints, String>> = None;
     while let Ok(cmd) = cmds.recv() {
         match cmd {
             Cmd::Configure(new_spec, new_profile) => {
@@ -288,6 +293,17 @@ fn serve(
             }
             Cmd::Prompt(task) => {
                 cancel.reset();
+                let store = checkpoints.get_or_insert_with(|| {
+                    crate::checkpoint::Checkpoints::open(
+                        &root,
+                        &crate::config::data_dir().join("checkpoints"),
+                    )
+                });
+                if let Ok(store) = store
+                    && let Ok(commit) = store.snapshot(&crate::agent_cli::clip(&task, 72))
+                {
+                    let _ = tx.send(Out::Checkpoint(commit, session.events.len()));
+                }
                 let run = {
                     let delta_tx = tx.clone();
                     let mut sink = move |event: &StreamEvent| match event {

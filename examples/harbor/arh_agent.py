@@ -8,7 +8,7 @@ Usage (from the repo root, after building a static Linux binary):
         -a arh_agent:ArhAgent -m openai/subq-savant-1.4 --base-url https://api.subq.ai/v1
 
 `ARH_LINUX_BINARY` overrides the binary path; `ARH_HARNESS` picks the harness (default
-flow). The run's session log becomes an ATIF trajectory (`trajectory.json`).
+flow); `ARH_ATTEMPTS=N` runs best-of-N (N times the cost). The run's session log becomes an ATIF trajectory (`trajectory.json`).
 """
 
 from __future__ import annotations
@@ -130,6 +130,8 @@ class ArhAgent(BaseInstalledAgent):
         env: dict[str, str] = {}
         endpoint = self._endpoint_args(env)
         harness = os.environ.get("ARH_HARNESS", "flow")
+        attempts = int(os.environ.get("ARH_ATTEMPTS", "1"))
+        extra = f" --attempts {attempts}" if attempts > 1 else ""
         var = f"ARH_TASK_{uuid.uuid4().hex.upper()}"
         env[var] = instruction
         logs = self.environment_logs_dir
@@ -141,8 +143,9 @@ class ArhAgent(BaseInstalledAgent):
         # which kills the trial. Polling makes a dropped connection cost one poll, not the run.
         script = (
             "#!/bin/sh\n"
-            f"{_REMOTE_BINARY} -p --json --approve auto {endpoint} "
-            f'--harness {shlex.quote(harness)} "$task" </dev/null > {events} 2> {stderr}\n'
+            # The task container is the sandbox, and tasks install system packages: no bwrap.
+            f"{_REMOTE_BINARY} -p --json --approve auto --sandbox process {endpoint} "
+            f'--harness {shlex.quote(harness)}{extra} "$task" </dev/null > {events} 2> {stderr}\n'
             f"echo $? > {done}\n"
         )
         await self.exec_as_agent(
@@ -232,7 +235,7 @@ class ArhAgent(BaseInstalledAgent):
                 if last_agent.observation is None:
                     last_agent.observation = Observation(results=[])
                 last_agent.observation.results.append(result)
-            elif t in ("error", "verification", "loop_guard"):
+            elif t in ("error", "verification", "loop_guard", "nudge"):
                 steps.append(Step(step_id=len(steps) + 1, timestamp=stamp, source="system",
                                   message=json.dumps(kind)[:4000]))
         if not steps:

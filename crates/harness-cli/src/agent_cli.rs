@@ -374,9 +374,11 @@ impl AgentArgs {
         let (tools, executor) = if self.no_tools {
             (ToolRegistry::new(), ToolRouter::new())
         } else {
+            let window = spec.profile(None).map_or(0, |p| p.context_window);
             let options = ToolkitOptions {
                 shell: ShellBackend::parse(&self.sandbox)?,
                 shell_timeout: Duration::from_secs(harness.shell_timeout_secs),
+                read_lines: harness_core::toolkit::read_lines_for_window(window),
                 read_deny: read_deny.clone(),
                 allow_network: !self.no_network,
                 read_only: self.read_only,
@@ -606,6 +608,9 @@ impl EventPrinter {
             } => eprintln!("  ✗ {tool} rejected"),
             EventKind::LoopGuard { tool, repeats, .. } => {
                 eprintln!("  ↻ loop guard: {tool} repeated {repeats}x, refused");
+            }
+            EventKind::Nudge { reason, .. } => {
+                eprintln!("  ↺ harness: {}", reason.replace('_', " "))
             }
             EventKind::Compaction {
                 action, reclaims, ..
@@ -864,12 +869,14 @@ pub fn print(
         tools,
         mut executor,
         system,
-        loop_config,
+        mut loop_config,
         generation,
         context_file,
         ledger,
         mut hooks,
     } = agent.prepare(&root, &spec)?;
+    // Nobody reviews a headless answer before it counts: check it once before finishing.
+    loop_config.finish_check = !tools.is_empty();
     let mut approver = agent.policy(mode_approver(approve))?;
     let mut client = spec.client();
     let session = match session_path {

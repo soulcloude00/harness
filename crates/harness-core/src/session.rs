@@ -107,6 +107,12 @@ pub enum EventKind {
         passed: bool,
         output: String,
     },
+    /// The harness sent the model a message of its own (a finish check, a retry hint). `text`
+    /// is what the model saw, so a resumed session replays it.
+    Nudge {
+        reason: String,
+        text: String,
+    },
     /// The loop refused to repeat an identical tool call.
     LoopGuard {
         call_id: String,

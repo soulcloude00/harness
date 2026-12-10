@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::sandbox::{ProcessSandbox, SandboxPolicy, ShellExecutor, shell_tool_spec};
 use crate::tools::{ToolRegistry, ToolRouter};
-use crate::workspace::{WorkspaceTools, workspace_tool_specs};
+use crate::workspace::{WorkspaceTools, workspace_tool_specs_with};
 
 /// Environment variables passed through to sandboxed commands. Credentials are deliberately
 /// absent: an agent's shell should not be able to read the harness's API keys.
@@ -57,6 +57,8 @@ pub enum ShellBackend {
     Process,
     /// macOS Seatbelt: process controls plus write confinement to the workspace.
     Seatbelt,
+    /// Linux bubblewrap: the same confinement through namespaces.
+    Bwrap,
     /// No shell tool.
     Off,
 }
@@ -66,6 +68,8 @@ impl ShellBackend {
     pub fn best_available() -> Self {
         if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists() {
             Self::Seatbelt
+        } else if crate::sandbox::bwrap_works() {
+            Self::Bwrap
         } else {
             Self::Process
         }
@@ -75,10 +79,11 @@ impl ShellBackend {
         match value {
             "process" => Ok(Self::Process),
             "seatbelt" => Ok(Self::Seatbelt),
+            "bwrap" => Ok(Self::Bwrap),
             "off" | "none" => Ok(Self::Off),
             "auto" => Ok(Self::best_available()),
             other => Err(format!(
-                "unknown sandbox `{other}`; use auto, seatbelt, process, or off"
+                "unknown sandbox `{other}`; use auto, seatbelt, bwrap, process, or off"
             )),
         }
     }
@@ -101,12 +106,24 @@ pub struct ToolkitOptions {
     pub read_deny: Vec<std::path::PathBuf>,
     /// The project's session archive; enables the `recall` tool.
     pub memory_dir: Option<std::path::PathBuf>,
+    /// Lines `read_file` returns when the model doesn't pass a limit. Size it to the model's
+    /// window: small pages waste turns on a large-context model.
+    pub read_lines: usize,
+}
+
+/// `read_file` page size for a model with this context window (tokens).
+pub fn read_lines_for_window(context_window: usize) -> usize {
+    match context_window {
+        w if w >= 400_000 => 2_000,
+        w if w >= 128_000 => 1_000,
+        _ => 400,
+    }
 }
 
 impl ToolkitOptions {
     /// Read denies for a backend: only backends that can enforce them get any.
     pub fn read_deny_for(&self, backend: ShellBackend) -> Vec<std::path::PathBuf> {
-        if backend == ShellBackend::Seatbelt {
+        if matches!(backend, ShellBackend::Seatbelt | ShellBackend::Bwrap) {
             self.read_deny.clone()
         } else {
             Vec::new()
@@ -125,6 +142,7 @@ impl Default for ToolkitOptions {
             extra_writable: Vec::new(),
             read_deny: Vec::new(),
             memory_dir: None,
+            read_lines: 400,
         }
     }
 }
@@ -134,11 +152,11 @@ pub fn coding_toolkit(
     root: &Path,
     options: &ToolkitOptions,
 ) -> Result<(ToolRegistry, ToolRouter<'static>), String> {
-    let workspace = WorkspaceTools::new(root)?;
+    let workspace = WorkspaceTools::new(root)?.with_read_lines(options.read_lines);
     let root = workspace.root().to_path_buf();
     let mut registry = ToolRegistry::new();
     let mut names = Vec::new();
-    for spec in workspace_tool_specs() {
+    for spec in workspace_tool_specs_with(options.read_lines) {
         if options.read_only && !spec.read_only {
             continue;
         }
@@ -165,6 +183,10 @@ pub fn coding_toolkit(
             ShellBackend::Seatbelt => router.route(
                 ["shell"],
                 ShellExecutor::new(crate::sandbox::SeatbeltSandbox::default(), root, policy),
+            ),
+            ShellBackend::Bwrap => router.route(
+                ["shell"],
+                ShellExecutor::new(crate::sandbox::BwrapSandbox::default(), root, policy),
             ),
             _ => router.route(["shell"], ShellExecutor::new(ProcessSandbox, root, policy)),
         };

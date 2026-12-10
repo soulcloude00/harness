@@ -169,6 +169,7 @@ impl BenchmarkScaffold for AblationScaffold {
                 // would (correctly) cut that short, so it is off for this synthetic task.
                 max_repeated_calls: 0,
                 meter: false,
+                finish_check: false,
             }
         } else if self.full {
             LoopConfig {
