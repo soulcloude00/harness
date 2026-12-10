@@ -805,6 +805,7 @@ impl<'a> Agent<'a> {
         session: &mut SessionLog,
     ) -> Result<ModelReply, String> {
         let mut attempt = 0;
+        let mut throttled = 0;
         loop {
             if self.cancelled() {
                 return Err("cancelled".into());
@@ -820,6 +821,19 @@ impl<'a> Agent<'a> {
                         message: error.clone(),
                     });
                     self.flush(session);
+                    // Rate limits (429, "concurrent requests", overloaded) clear when other
+                    // requests finish: wait them out on a longer budget instead of ending the
+                    // run, which in a parallel benchmark would turn a busy minute into a failure.
+                    if is_rate_limited(&error) && is_retryable_error(&error) {
+                        if throttled >= RATE_LIMIT_RETRIES {
+                            return Err(error);
+                        }
+                        throttled += 1;
+                        if !self.wait(rate_limit_delay(throttled)) {
+                            return Err("cancelled".into());
+                        }
+                        continue;
+                    }
                     if attempt >= self.config.max_retries || !is_retryable_error(&error) {
                         return Err(error);
                     }
@@ -1148,6 +1162,38 @@ pub fn append_usage_ledger(path: &std::path::Path, usage: &Usage) {
 }
 
 /// Delay before retry `attempt` (1-based): `base * 2^(attempt-1)`, capped at 30 s.
+/// How many times a rate-limited call is retried (about 6 minutes of waiting in total).
+pub const RATE_LIMIT_RETRIES: usize = 10;
+
+/// Whether an error is the provider asking us to slow down, as opposed to failing.
+pub fn is_rate_limited(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        " 429",
+        "error: 429",
+        "rate_limit",
+        "rate limit",
+        "too many requests",
+        "concurrent requests",
+        "overloaded",
+        " 529",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// 2s, 4s, 8s … capped at 60s, with up to 25% jitter so parallel agents spread out.
+pub fn rate_limit_delay(attempt: usize) -> Duration {
+    let base = 2_000u64
+        .saturating_mul(1 << attempt.saturating_sub(1).min(5))
+        .min(60_000);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    Duration::from_millis(base + nanos % (base / 4 + 1))
+}
+
 pub fn backoff_delay(base_ms: u64, attempt: usize) -> Duration {
     let shift = attempt.saturating_sub(1).min(16) as u32;
     Duration::from_millis(base_ms.saturating_mul(1u64 << shift).min(30_000))
@@ -2642,5 +2688,16 @@ mod tests {
         // On the wire, the conversation ends with the tool result, not a repeated request.
         let messages = crate::provider::build_messages(second);
         assert_eq!(messages.last().unwrap()["role"], "tool");
+    }
+
+    #[test]
+    fn rate_limits_are_recognised_and_backed_off() {
+        let concurrent = "curl failed (exit status: 22): curl: (22) The requested URL returned \
+            error: 429 {\"error\":{\"message\":\"Concurrent requests limit exceeded\"}}";
+        assert!(is_rate_limited(concurrent) && is_retryable_error(concurrent));
+        assert!(!is_rate_limited("curl failed: 401 unauthorized"));
+        assert!(rate_limit_delay(1) >= Duration::from_secs(2));
+        assert!(rate_limit_delay(10) <= Duration::from_secs(75));
+        assert!(rate_limit_delay(3) >= Duration::from_secs(8));
     }
 }
