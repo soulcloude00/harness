@@ -50,6 +50,9 @@ cat build.log | arh -p --no-tools "list the distinct errors"   # one bounded mod
 | `/swarm GOAL` | hand a multi-file build to a background team (below); `/swarm` status · `stop` · `report` · `demo` |
 | `/settings` | tool display, animations, smooth streaming, mouse, approvals |
 | `/resume`, `/clear` | saved sessions (per project) / new session |
+| `/revert` | undo the last prompt: its file changes and its turn (the prompt goes back in the input) |
+| `/fork` | continue in a copy of the conversation; the original stays in `/resume` |
+| `/plan TASK` | ask for a plan first, with no changes; reply to go ahead |
 | `/copy` | copy the last reply · or drag across any text to select it, which copies on release |
 | `/cost`, `/diff`, `/tools`, `/approve`, `/view`, `/expand`, `/help` | the rest |
 
@@ -62,6 +65,13 @@ Keys:
 
 **ChatGPT plan.** `/login` uses OpenAI's documented *Sign in with ChatGPT* flow for open-source, locally run apps: arh registers its own OAuth client (PKCE, a `127.0.0.1` callback), asks for permission to use your plan, and switches to the `chatgpt` endpoint (OpenAI Responses API). Tokens live in `chatgpt.json` (mode 0600), refresh automatically, and are unreadable from the sandbox like `keys.json`. arh never reads other apps' credentials, such as the Codex CLI's `auth.json`. Plus shares a 5-hour usage limit across every app on the plan; see chatgpt.com/settings/usage.
 
+**Checkpoints.** Before each prompt, arh commits the workspace to a private git store in its data folder (`--git-dir` there, the workspace as work tree), so `/revert` can put files back and remove ones the agent created. Your project's own `.git` is never touched, and files your `.gitignore` excludes are never tracked, restored, or deleted. Workspaces with more than 20,000 tracked files, and your home folder, are not checkpointed.
+
+**Headless runs (`arh -p`).**
+- **Finish check.** The first time a run that used tools tries to finish, it is sent back once to re-read the task and show evidence for each requirement. Nobody reviews a headless answer before it counts, and confident wrong summaries were the main failure on Terminal-Bench.
+- **Best-of-N.** `--attempts N` (up to 8) runs the task N times from the same starting workspace and keeps the best result. A harness verify hook decides when there is one; otherwise a model judge compares the answers and diffs. Only the workspace is restored between attempts. It costs N times as much.
+- **Quiet commands.** In flow, a command that prints nothing for 30 s (`quiet_return_secs` in the harness) keeps running as a background job and the model gets control back. It can wait on the job (`{"job": 1}`) or stop it (`{"job": 1, "kill": true}`). A server or a hung download then no longer holds the run until its timeout.
+
 Settings and the active harness per model live in `~/.config/arh/config.json`. API keys live separately in `keys.json` (mode 0600). Sessions live in `~/.local/share/arh/`.
 
 **Security model**
@@ -69,7 +79,7 @@ Settings and the active harness per model live in `~/.config/arh/config.json`. A
 - The shell environment never carries credentials.
 - Destructive commands are always denied.
 - `arh -p` sub-calls made from inside the sandbox get a key only if you turn on `/settings` → *Share key with sub-calls*. Otherwise sub-calls are simply not offered for endpoints that need a key.
-- Linux currently uses the process backend, which provides timeouts, a clean environment, and cwd containment but no OS-level read/write confinement, so run agents in a container there.
+- On Linux, arh uses bubblewrap (`bwrap`) when it is installed and allowed to create namespaces: writes are confined to the workspace (plus a private `/tmp`), `keys.json` and `chatgpt.json` are hidden, and networking is cut unless allowed. Otherwise (for example inside Docker's default seccomp profile) it falls back to the process backend, which provides timeouts, a clean environment, and cwd containment but no OS-level confinement, so run agents in a container there. `--sandbox bwrap|process|seatbelt|off` picks a backend explicitly.
 
 ## Share with someone on your network
 
