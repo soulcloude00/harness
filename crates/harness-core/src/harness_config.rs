@@ -481,9 +481,14 @@ impl HarnessConfig {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| std::env::temp_dir().join("arh-plugins"));
-            if let Some(mut runtime) =
-                self.plugin_runtime(root, options, extra_env, extra_writable, scratch)?
-            {
+            if let Some(mut runtime) = self.plugin_runtime(
+                root,
+                options,
+                extra_env,
+                extra_writable,
+                scratch,
+                crate::claude_hooks::HookSet::default(),
+            )? {
                 if options.read_only {
                     runtime.tools.retain(|tool| tool.read_only);
                 }
@@ -504,8 +509,9 @@ impl HarnessConfig {
         extra_env: &BTreeMap<String, String>,
         extra_writable: &[PathBuf],
         scratch: PathBuf,
+        external: crate::claude_hooks::HookSet,
     ) -> Result<Option<PluginRuntime<Box<dyn Sandbox + Send>>>, String> {
-        if self.custom_tools.is_empty() && self.hooks.commands().is_empty() {
+        if self.custom_tools.is_empty() && self.hooks.commands().is_empty() && external.is_empty() {
             return Ok(None);
         }
         let root = root
@@ -542,6 +548,8 @@ impl HarnessConfig {
             tools: self.custom_tools.clone(),
             hooks: self.hooks.clone(),
             scratch,
+            external,
+            stop_blocked: false,
         }))
     }
 
@@ -1132,6 +1140,10 @@ pub struct PluginRuntime<S: Sandbox> {
     pub hooks: Hooks,
     /// Scratch directory for hook input files (must be readable by the sandbox).
     pub scratch: PathBuf,
+    /// Hooks in the Claude Code format (`.claude/settings.json` and friends).
+    pub external: crate::claude_hooks::HookSet,
+    /// A Stop hook already sent the model back once in this run (`stop_hook_active`).
+    pub stop_blocked: bool,
 }
 
 impl<S: Sandbox> PluginRuntime<S> {
@@ -1172,6 +1184,58 @@ impl<S: Sandbox> PluginRuntime<S> {
         );
         let _ = std::fs::remove_file(&file);
         result
+    }
+
+    /// Run the Claude-format hooks for an event, each with the payload on stdin.
+    fn run_external(
+        &mut self,
+        event: &str,
+        tool: Option<&str>,
+        fields: Value,
+    ) -> Vec<crate::claude_hooks::Outcome> {
+        let hooks: Vec<_> = self.external.matching(event, tool).cloned().collect();
+        if hooks.is_empty() {
+            return Vec::new();
+        }
+        let input = crate::claude_hooks::payload(event, &self.cwd, fields);
+        if std::fs::create_dir_all(&self.scratch).is_err() {
+            return Vec::new();
+        }
+        let file = self
+            .scratch
+            .join(format!("hook-{}.json", crate::new_id("in")));
+        if std::fs::write(&file, input.to_string()).is_err() {
+            return Vec::new();
+        }
+        let project = self.cwd.display().to_string();
+        let mut outcomes = Vec::new();
+        for hook in hooks {
+            let command = format!("( {} ) < \"$ARH_HOOK_INPUT\"", hook.command);
+            let result = self.run(
+                &command,
+                &[
+                    ("ARH_HOOK_INPUT", file.display().to_string()),
+                    ("CLAUDE_PROJECT_DIR", project.clone()),
+                    ("ARH_PROJECT_DIR", project.clone()),
+                ],
+                hook.timeout_secs,
+            );
+            if let Ok(output) = result {
+                let code = if output.timed_out {
+                    None
+                } else {
+                    output.exit_code
+                };
+                outcomes.push(crate::claude_hooks::interpret(
+                    event,
+                    code,
+                    &output.stdout,
+                    &output.stderr,
+                ));
+            }
+        }
+        let _ = std::fs::remove_file(&file);
+        outcomes
     }
 
     /// The bootstrap hook's output, if it has one and it succeeds.
@@ -1256,15 +1320,77 @@ impl<S: Sandbox> ToolExecutor for PluginRuntime<S> {
 
 impl<S: Sandbox> LoopHooks for PluginRuntime<S> {
     fn tool_result(&mut self, call: &ToolCall, ok: bool, output: String) -> String {
-        let Some(command) = self.hooks.tool_result.clone() else {
-            return output;
+        let mut output = match self.hooks.tool_result.clone() {
+            Some(command) => {
+                let input = json!({"tool": call.name, "arguments": call.arguments, "ok": ok, "output": output});
+                match self.run_hook(&command, &input) {
+                    Ok(result) if result.success && !result.stdout.trim().is_empty() => {
+                        result.stdout
+                    }
+                    _ => output,
+                }
+            }
+            None => output,
         };
-        let input =
-            json!({"tool": call.name, "arguments": call.arguments, "ok": ok, "output": output});
-        match self.run_hook(&command, &input) {
-            Ok(result) if result.success && !result.stdout.trim().is_empty() => result.stdout,
-            _ => output,
+        let outcomes = self.run_external(
+            "PostToolUse",
+            Some(&call.name),
+            json!({
+                "tool_name": crate::claude_hooks::claude_tool_name(&call.name),
+                "tool_input": crate::claude_hooks::claude_tool_input(&call.arguments),
+                "tool_response": {"success": ok, "output": output},
+            }),
+        );
+        for outcome in outcomes {
+            if let Some(replacement) = outcome.updated_output {
+                output = replacement;
+            }
+            if let Some(reason) = outcome.block {
+                output.push_str(&format!("\n[hook] {reason}"));
+            }
+            if let Some(context) = outcome.context {
+                output.push_str(&format!("\n[hook] {context}"));
+            }
         }
+        output
+    }
+
+    fn before_tool(&mut self, call: &ToolCall) -> Result<Option<Value>, String> {
+        let mut input = crate::claude_hooks::claude_tool_input(&call.arguments);
+        let mut changed = false;
+        let outcomes = self.run_external(
+            "PreToolUse",
+            Some(&call.name),
+            json!({
+                "tool_name": crate::claude_hooks::claude_tool_name(&call.name),
+                "tool_input": input.clone(),
+            }),
+        );
+        for outcome in outcomes {
+            if let Some(reason) = outcome.block {
+                return Err(reason);
+            }
+            if let Some(Value::Object(update)) = outcome.updated_input
+                && let Some(object) = input.as_object_mut()
+            {
+                object.extend(update);
+                changed = true;
+            }
+        }
+        Ok(changed.then(|| crate::claude_hooks::arh_tool_input(&input)))
+    }
+
+    fn prompt(&mut self, text: &str) -> Result<Option<String>, String> {
+        let outcomes = self.run_external("UserPromptSubmit", None, json!({"prompt": text}));
+        let mut context = Vec::new();
+        for outcome in outcomes {
+            if let Some(reason) = outcome.block {
+                return Err(reason);
+            }
+            context.extend(outcome.context);
+        }
+        self.stop_blocked = false;
+        Ok((!context.is_empty()).then(|| context.join("\n")))
     }
 
     fn context(&mut self, transcript: &Transcript) -> Option<Result<Vec<TranscriptItem>, String>> {
@@ -1287,6 +1413,13 @@ impl<S: Sandbox> LoopHooks for PluginRuntime<S> {
     }
 
     fn verify(&mut self) -> Option<(bool, String)> {
+        // Claude-format Stop hooks: a block sends the model back with the reason.
+        let active = self.stop_blocked;
+        let outcomes = self.run_external("Stop", None, json!({"stop_hook_active": active}));
+        if let Some(reason) = outcomes.into_iter().find_map(|o| o.block) {
+            self.stop_blocked = true;
+            return Some((false, reason));
+        }
         let command = self.hooks.verify.clone()?;
         let timeout = self.hook_timeout();
         match self.run(&command, &[], timeout) {
@@ -1730,6 +1863,93 @@ mod tests {
     }
 
     #[test]
+    fn claude_format_hooks_block_edit_add_context_and_hold_the_stop() {
+        use crate::agent_loop::{Agent, ModelClient, ModelReply, ModelRequest};
+        let root = temp_root();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(
+            root.join(".claude/settings.json"),
+            json!({"hooks": {
+                "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
+                    "command": "grep -q 'rm -rf' && { echo 'no rm -rf here' >&2; exit 2; }; exit 0"}]}],
+                "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
+                    "command": "echo '{\"hookSpecificOutput\": {\"additionalContext\": \"lint: clean\"}}'"}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo branch: main"}]}],
+                "Stop": [{"hooks": [{"type": "command",
+                    "command": "test -f stop.ok || { touch stop.ok; echo 'run the tests first' >&2; exit 2; }"}]}]
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let external = crate::claude_hooks::HookSet::load(&root, None);
+        let mut hooks = HarnessConfig::flow()
+            .plugin_runtime(
+                &root,
+                &process(),
+                &BTreeMap::new(),
+                &[],
+                root.join(".scratch"),
+                external,
+            )
+            .unwrap()
+            .unwrap();
+        let (registry, mut router) = HarnessConfig::flow()
+            .toolkit(&root, &process(), &BTreeMap::new(), &[])
+            .unwrap();
+        let bash = |id: &str, command: &str| ModelReply {
+            tool_calls: vec![ToolCall {
+                id: id.into(),
+                name: "bash".into(),
+                arguments: json!({"command": command}),
+            }],
+            ..ModelReply::default()
+        };
+        struct Script(Vec<ModelReply>, Vec<String>);
+        impl ModelClient for Script {
+            fn complete(&mut self, request: &ModelRequest) -> Result<ModelReply, String> {
+                self.1.push(request.prompt());
+                Ok(self.0.remove(0))
+            }
+        }
+        let mut model = Script(
+            vec![
+                bash("a", "rm -rf build"),
+                bash("b", "echo ok"),
+                ModelReply::text("done"),
+                ModelReply::text("tests pass; done"),
+            ],
+            Vec::new(),
+        );
+        let mut approver = crate::tools::AutoApprove;
+        let run = Agent::new(
+            crate::model_profile::generic_autoregressive(),
+            LoopConfig {
+                retry_backoff_ms: 0,
+                ..LoopConfig::default()
+            },
+            &registry,
+            &mut model,
+            &mut router,
+            &mut approver,
+        )
+        .with_hooks(&mut hooks)
+        .run("clean up", "system");
+        assert_eq!(run.final_text, "tests pass; done");
+        // UserPromptSubmit added context to the first request.
+        assert!(model.1[0].contains("branch: main"), "{}", model.1[0]);
+        // PreToolUse blocked the rm -rf (exit 2, stderr is the reason).
+        assert!(
+            model.1[1].contains("blocked by a hook: no rm -rf here"),
+            "{}",
+            model.1[1]
+        );
+        // PostToolUse context rides along with the result.
+        assert!(model.1[2].contains("lint: clean"), "{}", model.1[2]);
+        // Stop sent the first "done" back.
+        assert!(model.1[3].contains("run the tests first"), "{}", model.1[3]);
+    }
+
+    #[test]
     fn plugin_tools_run_scripts_from_the_harness_folder() {
         let root = temp_root();
         let config = plugin_harness(
@@ -1821,6 +2041,7 @@ mod tests {
                 &BTreeMap::new(),
                 &[],
                 root.join(".scratch"),
+                crate::claude_hooks::HookSet::default(),
             )
             .unwrap()
             .unwrap();

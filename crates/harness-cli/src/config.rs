@@ -169,6 +169,15 @@ pub fn keys_path() -> PathBuf {
 }
 
 /// The ChatGPT sign-in (tokens; mode 0600).
+/// The home folder for user-level skills and hooks (`~/.claude/…`). Tests get none, so they
+/// never read the developer's home.
+pub fn user_home() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
 pub fn chatgpt_auth_path() -> PathBuf {
     config_dir().join("chatgpt.json")
 }

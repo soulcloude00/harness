@@ -409,6 +409,34 @@ mod tests {
     }
 
     #[test]
+    fn skills_run_as_slash_commands_and_show_in_the_menu() {
+        let (mut app, _tx) = app();
+        let dir = std::env::temp_dir().join(harness_core::new_id("arh-skill-ui"));
+        std::fs::create_dir_all(dir.join("release")).unwrap();
+        let file = dir.join("release/SKILL.md");
+        std::fs::write(
+            &file,
+            "---\nname: release\ndescription: Cut a release\n---\nRun ./bump.sh then tag.",
+        )
+        .unwrap();
+        app.skills = vec![harness_core::skills::Skill {
+            name: "release".into(),
+            description: "Cut a release".into(),
+            path: file,
+            project: false,
+        }];
+        app.editor.clear();
+        app.on_paste("/rel");
+        let text = screen(&mut app);
+        assert!(text.contains("/release"), "{text}");
+        assert!(text.contains("skill · Cut a release"), "{text}");
+        enter(&mut app, "/release 1.2.0");
+        assert!(app.running);
+        assert!(screen(&mut app).contains("/release 1.2.0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn goal_continues_until_the_agent_says_done() {
         let (mut app, tx) = app();
         enter(&mut app, "/goal make the tests pass");

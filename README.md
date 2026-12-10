@@ -53,6 +53,12 @@ cat build.log | arh -p --no-tools "list the distinct errors"   # one bounded mod
 | `/revert` | undo the last prompt: its file changes and its turn (the prompt goes back in the input) |
 | `/fork` | continue in a copy of the conversation; the original stays in `/resume` |
 | `/plan TASK` | ask for a plan first, with no changes; reply to go ahead |
+| `/goal OBJECTIVE` | keep working (up to 50 rounds) until the agent reports it done or blocked; `status` · `resume` · `clear` |
+| `/btw QUESTION` | side question about the work so far; not added to the conversation |
+| `/context` | what the context window holds: system prompt, tools, messages, free |
+| `/skills`, `/hooks` | skills and hooks arh found, and where from |
+| `/NAME [task]` | run a skill (see below) |
+| `!command` | run a command yourself; its output goes to the agent with your next message |
 | `/copy` | copy the last reply · or drag across any text to select it, which copies on release |
 | `/cost`, `/diff`, `/tools`, `/approve`, `/view`, `/expand`, `/help` | the rest |
 
@@ -64,6 +70,14 @@ Keys:
 - Approval cards: `y` once, `a` always (per tool, or per program for shell), `n` deny.
 
 **ChatGPT plan.** `/login` uses OpenAI's documented *Sign in with ChatGPT* flow for open-source, locally run apps: arh registers its own OAuth client (PKCE, a `127.0.0.1` callback), asks for permission to use your plan, and switches to the `chatgpt` endpoint (OpenAI Responses API). Tokens live in `chatgpt.json` (mode 0600), refresh automatically, and are unreadable from the sandbox like `keys.json`. arh never reads other apps' credentials, such as the Codex CLI's `auth.json`. Plus shares a 5-hour usage limit across every app on the plan; see chatgpt.com/settings/usage.
+
+**Steering.** A message you send while the agent works reaches it at its next step, so you can redirect it without stopping it. Anything that arrives after its last step runs next.
+
+**Skills and hooks from other agents.** Skills are `<name>/SKILL.md` folders in `.arh/skills`, `.agents/skills` or `.claude/skills` (in the project or your home), the format Claude Code, Codex and Devin read. Only names and descriptions go in the prompt, trimmed to about 3% of the window; the agent opens a skill when a task matches, and `/<name>` runs one. Hooks use Claude Code's format and files (`.claude/settings.json`, `.claude/settings.local.json`, `.arh/hooks.json`, `~/.claude/settings.json`, `~/.config/arh/hooks.json`) for `PreToolUse`, `PostToolUse`, `UserPromptSubmit` and `Stop`; matchers use Claude's tool names (`Bash`, `Edit`, `Write`, `Read`). They run in the agent's sandbox, so a cloned repository's hooks can do no more than the agent could. Repository skills, like `AGENTS.md`, are framed as repository text that can't widen the task.
+
+**Folder notes.** `AGENTS.md`/`CLAUDE.md` files in subfolders are listed in the prompt (the agent reads the nearest before working there), and the guided harness attaches a folder's notes the first time it reads a file there. `AGENTS.local.md` holds personal notes.
+
+**Cut-off replies.** A reply that stops at the output limit is continued, and the pieces join into one answer.
 
 **Checkpoints.** Before each prompt, arh commits the workspace to a private git store in its data folder (`--git-dir` there, the workspace as work tree), so `/revert` can put files back and remove ones the agent created. Your project's own `.git` is never touched, and files your `.gitignore` excludes are never tracked, restored, or deleted. Workspaces with more than 20,000 tracked files, and your home folder, are not checkpointed.
 

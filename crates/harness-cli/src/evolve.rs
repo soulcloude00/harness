@@ -792,6 +792,7 @@ pub fn check_proposal(path: &Path) -> Result<HarnessConfig, String> {
             &BTreeMap::new(),
             &[],
             scratch.join(".hooks"),
+            harness_core::claude_hooks::HookSet::default(),
         )?;
         let Some(mut runtime) = runtime else {
             return Ok(());

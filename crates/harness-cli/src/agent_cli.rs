@@ -371,7 +371,7 @@ impl AgentArgs {
             env.insert("ARH_ARCHIVE".to_string(), dir.display().to_string());
         }
         let read_deny = crate::config::secret_paths();
-        let (tools, executor) = if self.no_tools {
+        let (mut tools, mut executor) = if self.no_tools {
             (ToolRegistry::new(), ToolRouter::new())
         } else {
             let window = spec.profile(None).map_or(0, |p| p.context_window);
@@ -388,6 +388,24 @@ impl AgentArgs {
             harness.toolkit(root, &options, &env, std::slice::from_ref(&live))?
         };
         let mut system = harness.system_prompt(root);
+        // Skills (SKILL.md folders, the format other agents use): listed here, loaded on demand.
+        if !self.no_tools {
+            let skills =
+                harness_core::skills::discover(root, crate::config::user_home().as_deref());
+            let guided = harness.mode == harness_core::HarnessMode::Guided;
+            // About 3% of the window (4 chars a token), so a big skill library can't crowd
+            // out the work on a small model.
+            let window = spec.profile(None).map_or(32_000, |p| p.context_window);
+            let budget = (window * 4 * 3 / 100).clamp(2_000, 24_000);
+            if let Some(text) = harness_core::skills::prompt(&skills, guided, budget) {
+                system.push_str("\n\n");
+                system.push_str(&text);
+            }
+            if guided && !skills.is_empty() && tools.get("skill").is_none() {
+                tools.register(harness_core::skills::tool_spec());
+                executor = executor.route(["skill"], harness_core::skills::SkillTool { skills });
+            }
+        }
         if let Some(dir) = &archive
             && !self.no_tools
         {
@@ -422,6 +440,8 @@ impl AgentArgs {
             &env,
             std::slice::from_ref(&live),
             live.join("hooks"),
+            // Hooks people already wrote for Claude Code (and arh's own hooks.json).
+            harness_core::claude_hooks::HookSet::load(root, crate::config::user_home().as_deref()),
         )?;
         if let Some(text) = hooks.as_mut().and_then(|runtime| runtime.bootstrap()) {
             system.push_str("\n\n");

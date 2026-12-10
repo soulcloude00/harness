@@ -158,6 +158,18 @@ pub trait LoopHooks {
     fn verify(&mut self) -> Option<(bool, String)> {
         None
     }
+
+    /// Before a tool call runs: `Err(reason)` blocks it (the model sees the reason),
+    /// `Ok(Some(arguments))` replaces its arguments, `Ok(None)` lets it run as proposed.
+    fn before_tool(&mut self, _call: &ToolCall) -> Result<Option<serde_json::Value>, String> {
+        Ok(None)
+    }
+
+    /// When the user's message arrives: `Err(reason)` refuses it, `Ok(Some(text))` adds
+    /// context the model sees alongside it.
+    fn prompt(&mut self, _text: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 /// How many times a failed verification may send the model back to work in one run.
@@ -528,12 +540,36 @@ impl<'a> Agent<'a> {
                 workspace: None,
             });
         }
+        let hook = self
+            .hooks
+            .as_mut()
+            .map_or(Ok(None), |hooks| hooks.prompt(task));
+        if let Err(reason) = &hook {
+            session.record(EventKind::Error {
+                message: format!("a hook refused the message: {reason}"),
+            });
+            return self.finish(
+                session,
+                format!("Refused by a hook: {reason}"),
+                start_turn.saturating_sub(1),
+                EndReason::Error,
+                Usage::default(),
+            );
+        }
         session.record(EventKind::UserMessage {
             text: task.to_string(),
         });
         transcript.push(TranscriptItem::User {
             text: task.to_string(),
         });
+        if let Ok(Some(context)) = hook {
+            let text = format!("<hook_context>\n{context}\n</hook_context>");
+            session.record(EventKind::Nudge {
+                reason: "hook_context".into(),
+                text: text.clone(),
+            });
+            transcript.push(TranscriptItem::User { text });
+        }
         self.flush(&session);
 
         let mut usage = session.usage_totals();
@@ -1075,6 +1111,27 @@ impl<'a> Agent<'a> {
     }
 
     fn dispatch(&mut self, call: &ToolCall, session: &mut SessionLog, transcript: &mut Transcript) {
+        let edited;
+        let call = match self.hooks.as_mut().map(|hooks| hooks.before_tool(call)) {
+            Some(Err(reason)) => {
+                answer(
+                    call,
+                    false,
+                    format!("blocked by a hook: {reason}"),
+                    session,
+                    transcript,
+                );
+                return;
+            }
+            Some(Ok(Some(arguments))) => {
+                edited = ToolCall {
+                    arguments,
+                    ..call.clone()
+                };
+                &edited
+            }
+            _ => call,
+        };
         let permission = self.tools.decide(&call.name);
         let decision = match permission {
             Permission::Allow => ApprovalDecision::Approved,

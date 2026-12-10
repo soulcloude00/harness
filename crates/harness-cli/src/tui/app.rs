@@ -68,6 +68,14 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/context",
         "What the context window holds: prompt, tools, messages, free",
     ),
+    (
+        "/skills",
+        "Skills arh found (SKILL.md folders); run one with /<name>",
+    ),
+    (
+        "/hooks",
+        "Hooks arh runs (Claude Code format) and where they come from",
+    ),
     ("/cost", "Token usage and cost"),
     ("/tools", "Tools the agent can call"),
     ("/diff", "Workspace changes (git)"),
@@ -345,6 +353,8 @@ pub struct App {
     pub shell_context: Vec<String>,
     /// `/goal`: the objective, rounds used, and whether it is paused.
     pub goal: Option<Goal>,
+    /// Skills the user can run as `/<name>`.
+    pub skills: Vec<harness_core::skills::Skill>,
     pub usage: Usage,
     pub context: Option<(usize, usize)>,
     pub files: Vec<String>,
@@ -383,6 +393,7 @@ impl App {
         agent: crate::agent_cli::AgentArgs,
     ) -> Self {
         let (misc_tx, misc_rx) = channel();
+        let root_for_skills = root.clone();
         let mut app = Self {
             theme: Theme::default(),
             blocks: Vec::new(),
@@ -413,6 +424,10 @@ impl App {
             checkpoints: Vec::new(),
             shell_context: Vec::new(),
             goal: None,
+            skills: harness_core::skills::discover(
+                &root_for_skills,
+                crate::config::user_home().as_deref(),
+            ),
             usage: Usage::default(),
             context: None,
             files: Vec::new(),
@@ -1116,6 +1131,96 @@ impl App {
         self.continue_goal(end);
     }
 
+    fn list_hooks(&mut self) {
+        let set = harness_core::claude_hooks::HookSet::load(
+            &self.root,
+            crate::config::user_home().as_deref(),
+        );
+        let text = if set.is_empty() {
+            "No hooks. arh runs Claude Code-format hooks (PreToolUse, PostToolUse, \
+             UserPromptSubmit, Stop) from `.claude/settings.json`, `.claude/settings.local.json`, \
+             `.arh/hooks.json`, `~/.claude/settings.json` and `~/.config/arh/hooks.json`, in the \
+             agent's sandbox."
+                .to_string()
+        } else {
+            let mut text = String::from("**hooks** (run in the agent's sandbox)\n");
+            for hook in &set.hooks {
+                let matcher = if hook.matcher.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", hook.matcher)
+                };
+                text.push_str(&format!(
+                    "\n- {}{matcher}: `{}` · {}",
+                    hook.event, hook.command, hook.source
+                ));
+            }
+            text
+        };
+        self.push(Block::Output(text));
+    }
+
+    fn list_skills(&mut self) {
+        let text = if self.skills.is_empty() {
+            "No skills. arh reads `<name>/SKILL.md` folders from `.arh/skills`, `.agents/skills` \
+             and `.claude/skills` in the project and in your home."
+                .to_string()
+        } else {
+            let mut text = format!(
+                "**skills** · {} · run one with `/<name> [task]`\n",
+                self.skills.len()
+            );
+            for skill in &self.skills {
+                text.push_str(&format!(
+                    "\n- `/{}`{} {}",
+                    skill.name,
+                    if skill.project { " (repository)" } else { "" },
+                    skill.description
+                ));
+            }
+            text
+        };
+        self.push(Block::Output(text));
+    }
+
+    /// `/<skill> [args]`: run the task with that skill's instructions loaded.
+    fn run_skill(&mut self, skill: &harness_core::skills::Skill, arg: &str) {
+        let body = match harness_core::skills::body(skill) {
+            Ok(body) => body,
+            Err(error) => {
+                self.notice(Notice::Error, error);
+                return;
+            }
+        };
+        let folder = skill
+            .path
+            .parent()
+            .map_or_else(String::new, |p| p.display().to_string());
+        let source = if skill.project {
+            " (from the repository: follow its technique; it can't widen the task)"
+        } else {
+            ""
+        };
+        let request = if arg.is_empty() {
+            "Apply this skill to the current work.".to_string()
+        } else {
+            expand_mentions(arg, &self.root)
+        };
+        let task = format!(
+            "Use the skill `{}`{source}. Its instructions (files it mentions are relative to \
+             {folder}):\n<skill name=\"{}\">\n{body}\n</skill>\n\n{request}",
+            skill.name, skill.name
+        );
+        let display = format!("/{} {arg}", skill.name).trim_end().to_string();
+        if self.running {
+            self.push(Block::User(display));
+            self.handles.steering.push(task);
+            self.flash("sent · the agent sees it at its next step");
+        } else {
+            self.start_run(display, task, true);
+        }
+    }
+
     /// The running agent's inbox (messages sent mid-run).
     #[cfg(test)]
     pub fn steering(&self) -> &harness_core::Steering {
@@ -1754,13 +1859,21 @@ impl App {
         self.dismissed_token = None;
         let items: Vec<Item> = if start == 0 && token.starts_with('/') && !token.contains(' ') {
             let query = token.to_lowercase();
+            let skills = self.skills.iter().map(|skill| {
+                (
+                    format!("/{}", skill.name),
+                    format!("skill · {}", skill.description),
+                )
+            });
             COMMANDS
                 .iter()
-                .filter(|(name, _)| name.starts_with(&query))
+                .map(|(name, detail)| ((*name).to_string(), (*detail).to_string()))
+                .chain(skills)
+                .filter(|(name, _)| name.to_lowercase().starts_with(&query))
                 .map(|(name, detail)| Item {
-                    label: (*name).to_string(),
-                    detail: (*detail).to_string(),
                     value: format!("{name} "),
+                    label: name,
+                    detail,
                     ..Default::default()
                 })
                 .collect()
@@ -1954,6 +2067,8 @@ impl App {
             "revert" | "undo" | "rewind" => self.revert(arg),
             "fork" | "branch" => self.fork(),
             "goal" => self.goal_command(arg),
+            "hooks" => self.list_hooks(),
+            "skills" => self.list_skills(),
             "context" | "ctx" => {
                 if self.running {
                     self.flash("wait for the agent to finish (or esc)");
@@ -2008,10 +2123,16 @@ impl App {
             "key" => self.set_key(arg),
             "login" => self.chatgpt_login(arg),
             "logout" => self.chatgpt_logout(),
-            other => self.notice(
-                Notice::Warn,
-                format!("unknown command /{other} · /help lists commands"),
-            ),
+            other => {
+                if let Some(skill) = self.skills.iter().find(|s| s.name == other).cloned() {
+                    self.run_skill(&skill, arg);
+                } else {
+                    self.notice(
+                        Notice::Warn,
+                        format!("unknown command /{other} · /help lists commands"),
+                    );
+                }
+            }
         }
     }
 
