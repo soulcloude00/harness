@@ -692,7 +692,21 @@ echo "arh installed to $DIR/arh, using SubQ ({MODEL}) through $BASE."
 echo "Note: model requests go through that machine and are logged there ({logged})."
 case ":$PATH:" in
   *":$DIR:"*) echo "Run: arh" ;;
-  *) echo "Add it to your PATH:  export PATH=\"$DIR:\$PATH\"   then run: arh" ;;
+  *)
+    # Put ~/.local/bin on PATH for future terminals, in the shell's own startup file.
+    case "${{SHELL:-}}" in
+      */zsh) RC="$HOME/.zshrc" ;;
+      */bash) if [ "$(uname -s)" = Darwin ]; then RC="$HOME/.bash_profile"; else RC="$HOME/.bashrc"; fi ;;
+      *) RC="$HOME/.profile" ;;
+    esac
+    LINE='export PATH="$HOME/.local/bin:$PATH"'
+    if ! grep -qsF "$LINE" "$RC"; then
+      printf '\n# added by the arh installer\n%s\n' "$LINE" >> "$RC"
+      echo "Added $DIR to your PATH in $RC."
+    fi
+    echo "Open a new terminal and run: arh"
+    echo "(or right now: $DIR/arh)"
+    ;;
 esac
 "#
     )
@@ -706,6 +720,8 @@ mod tests {
     fn install_script_points_at_the_relay_and_never_carries_the_real_key() {
         let script = install_script("http://10.0.0.5:8765", "arh-share-abc", false);
         assert!(script.contains("are logged there"));
+        assert!(script.contains("added by the arh installer"));
+        assert!(script.contains("${SHELL:-}"));
         assert!(script.contains("--base-url \"$BASE/v1\""));
         assert!(script.contains("BASE=\"http://10.0.0.5:8765\""));
         assert!(script.contains("--api-key \"arh-share-abc\""));
