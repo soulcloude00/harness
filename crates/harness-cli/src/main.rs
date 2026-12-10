@@ -3,6 +3,7 @@
 mod agent_cli;
 mod config;
 mod evolve;
+mod share;
 mod swarm;
 mod tui;
 mod watch;
@@ -214,6 +215,13 @@ enum Commands {
         /// Remove the saved config.
         #[arg(long)]
         reset: bool,
+    },
+    #[command(hide = true)]
+    /// Share arh on this network: an install script, binaries, and a SubQ relay that keeps
+    /// your key on this machine.
+    Share {
+        #[command(flatten)]
+        share: share::ShareArgs,
     },
     #[command(hide = true)]
     /// Search this project's memory (saved sessions), or read one archived turn with --id.
@@ -434,6 +442,7 @@ fn real_main() -> Result<(), String> {
             verbose,
         } => agent_cli::replay(&session, profile.as_deref(), verbose),
         Commands::Tools { agent } => agent_cli::list_tools(&agent),
+        Commands::Share { share } => share::share(&share),
         Commands::Recall {
             query,
             id,

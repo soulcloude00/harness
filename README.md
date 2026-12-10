@@ -71,6 +71,25 @@ Settings and the active harness per model live in `~/.config/arh/config.json`. A
 - `arh -p` sub-calls made from inside the sandbox get a key only if you turn on `/settings` → *Share key with sub-calls*. Otherwise sub-calls are simply not offered for endpoints that need a key.
 - Linux currently uses the process backend, which provides timeouts, a clean environment, and cwd containment but no OS-level read/write confinement, so run agents in a container there.
 
+## Share with someone on your network
+
+```bash
+arh share        # prints a one-line install command; Ctrl+C stops sharing
+```
+
+Anyone on the same network pastes the printed line into a terminal:
+
+```bash
+curl -fsSL http://<your-ip>:8765/install.sh | sh
+```
+
+It installs arh (macOS arm64/x64, Linux x64/arm64; Windows through WSL) and points it at SubQ
+through your machine. Your API key never leaves your machine: friends get a share token that only
+works against your relay, which forwards just chat, responses, and model listing, at most 6
+requests at a time (SubQ allows 10 per key). Their usage counts against your SubQ account.
+`arh share --rotate` issues a new token and cuts off earlier installs. Builds for other
+platforms go in `~/.local/share/arh/share/` as `arh-<os>-<arch>`.
+
 ## Background swarms
 
 `/swarm build a calculator package with tests` (or the agent's own `swarm` tool, which it uses

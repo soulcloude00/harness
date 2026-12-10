@@ -1424,8 +1424,10 @@ dependencies = [
 name = "harness-cli"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "clap",
  "crossterm",
+ "getrandom",
  "harness-core",
  "harness-tui",
  "ratatui",
