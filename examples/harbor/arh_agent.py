@@ -13,6 +13,7 @@ flow). The run's session log becomes an ATIF trajectory (`trajectory.json`).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shlex
@@ -45,6 +46,9 @@ _REMOTE_BINARY = "/usr/local/bin/arh"
 _EVENTS = "arh.jsonl"
 _STDERR = "arh.stderr.txt"
 _TRAJECTORY = "trajectory.json"
+_DONE = "arh.exit"
+_POLL_SECONDS = 20
+_MAX_POLL_FAILURES = 30
 
 
 def _iso(seconds: Any) -> str | None:
@@ -131,19 +135,47 @@ class ArhAgent(BaseInstalledAgent):
         logs = self.environment_logs_dir
         events = shlex.quote(str(logs / _EVENTS))
         stderr = shlex.quote(str(logs / _STDERR))
+        done = shlex.quote(str(logs / _DONE))
+        # Start arh detached and poll for it. A trial can run for hours; one exec stream held
+        # open that long dies with the provider's connection (Modal drops long gRPC streams),
+        # which kills the trial. Polling makes a dropped connection cost one poll, not the run.
+        script = (
+            "#!/bin/sh\n"
+            f"{_REMOTE_BINARY} -p --json --approve auto {endpoint} "
+            f'--harness {shlex.quote(harness)} "$task" </dev/null > {events} 2> {stderr}\n'
+            f"echo $? > {done}\n"
+        )
         await self.exec_as_agent(
             environment,
             command=(
-                f"mkdir -p {shlex.quote(str(logs))}; "
-                f'task="${var}"; unset {var}; '
-                f"{_REMOTE_BINARY} -p --json --approve auto {endpoint} "
-                f'--harness {shlex.quote(harness)} "$task" </dev/null '
-                f"> {events} 2> {stderr}; "
-                # A failed run is graded like any other; the log says why.
-                "exit 0"
+                f"mkdir -p {shlex.quote(str(logs))}; rm -f {done}; "
+                f'task="${var}"; unset {var}; export task; '
+                f"cat > /tmp/arh-run.sh <<'ARH_SCRIPT_END'\n{script}ARH_SCRIPT_END\n"
+                # Own session, so the launcher survives this exec's teardown.
+                "if command -v setsid >/dev/null 2>&1; then "
+                "nohup setsid sh /tmp/arh-run.sh >/dev/null 2>&1 & "
+                "else nohup sh /tmp/arh-run.sh >/dev/null 2>&1 & fi"
             ),
             env=env,
         )
+        failures = 0
+        while True:
+            await asyncio.sleep(_POLL_SECONDS)
+            try:
+                result = await self.exec_as_agent(
+                    environment,
+                    command=f"if [ -f {done} ]; then echo done; else echo running; fi",
+                    timeout_sec=60,
+                )
+                failures = 0
+            except Exception as error:  # a dropped connection: try again next poll
+                failures += 1
+                self.logger.debug(f"arh poll failed ({failures}): {error}")
+                if failures >= _MAX_POLL_FAILURES:
+                    raise
+                continue
+            if "done" in (getattr(result, "stdout", "") or ""):
+                return
 
     # ── trajectory ───────────────────────────────────────────────────
 
