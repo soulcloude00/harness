@@ -81,6 +81,10 @@ struct Cli {
     /// the best result (a verify hook decides, else a model judge). Costs N times as much.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=8))]
     attempts: u64,
+    /// With --attempts: what is restored between attempts. `system` tracks everything but
+    /// system folders, for throwaway containers whose tasks write outside the workspace.
+    #[arg(long, value_enum, default_value = "workspace")]
+    attempts_scope: attempts::Scope,
 }
 
 #[derive(Subcommand)]
@@ -330,6 +334,7 @@ fn real_main() -> Result<(), String> {
                 cli.json,
                 cli.verbose,
                 cli.attempts as usize,
+                cli.attempts_scope,
             )?;
             if !completed {
                 std::process::exit(2);

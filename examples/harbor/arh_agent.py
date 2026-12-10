@@ -131,7 +131,9 @@ class ArhAgent(BaseInstalledAgent):
         endpoint = self._endpoint_args(env)
         harness = os.environ.get("ARH_HARNESS", "flow")
         attempts = int(os.environ.get("ARH_ATTEMPTS", "1"))
-        extra = f" --attempts {attempts}" if attempts > 1 else ""
+        # Tasks write answers outside any one folder (/results, /app); the container is
+        # throwaway, so best-of-N tracks the whole machine except system folders.
+        extra = f" --attempts {attempts} --attempts-scope system" if attempts > 1 else ""
         var = f"ARH_TASK_{uuid.uuid4().hex.upper()}"
         env[var] = instruction
         logs = self.environment_logs_dir
