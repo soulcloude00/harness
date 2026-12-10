@@ -222,8 +222,31 @@ impl TerminalGuard {
         }
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            restore(mouse, enhanced);
-            previous(info);
+            let thread = std::thread::current();
+            let main = thread.name() == Some("main");
+            let crash = crate::config::data_dir().join("crash.log");
+            let _ = std::fs::create_dir_all(crate::config::data_dir());
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&crash)
+            {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    file,
+                    "[{}] arh {} panicked in thread {}: {info}",
+                    harness_core::unix_now(),
+                    env!("CARGO_PKG_VERSION"),
+                    thread.name().unwrap_or("unnamed")
+                );
+            }
+            // A background thread's panic must not tear down the screen: the UI keeps
+            // running, and the failure surfaces through that thread's channel.
+            if main {
+                restore(mouse, enhanced);
+                previous(info);
+                eprintln!("(also saved to {})", crash.display());
+            }
         }));
         Ok(Self { mouse, enhanced })
     }

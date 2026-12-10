@@ -198,18 +198,20 @@ fn percent_encode(value: &str) -> String {
 }
 
 fn percent_decode(value: &str) -> String {
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => match u8::from_str_radix(&value[i + 1..i + 3], 16) {
-                Ok(byte) => {
-                    out.push(byte);
+            // Byte-wise, so a '%' before multi-byte text cannot split a character.
+            b'%' if i + 2 < bytes.len() => match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                (Some(high), Some(low)) => {
+                    out.push(high * 16 + low);
                     i += 2;
                 }
-                Err(_) => out.push(b'%'),
+                _ => out.push(b'%'),
             },
             byte => out.push(byte),
         }
@@ -761,6 +763,10 @@ mod tests {
             parse_callback("GET /auth/callback?error=access_denied&state=s1 HTTP/1.1").unwrap();
         assert_eq!(denied.error.as_deref(), Some("access_denied"));
         assert!(parse_callback("GET /favicon.ico HTTP/1.1").is_err());
+        // Never panics on odd escapes, multi-byte text, or a trailing '%'.
+        let odd =
+            parse_callback("GET /auth/callback?code=%E2%9C%93%zz%é%&state=%2 HTTP/1.1").unwrap();
+        assert_eq!(odd.code.as_deref(), Some("✓%zz%é%"));
     }
 
     #[test]

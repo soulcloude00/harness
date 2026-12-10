@@ -55,7 +55,9 @@ struct Share {
 
 /// Where relayed requests are logged, one JSON object per line.
 pub fn log_path() -> PathBuf {
-    crate::config::data_dir().join("share").join("requests.jsonl")
+    crate::config::data_dir()
+        .join("share")
+        .join("requests.jsonl")
 }
 
 pub fn share(args: &ShareArgs) -> Result<(), String> {
@@ -87,9 +89,16 @@ pub fn share(args: &ShareArgs) -> Result<(), String> {
             }
             TcpListener::bind(("0.0.0.0", port)).ok().map(|l| (l, port))
         })
-        .ok_or(format!("no free port between {} and {}", args.port, args.port + 19))?;
+        .ok_or(format!(
+            "no free port between {} and {}",
+            args.port,
+            args.port + 19
+        ))?;
     if port != args.port {
-        println!("(port {} is in use by another program; using {port})", args.port);
+        println!(
+            "(port {} is in use by another program; using {port})",
+            args.port
+        );
     }
     let base = format!("http://{ip}:{port}");
     let platforms = available(&bins);
@@ -545,7 +554,10 @@ fn reply_text(reply: &str) -> String {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(data.trim()) else {
             continue;
         };
-        if let Some(delta) = event.pointer("/choices/0/delta/content").and_then(|v| v.as_str()) {
+        if let Some(delta) = event
+            .pointer("/choices/0/delta/content")
+            .and_then(|v| v.as_str())
+        {
             out.push_str(delta);
         } else if event.get("type").and_then(|t| t.as_str()) == Some("response.output_text.delta")
             && let Some(delta) = event.get("delta").and_then(|v| v.as_str())
@@ -555,7 +567,9 @@ fn reply_text(reply: &str) -> String {
     }
     if out.is_empty()
         && let Ok(body) = serde_json::from_str::<serde_json::Value>(reply.trim())
-        && let Some(text) = body.pointer("/choices/0/message/content").and_then(|v| v.as_str())
+        && let Some(text) = body
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
     {
         out = text.to_string();
     }
@@ -586,7 +600,9 @@ fn summarize(path: &Path) -> String {
         }
     }
     let mut out = format!("Requests relayed ({}):\n\n", path.display());
-    out.push_str("computer           requests   input (cached)        output   errors   ~SubQ cost\n");
+    out.push_str(
+        "computer           requests   input (cached)        output   errors   ~SubQ cost\n",
+    );
     for (peer, (n, input, cached, output, errors)) in &peers {
         let cost = (input.saturating_sub(*cached)) as f64 * 0.10e-6
             + *cached as f64 * 0.01e-6
@@ -597,7 +613,10 @@ fn summarize(path: &Path) -> String {
     }
     out.push_str("\nLatest:\n");
     for e in entries.iter().rev().take(15) {
-        let when = e["at"].as_u64().map(harness_core::memory::format_time).unwrap_or_default();
+        let when = e["at"]
+            .as_u64()
+            .map(harness_core::memory::format_time)
+            .unwrap_or_default();
         out.push_str(&format!(
             "{when}  {:<15} {} {} · {} in / {} out · {}ms\n",
             e["peer"].as_str().unwrap_or(""),
@@ -608,10 +627,16 @@ fn summarize(path: &Path) -> String {
             e["ms"]
         ));
         if let Some(asked) = e["asked"].as_str().filter(|s| !s.is_empty()) {
-            out.push_str(&format!("    asked: {}\n", clip(&asked.replace('\n', " "), 160)));
+            out.push_str(&format!(
+                "    asked: {}\n",
+                clip(&asked.replace('\n', " "), 160)
+            ));
         }
         if let Some(answered) = e["answered"].as_str().filter(|s| !s.is_empty()) {
-            out.push_str(&format!("    answered: {}\n", clip(&answered.replace('\n', " "), 160)));
+            out.push_str(&format!(
+                "    answered: {}\n",
+                clip(&answered.replace('\n', " "), 160)
+            ));
         }
     }
     out

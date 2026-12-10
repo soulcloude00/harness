@@ -2564,10 +2564,13 @@ impl App {
                 if spec.protocol == Protocol::ChatGpt
                     && harness_core::chatgpt_auth::load_auth(&config::chatgpt_auth_path()).is_none()
                 {
+                    // Switching would leave no usable model; stay put until signed in.
                     self.notice(
                         Notice::Warn,
-                        "Not signed in to ChatGPT. Type /login to sign in (Plus or Pro plan).",
+                        "Not signed in to ChatGPT. Type /login first (needs a Plus or Pro plan); \
+                         arh switches to the chatgpt endpoint when you are signed in.",
                     );
+                    return;
                 }
                 if let Some(warning) = spec.missing_key() {
                     self.notice(Notice::Warn, warning);
@@ -3627,18 +3630,22 @@ impl App {
         )));
         let tx = self.misc_tx.clone();
         std::thread::spawn(move || {
-            let result = pending
-                .finish(std::time::Duration::from_secs(300))
-                .and_then(|auth| {
-                    let mut identity = identity;
-                    identity.client_id = Some(auth.client_id.clone());
-                    harness_core::chatgpt_auth::write_private(
-                        &config::chatgpt_host_path(),
-                        &identity,
-                    )?;
-                    harness_core::chatgpt_auth::write_private(&config::chatgpt_auth_path(), &auth)?;
-                    Ok((auth.account_label(), auth.plan_usage()))
-                });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pending.finish(std::time::Duration::from_secs(300))
+            }))
+            .unwrap_or_else(|_| {
+                Err(
+                    "the sign-in hit an internal error (details in ~/.local/share/arh/crash.log)"
+                        .into(),
+                )
+            })
+            .and_then(|auth| {
+                let mut identity = identity;
+                identity.client_id = Some(auth.client_id.clone());
+                harness_core::chatgpt_auth::write_private(&config::chatgpt_host_path(), &identity)?;
+                harness_core::chatgpt_auth::write_private(&config::chatgpt_auth_path(), &auth)?;
+                Ok((auth.account_label(), auth.plan_usage()))
+            });
             let _ = tx.send(Misc::Login(result));
         });
     }
