@@ -49,6 +49,7 @@ _TRAJECTORY = "trajectory.json"
 _DONE = "arh.exit"
 _POLL_SECONDS = 20
 _MAX_POLL_FAILURES = 30
+_SAVE_EVERY_POLLS = 5
 
 
 def _iso(seconds: Any) -> str | None:
@@ -164,8 +165,17 @@ class ArhAgent(BaseInstalledAgent):
             env=env,
         )
         failures = 0
+        polls = 0
         while True:
             await asyncio.sleep(_POLL_SECONDS)
+            polls += 1
+            # Keep a recent copy of the logs: a container killed for memory takes them with it.
+            if polls % _SAVE_EVERY_POLLS == 0:
+                for name in (_EVENTS, _STDERR):
+                    try:
+                        await environment.download_file(str(logs / name), self.logs_dir / name)
+                    except Exception as error:
+                        self.logger.debug(f"could not save {name} mid-run: {error}")
             try:
                 result = await self.exec_as_agent(
                     environment,

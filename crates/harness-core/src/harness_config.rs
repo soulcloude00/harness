@@ -1031,6 +1031,57 @@ fn flow_prompt(self_managed: bool, quiet_secs: u64) -> String {
 }
 
 /// Facts about the workspace and toolchain, gathered once without spawning a shell.
+/// CPUs and memory, with the container's limit when there is one: a job sized for the host's
+/// memory gets the whole container killed (and the run with it).
+fn resources_line() -> Option<String> {
+    let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
+    let (bytes, limited) = memory_limit()?;
+    let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    Some(if limited {
+        format!(
+            "Resources: {cpus} CPUs, {gb:.1} GB memory (container limit: going over kills \
+             everything here, including this session; size jobs to fit)"
+        )
+    } else {
+        format!("Resources: {cpus} CPUs, {gb:.1} GB memory")
+    })
+}
+
+/// (bytes, whether it is a cgroup limit rather than the machine's total).
+fn memory_limit() -> Option<(u64, bool)> {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    let total = read("/proc/meminfo").and_then(|text| {
+        text.lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .map(|kb| kb * 1024)
+    });
+    let cgroup = read("/sys/fs/cgroup/memory.max")
+        .or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        // "No limit" in cgroup v1 is a huge sentinel.
+        .filter(|limit| *limit < (1 << 60) && total.is_none_or(|t| *limit < t));
+    if let Some(limit) = cgroup {
+        return Some((limit, true));
+    }
+    if let Some(total) = total {
+        return Some((total, false));
+    }
+    // macOS.
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    let bytes = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some((bytes, false))
+}
+
 pub fn environment_snapshot(root: &Path) -> String {
     let mut lines = vec![format!(
         "Environment (collected at start): {} {}, workspace {}",
@@ -1060,6 +1111,9 @@ pub fn environment_snapshot(root: &Path) -> String {
             String::new()
         };
         lines.push(format!("Top level: {}{more}", names.join(" ")));
+    }
+    if let Some(line) = resources_line() {
+        lines.push(line);
     }
     let manifests: &[(&str, &str)] = &[
         ("Cargo.toml", "Rust (cargo)"),
@@ -1737,6 +1791,14 @@ mod tests {
             .execute(&bash("echo a; sleep 5", json!({"timeout_s": 1})))
             .unwrap();
         assert_eq!(out, "a\n[timed out after 1s]");
+    }
+
+    #[test]
+    fn snapshot_reports_cpus_and_memory() {
+        let line = resources_line().expect("memory is readable on supported platforms");
+        assert!(line.starts_with("Resources: "), "{line}");
+        assert!(line.contains(" GB memory"), "{line}");
+        assert!(environment_snapshot(&temp_root()).contains("Resources: "));
     }
 
     #[test]

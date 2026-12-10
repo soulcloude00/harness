@@ -5,6 +5,7 @@ mod attempts;
 mod checkpoint;
 mod config;
 mod evolve;
+mod orchestrate;
 mod share;
 mod swarm;
 mod tui;
@@ -85,6 +86,11 @@ struct Cli {
     /// system folders, for throwaway containers whose tasks write outside the workspace.
     #[arg(long, value_enum, default_value = "workspace")]
     attempts_scope: attempts::Scope,
+    /// With --print: run as an orchestrator that spawns sub-agents, answers their questions
+    /// and approvals, and asks upward only when it must. With --json, stdin carries answers
+    /// and messages (see `orchestrate.rs` for the line protocol).
+    #[arg(long)]
+    orchestrate: bool,
 }
 
 #[derive(Subcommand)]
@@ -317,6 +323,22 @@ fn real_main() -> Result<(), String> {
     let cli = Cli::parse();
     config::migrate();
     let Some(command) = cli.command else {
+        if cli.print && cli.orchestrate {
+            let prompt = cli.prompt.unwrap_or_default();
+            let approve = cli.approve.unwrap_or(ApprovalMode::Ask);
+            let completed = orchestrate::run(
+                &cli.endpoint,
+                &cli.agent,
+                &prompt,
+                approve,
+                cli.json,
+                cli.verbose,
+            )?;
+            if !completed {
+                std::process::exit(2);
+            }
+            return Ok(());
+        }
         if cli.print && cli.map {
             if !agent_cli::map(cli.jobs, cli.json)? {
                 std::process::exit(2);

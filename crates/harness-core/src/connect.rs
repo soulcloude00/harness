@@ -233,11 +233,37 @@ impl DemoClient {
             })
             .collect();
         let offered = |name: &str| request.tools.iter().any(|tool| tool.name == name);
-        let steps: [(&str, serde_json::Value); 3] = [
+        let mut steps: Vec<(&str, serde_json::Value)> = vec![
             ("list_dir", json!({"path": "."})),
             ("glob", json!({"pattern": "*.md"})),
             ("shell", json!({"command": "uname -a && date"})),
         ];
+        // As an orchestrator (`arh -p --orchestrate`): hand the task to one sub-agent and
+        // collect its report, asking the main agent first when the task says "ask first".
+        let asked = request
+            .transcript
+            .items
+            .iter()
+            .find_map(|item| match item {
+                TranscriptItem::User { text } => Some(text.trim().to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| request.task.trim().to_string());
+        if offered("spawn_agent") {
+            steps = vec![
+                ("spawn_agent", json!({"task": asked, "name": "worker"})),
+                ("wait", json!({"timeout_secs": 120})),
+            ];
+            if asked.to_ascii_lowercase().contains("ask first") {
+                steps.insert(
+                    0,
+                    (
+                        "ask_main",
+                        json!({"question": "Go ahead with this task?", "options": ["yes", "no"]}),
+                    ),
+                );
+            }
+        }
         let available: Vec<&(&str, serde_json::Value)> =
             steps.iter().filter(|(name, _)| offered(name)).collect();
         let input_tokens = estimate_tokens(&request.prompt()) as u64;
