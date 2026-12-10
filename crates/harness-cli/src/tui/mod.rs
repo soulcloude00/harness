@@ -337,6 +337,31 @@ mod tests {
     }
 
     #[test]
+    fn command_menu_scrolls_to_keep_the_selection_visible() {
+        let (mut app, _tx) = app();
+        let items: Vec<super::app::Item> = super::app::COMMANDS
+            .iter()
+            .map(|(name, detail)| super::app::Item {
+                label: (*name).to_string(),
+                detail: (*detail).to_string(),
+                ..Default::default()
+            })
+            .collect();
+        let last = items.len() - 1;
+        app.completion = Some(super::app::Completion { items, selected: 0 });
+        let text = screen(&mut app);
+        assert!(text.contains("› /help"), "{text}");
+        assert!(text.contains("more"), "{text}");
+        // The last command is reachable and drawn when selected.
+        app.completion.as_mut().unwrap().selected = last;
+        let text = screen(&mut app);
+        let name = super::app::COMMANDS[last].0;
+        assert!(text.contains(&format!("› {name}")), "{text}");
+        assert!(!text.contains("› /help"), "{text}");
+        assert!(text.contains("↑"), "{text}");
+    }
+
+    #[test]
     fn renders_welcome_transcript_tool_cards_and_approvals() {
         let (mut app, tx) = app();
         let text = screen(&mut app);

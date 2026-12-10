@@ -89,7 +89,19 @@ pub fn draw(frame: &mut Frame, app: &mut App, now_ms: u128) {
     } else if let Some(completion) = app.completion.clone()
         && app.approvals.is_empty()
     {
-        let rows = completion.items.len().min(8) as u16;
+        // As many rows as fit above the input (up to 8), scrolled to keep the selection visible.
+        let room = input_area
+            .y
+            .saturating_sub(transcript_area.y)
+            .saturating_sub(2) as usize;
+        let rows = completion.items.len().min(8).min(room.max(1));
+        let first = completion
+            .selected
+            .saturating_sub(rows.saturating_sub(1))
+            .min(completion.items.len().saturating_sub(rows));
+        let above = first;
+        let below = completion.items.len().saturating_sub(first + rows);
+        let rows = rows as u16;
         let width = transcript_area.width.min(72);
         let rect = Rect {
             x: transcript_area.x + 1,
@@ -98,17 +110,36 @@ pub fn draw(frame: &mut Frame, app: &mut App, now_ms: u128) {
             height: rows + 2,
         };
         frame.render_widget(Clear, rect);
-        let block = Frame_::default()
+        let mut block = Frame_::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(t.border));
+        if above > 0 {
+            block = block.title_top(
+                Line::from(Span::styled(
+                    format!(" ↑ {above} more "),
+                    Style::default().fg(t.dim),
+                ))
+                .right_aligned(),
+            );
+        }
+        if below > 0 {
+            block = block.title_bottom(
+                Line::from(Span::styled(
+                    format!(" ↓ {below} more "),
+                    Style::default().fg(t.dim),
+                ))
+                .right_aligned(),
+            );
+        }
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
         let lines: Vec<Line> = completion
             .items
             .iter()
-            .take(8)
             .enumerate()
+            .skip(first)
+            .take(rows as usize)
             .map(|(index, item)| {
                 let selected = index == completion.selected;
                 let style = if selected {
