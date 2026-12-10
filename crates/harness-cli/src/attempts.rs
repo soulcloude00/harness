@@ -136,6 +136,21 @@ impl Tracked {
         Ok(Self { roots, ..this })
     }
 
+    /// Never track this run's own output (`arh -p > events.jsonl`): restoring it would rewind
+    /// the log mid-run. Plus any paths the caller excludes.
+    fn skipping(mut self, extra: &[PathBuf]) -> Self {
+        #[cfg(target_os = "linux")]
+        for fd in ["/proc/self/fd/1", "/proc/self/fd/2"] {
+            if let Ok(target) = fs::read_link(fd)
+                && target.is_absolute()
+            {
+                self.skip_paths.push(target);
+            }
+        }
+        self.skip_paths.extend(extra.iter().cloned());
+        self
+    }
+
     fn size(&self) -> u64 {
         self.roots
             .iter()
@@ -196,6 +211,7 @@ pub fn best_of(
     verbose: bool,
     attempts: usize,
     scope: Scope,
+    skip: &[PathBuf],
 ) -> Result<bool, String> {
     use std::io::{IsTerminal, Read};
     let root = agent.workspace()?;
@@ -205,7 +221,8 @@ pub fn best_of(
     let tracked = match scope {
         Scope::Workspace => Tracked::workspace(&root)?,
         Scope::System => Tracked::system()?,
-    };
+    }
+    .skipping(skip);
     let size = tracked.size();
     if size > MAX_TRACKED_BYTES {
         return Err(format!(
@@ -590,6 +607,20 @@ mod tests {
         );
         // Caches are not the task's files: left as they are.
         assert!(live.join(".cache/pip/other").exists());
+        // Skipped paths (this run's own log) are never rewound.
+        let log = live.join("events.jsonl");
+        fs::write(&log, "line 1\n").unwrap();
+        let tracked = Tracked {
+            roots: vec![live.clone()],
+            skip_paths: Vec::new(),
+            skip_names: CACHE_NAMES,
+        }
+        .skipping(std::slice::from_ref(&log));
+        let start = base.join("start");
+        tracked.save(&start).unwrap();
+        fs::write(&log, "line 1\nline 2\n").unwrap();
+        tracked.restore(&start).unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "line 1\nline 2\n");
         // And the winning attempt can be put back.
         tracked.restore(&after).unwrap();
         assert_eq!(

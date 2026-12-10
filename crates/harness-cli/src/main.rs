@@ -86,6 +86,10 @@ struct Cli {
     /// system folders, for throwaway containers whose tasks write outside the workspace.
     #[arg(long, value_enum, default_value = "workspace")]
     attempts_scope: attempts::Scope,
+    /// With --attempts: a path never restored between attempts (repeatable), e.g. a folder
+    /// where logs are being written.
+    #[arg(long, value_name = "PATH")]
+    attempts_skip: Vec<PathBuf>,
     /// With --print: run as an orchestrator that spawns sub-agents, answers their questions
     /// and approvals, and asks upward only when it must. With --json, stdin carries answers
     /// and messages (see `orchestrate.rs` for the line protocol).
@@ -357,6 +361,7 @@ fn real_main() -> Result<(), String> {
                 cli.verbose,
                 cli.attempts as usize,
                 cli.attempts_scope,
+                &cli.attempts_skip,
             )?;
             if !completed {
                 std::process::exit(2);

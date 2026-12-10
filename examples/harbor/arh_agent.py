@@ -134,10 +134,16 @@ class ArhAgent(BaseInstalledAgent):
         attempts = int(os.environ.get("ARH_ATTEMPTS", "1"))
         # Tasks write answers outside any one folder (/results, /app); the container is
         # throwaway, so best-of-N tracks the whole machine except system folders.
-        extra = f" --attempts {attempts} --attempts-scope system" if attempts > 1 else ""
         var = f"ARH_TASK_{uuid.uuid4().hex.upper()}"
         env[var] = instruction
         logs = self.environment_logs_dir
+        # The logs folder is being written throughout; restoring it would rewind the logs.
+        extra = (
+            f" --attempts {attempts} --attempts-scope system "
+            f"--attempts-skip {shlex.quote(str(logs))}"
+            if attempts > 1
+            else ""
+        )
         events = shlex.quote(str(logs / _EVENTS))
         stderr = shlex.quote(str(logs / _STDERR))
         done = shlex.quote(str(logs / _DONE))
