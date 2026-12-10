@@ -34,9 +34,17 @@ pub struct ShareArgs {
     /// Issue a new share token, cutting off everyone using the old one.
     #[arg(long)]
     pub rotate: bool,
+    /// Also log what was asked and answered (friends are told requests are logged).
+    #[arg(long)]
+    pub log_prompts: bool,
+    /// Print a usage summary from the log and exit.
+    #[arg(long)]
+    pub logs: bool,
 }
 
 struct Share {
+    log: PathBuf,
+    log_prompts: bool,
     key: String,
     token: String,
     base: String,
@@ -45,7 +53,16 @@ struct Share {
     max_parallel: usize,
 }
 
+/// Where relayed requests are logged, one JSON object per line.
+pub fn log_path() -> PathBuf {
+    crate::config::data_dir().join("share").join("requests.jsonl")
+}
+
 pub fn share(args: &ShareArgs) -> Result<(), String> {
+    if args.logs {
+        print!("{}", summarize(&log_path()));
+        return Ok(());
+    }
     let key = crate::config::load()
         .key_for("subq")
         .or_else(|| std::env::var("SUBQ_API_KEY").ok())
@@ -53,14 +70,28 @@ pub fn share(args: &ShareArgs) -> Result<(), String> {
         .ok_or("no SubQ key: run arh, then /endpoint subq and /key <your key>")?;
     let token = share_token(args.rotate)?;
     let ip = lan_ip().ok_or("could not find this machine's network address")?;
-    let base = format!("http://{ip}:{}", args.port);
     let bins = crate::config::data_dir().join("share");
     std::fs::create_dir_all(&bins).map_err(|e| e.to_string())?;
     // This machine's own build is always offered.
     let own = std::env::current_exe().map_err(|e| e.to_string())?;
     let _ = std::fs::copy(&own, bins.join(own_platform()));
-    let listener = TcpListener::bind(("0.0.0.0", args.port))
-        .map_err(|e| format!("listen on port {}: {e}", args.port))?;
+    // Another program may own the port (on any interface); take the next free one.
+    let (listener, port) = (args.port..args.port.saturating_add(20))
+        .find_map(|port| {
+            let local = std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(200),
+            );
+            if local.is_ok() {
+                return None;
+            }
+            TcpListener::bind(("0.0.0.0", port)).ok().map(|l| (l, port))
+        })
+        .ok_or(format!("no free port between {} and {}", args.port, args.port + 19))?;
+    if port != args.port {
+        println!("(port {} is in use by another program; using {port})", args.port);
+    }
+    let base = format!("http://{ip}:{port}");
     let platforms = available(&bins);
     println!(
         "arh share is running. On another computer on this network, run:\n\n    \
@@ -69,6 +100,7 @@ pub fn share(args: &ShareArgs) -> Result<(), String> {
          SubQ requests are relayed with your key (it never leaves this machine); at most {} at \
          once. Friends' usage counts against your SubQ account.\n\
          Ctrl+C stops sharing. `arh share --rotate` issues a new token and cuts off old installs.\n\
+         Requests are logged to {} ({}); `arh share --logs` summarizes them.\n\
          Builds for other platforms go in {} (arh-darwin-arm64, arh-darwin-x64, arh-linux-x64, \
          arh-linux-arm64).",
         if platforms.is_empty() {
@@ -77,9 +109,17 @@ pub fn share(args: &ShareArgs) -> Result<(), String> {
             platforms.join(", ")
         },
         args.max_parallel,
+        log_path().display(),
+        if args.log_prompts {
+            "including prompts and replies"
+        } else {
+            "usage only; --log-prompts adds prompts and replies"
+        },
         bins.display()
     );
     let share = Arc::new(Share {
+        log: log_path(),
+        log_prompts: args.log_prompts,
         key,
         token,
         base,
@@ -225,7 +265,7 @@ fn handle(share: &Share, mut stream: TcpStream, peer: &str) -> Result<(), String
         }
         ("GET", "/install.sh") => {
             println!("{peer}: install script");
-            let script = install_script(&share.base, &share.token);
+            let script = install_script(&share.base, &share.token, share.log_prompts);
             respond(
                 &mut stream,
                 "200 OK",
@@ -287,7 +327,13 @@ fn relay_request(
     peer: &str,
 ) -> Result<(), String> {
     let _slot = Slot::take(share, Duration::from_secs(120)).ok_or("relay busy")?;
-    println!("{peer}: {method} /v1/{rest}");
+    let started = std::time::Instant::now();
+    let request_json: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let model = request_json
+        .get("model")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_string();
     let body_file = std::env::temp_dir().join(format!(
         "arh-share-{}-{}.json",
         std::process::id(),
@@ -370,10 +416,15 @@ fn relay_request(
              Connection: close\r\n\r\n"
         );
         let mut buffer = [0u8; 16 * 1024];
+        // Keep the reply (capped) to read usage and, with --log-prompts, the answer text.
+        let mut seen: Vec<u8> = Vec::new();
         loop {
             let n = reader.read(&mut buffer).map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
+            }
+            if seen.len() < 4 * 1024 * 1024 {
+                seen.extend_from_slice(&buffer[..n]);
             }
             if stream.write_all(&buffer[..n]).is_err() {
                 let _ = child.kill();
@@ -381,11 +432,189 @@ fn relay_request(
             }
             let _ = stream.flush();
         }
+        let reply = String::from_utf8_lossy(&seen);
+        let usage = usage_from(&reply);
+        let mut entry = serde_json::json!({
+            "at": harness_core::unix_now(),
+            "peer": peer,
+            "endpoint": format!("{method} /v1/{rest}"),
+            "model": model,
+            "status": status,
+            "ms": started.elapsed().as_millis() as u64,
+            "input_tokens": usage.0,
+            "cached_tokens": usage.1,
+            "output_tokens": usage.2,
+        });
+        if share.log_prompts && method == "POST" {
+            entry["asked"] = serde_json::Value::String(last_user_text(&request_json));
+            entry["answered"] = serde_json::Value::String(reply_text(&reply));
+        }
+        println!(
+            "{peer}: {} {model} {status} · {} in ({} cached) / {} out · {:.1}s",
+            entry["endpoint"].as_str().unwrap_or(""),
+            usage.0,
+            usage.1,
+            usage.2,
+            started.elapsed().as_secs_f64()
+        );
+        append_log(&share.log, &entry);
         Ok(())
     };
     let _ = child.wait();
     let _ = std::fs::remove_file(&body_file);
     result
+}
+
+fn append_log(path: &Path, entry: &serde_json::Value) {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(path) {
+        let _ = writeln!(file, "{entry}");
+    }
+}
+
+/// The first number after `"key":` in `text`, searching from the end (usage comes last).
+fn number_after(text: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\":");
+    let at = text.rfind(&needle)? + needle.len();
+    let digits: String = text[at..]
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// (input, cached, output) tokens from a chat-completions or responses reply (streamed or not).
+fn usage_from(reply: &str) -> (u64, u64, u64) {
+    let input = number_after(reply, "prompt_tokens")
+        .or_else(|| number_after(reply, "input_tokens"))
+        .unwrap_or(0);
+    let cached = number_after(reply, "cached_tokens").unwrap_or(0);
+    let output = number_after(reply, "completion_tokens")
+        .or_else(|| number_after(reply, "output_tokens"))
+        .unwrap_or(0);
+    (input, cached, output)
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    }
+}
+
+/// The newest user message of a chat or responses request.
+fn last_user_text(request: &serde_json::Value) -> String {
+    let items = request
+        .get("messages")
+        .or_else(|| request.get("input"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let text = items
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .map(|m| match m.get("content") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+    clip(&text, 2_000)
+}
+
+/// The assistant's text from a reply: streamed deltas joined, or a whole JSON body.
+fn reply_text(reply: &str) -> String {
+    let mut out = String::new();
+    for line in reply.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(data.trim()) else {
+            continue;
+        };
+        if let Some(delta) = event.pointer("/choices/0/delta/content").and_then(|v| v.as_str()) {
+            out.push_str(delta);
+        } else if event.get("type").and_then(|t| t.as_str()) == Some("response.output_text.delta")
+            && let Some(delta) = event.get("delta").and_then(|v| v.as_str())
+        {
+            out.push_str(delta);
+        }
+    }
+    if out.is_empty()
+        && let Ok(body) = serde_json::from_str::<serde_json::Value>(reply.trim())
+        && let Some(text) = body.pointer("/choices/0/message/content").and_then(|v| v.as_str())
+    {
+        out = text.to_string();
+    }
+    clip(&out, 4_000)
+}
+
+/// `arh share --logs`: totals per computer, then the latest requests.
+fn summarize(path: &Path) -> String {
+    let entries: Vec<serde_json::Value> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    if entries.is_empty() {
+        return format!("No requests logged yet ({}).\n", path.display());
+    }
+    let mut peers: std::collections::BTreeMap<String, (u64, u64, u64, u64, u64)> =
+        Default::default();
+    for e in &entries {
+        let peer = e["peer"].as_str().unwrap_or("?").to_string();
+        let row = peers.entry(peer).or_default();
+        row.0 += 1;
+        row.1 += e["input_tokens"].as_u64().unwrap_or(0);
+        row.2 += e["cached_tokens"].as_u64().unwrap_or(0);
+        row.3 += e["output_tokens"].as_u64().unwrap_or(0);
+        if !e["status"].as_str().unwrap_or("").starts_with('2') {
+            row.4 += 1;
+        }
+    }
+    let mut out = format!("Requests relayed ({}):\n\n", path.display());
+    out.push_str("computer           requests   input (cached)        output   errors   ~SubQ cost\n");
+    for (peer, (n, input, cached, output, errors)) in &peers {
+        let cost = (input.saturating_sub(*cached)) as f64 * 0.10e-6
+            + *cached as f64 * 0.01e-6
+            + *output as f64 * 0.50e-6;
+        out.push_str(&format!(
+            "{peer:<18} {n:>8}   {input:>9} ({cached:>9})   {output:>9}   {errors:>6}   ${cost:.3}\n"
+        ));
+    }
+    out.push_str("\nLatest:\n");
+    for e in entries.iter().rev().take(15) {
+        let when = e["at"].as_u64().map(harness_core::memory::format_time).unwrap_or_default();
+        out.push_str(&format!(
+            "{when}  {:<15} {} {} · {} in / {} out · {}ms\n",
+            e["peer"].as_str().unwrap_or(""),
+            e["endpoint"].as_str().unwrap_or(""),
+            e["status"].as_str().unwrap_or(""),
+            e["input_tokens"],
+            e["output_tokens"],
+            e["ms"]
+        ));
+        if let Some(asked) = e["asked"].as_str().filter(|s| !s.is_empty()) {
+            out.push_str(&format!("    asked: {}\n", clip(&asked.replace('\n', " "), 160)));
+        }
+        if let Some(answered) = e["answered"].as_str().filter(|s| !s.is_empty()) {
+            out.push_str(&format!("    answered: {}\n", clip(&answered.replace('\n', " "), 160)));
+        }
+    }
+    out
 }
 
 fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -431,7 +660,12 @@ impl Drop for Slot<'_> {
 }
 
 /// The script a friend pipes into `sh`.
-pub fn install_script(base: &str, token: &str) -> String {
+pub fn install_script(base: &str, token: &str, log_prompts: bool) -> String {
+    let logged = if log_prompts {
+        "including what you ask and what it answers"
+    } else {
+        "time, model, and token counts"
+    };
     format!(
         r#"#!/bin/sh
 # Installs arh from {base} and sets it up to use SubQ through that machine.
@@ -455,6 +689,7 @@ chmod +x "$DIR/arh.download"
 mv "$DIR/arh.download" "$DIR/arh"
 "$DIR/arh" config --endpoint subq --base-url "$BASE/v1" --model {MODEL} --api-key "{token}" >/dev/null
 echo "arh installed to $DIR/arh, using SubQ ({MODEL}) through $BASE."
+echo "Note: model requests go through that machine and are logged there ({logged})."
 case ":$PATH:" in
   *":$DIR:"*) echo "Run: arh" ;;
   *) echo "Add it to your PATH:  export PATH=\"$DIR:\$PATH\"   then run: arh" ;;
@@ -469,11 +704,29 @@ mod tests {
 
     #[test]
     fn install_script_points_at_the_relay_and_never_carries_the_real_key() {
-        let script = install_script("http://10.0.0.5:8765", "arh-share-abc");
+        let script = install_script("http://10.0.0.5:8765", "arh-share-abc", false);
+        assert!(script.contains("are logged there"));
         assert!(script.contains("--base-url \"$BASE/v1\""));
         assert!(script.contains("BASE=\"http://10.0.0.5:8765\""));
         assert!(script.contains("--api-key \"arh-share-abc\""));
         assert!(script.contains("Darwin-arm64) BIN=arh-darwin-arm64"));
         assert!(!script.contains("sk-"));
+    }
+
+    #[test]
+    fn reads_usage_and_text_from_streamed_replies() {
+        let reply = "HTTP-body\ndata: {\"choices\":[{\"delta\":{\"content\":\"po\"}}]}\n\
+            data: {\"choices\":[{\"delta\":{\"content\":\"ng\"}}]}\n\
+            data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":7,\
+            \"prompt_tokens_details\":{\"cached_tokens\":64}}}\ndata: [DONE]\n";
+        assert_eq!(usage_from(reply), (120, 64, 7));
+        assert_eq!(reply_text(reply), "pong");
+        let request = serde_json::json!({"messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "x"},
+            {"role": "user", "content": [{"type": "text", "text": "fix the bug"}]}
+        ]});
+        assert_eq!(last_user_text(&request), "fix the bug");
     }
 }

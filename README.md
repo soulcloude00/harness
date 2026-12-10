@@ -87,7 +87,7 @@ It installs arh (macOS arm64/x64, Linux x64/arm64; Windows through WSL) and poin
 through your machine. Your API key never leaves your machine: friends get a share token that only
 works against your relay, which forwards just chat, responses, and model listing, at most 6
 requests at a time (SubQ allows 10 per key). Their usage counts against your SubQ account.
-`arh share --rotate` issues a new token and cuts off earlier installs. Builds for other
+`arh share --rotate` issues a new token and cuts off earlier installs. Every relayed request is logged to `~/.local/share/arh/share/requests.jsonl` (computer, model, tokens, status, time); `--log-prompts` also records what was asked and answered, and the install script tells your friend that requests are logged. `arh share --logs` prints totals per computer and the latest requests. If port 8765 is taken, `arh share` uses the next free one and prints the right install line. Builds for other
 platforms go in `~/.local/share/arh/share/` as `arh-<os>-<arch>`.
 
 ## Background swarms
