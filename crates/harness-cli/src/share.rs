@@ -121,7 +121,11 @@ pub fn share(args: &ShareArgs) -> Result<(), String> {
             platforms
                 .iter()
                 .map(|name| match (modified(&bins.join(name)), current) {
-                    (Some(at), Some(now)) if name != own_platform() && at < now => {
+                    // An hour of slack: builds copied in the same session aren't stale.
+                    (Some(at), Some(now))
+                        if name != own_platform()
+                            && at + std::time::Duration::from_secs(3_600) < now =>
+                    {
                         format!("{name} (older than this arh)")
                     }
                     _ => name.clone(),
