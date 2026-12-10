@@ -80,12 +80,23 @@ impl<T: HttpTransport> AnthropicClient<T> {
 
     /// Build the Messages request body. Pure and fixture-testable.
     pub fn build_request(&self, request: &ModelRequest) -> Value {
+        let mut messages = build_messages(request);
+        mark_cache_breakpoints(&mut messages);
         let mut body = json!({
             "model": self.config.model,
             "max_tokens": request.generation.stop.max_tokens,
-            "system": request.system,
-            "messages": build_messages(request),
+            "messages": messages,
         });
+        // Anthropic caches only what is marked. A breakpoint on the system prompt caches tools
+        // plus system (tools precede system in the prefix); the message breakpoints follow the
+        // conversation so each turn reads the previous turn's prefix from cache.
+        if !request.system.is_empty() {
+            body["system"] = json!([{
+                "type": "text",
+                "text": request.system,
+                "cache_control": {"type": "ephemeral"},
+            }]);
+        }
         if request.profile.fixed_temperature.is_none()
             && let Some(temperature) = request.generation.sampling.temperature
         {
@@ -352,6 +363,43 @@ pub fn build_messages(request: &ModelRequest) -> Vec<Value> {
         messages.push(json!({"role": "user", "content": request.task}));
     }
     merge_same_role(messages)
+}
+
+/// Put a cache breakpoint on the last block of the newest message and of the newest user
+/// message before it. With the system breakpoint that is 3 of the 4 Anthropic allows; the
+/// older one keeps the previous turn's prefix readable even if a turn appends many blocks
+/// (each breakpoint looks back at most 20 blocks).
+fn mark_cache_breakpoints(messages: &mut [Value]) {
+    let mut marked = 0;
+    for message in messages.iter_mut().rev() {
+        if marked == 2 {
+            break;
+        }
+        if marked == 1 && message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let content = message.get_mut("content");
+        let Some(content) = content else { continue };
+        if let Some(text) = content.as_str() {
+            if text.is_empty() {
+                continue;
+            }
+            *content = json!([{"type": "text", "text": text}]);
+        }
+        let Some(last) = content.as_array_mut().and_then(|blocks| blocks.last_mut()) else {
+            continue;
+        };
+        let empty_text = last.get("type").and_then(Value::as_str) == Some("text")
+            && last
+                .get("text")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty);
+        if empty_text {
+            continue;
+        }
+        last["cache_control"] = json!({"type": "ephemeral"});
+        marked += 1;
+    }
 }
 
 /// Merge adjacent messages with the same role into one message of content blocks. All tool
@@ -631,7 +679,14 @@ mod tests {
         let client = client(MockTransport::default());
         let body = client.build_request(&sample_request());
         assert_eq!(body["model"], "claude-test");
-        assert_eq!(body["system"], "sys");
+        assert_eq!(body["system"][0]["text"], "sys");
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        // The newest message carries the moving breakpoint.
+        let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+        let blocks = last["content"].as_array().unwrap();
+        assert_eq!(blocks.last().unwrap()["cache_control"]["type"], "ephemeral");
+        let marks = body.to_string().matches("cache_control").count();
+        assert!(marks <= 4, "{marks} breakpoints");
         assert_eq!(body["max_tokens"], 4096);
         assert_eq!(body["messages"][0]["role"], "assistant");
         assert_eq!(body["messages"][0]["content"][0]["type"], "text");

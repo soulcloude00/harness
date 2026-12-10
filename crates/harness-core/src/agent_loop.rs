@@ -466,6 +466,7 @@ impl<'a> Agent<'a> {
         }
 
         let mut verify_rounds = 0usize;
+        let mut empty_retries = 0usize;
         for turn in start_turn..=self.config.max_turns {
             if self.cancelled() {
                 end = EndReason::Interrupted;
@@ -576,6 +577,43 @@ impl<'a> Agent<'a> {
                     text: reply.text.clone(),
                     tool_calls: reply.tool_calls.clone(),
                 });
+            }
+            // An empty reply is not an answer. With always-on reasoning (SubQ Savant, o-series)
+            // it usually means the reasoning used the whole output budget, which is most likely
+            // on the final, synthesising turn of a long task. Ask again with more room instead
+            // of ending "completed" with nothing to show.
+            if reply.text.trim().is_empty()
+                && reply.tool_calls.is_empty()
+                && empty_retries < MAX_EMPTY_RETRIES
+            {
+                empty_retries += 1;
+                let cap = self.generation.stop.max_tokens;
+                let hit_cap = cap > 0 && reply.usage.output_tokens as usize >= cap * 9 / 10;
+                if hit_cap {
+                    let ceiling = self
+                        .profile
+                        .max_output_tokens
+                        .unwrap_or(EMPTY_RETRY_MAX_TOKENS)
+                        .min(EMPTY_RETRY_MAX_TOKENS);
+                    self.generation.stop.max_tokens = (cap * 2).min(ceiling).max(cap);
+                }
+                session.record(EventKind::Error {
+                    message: if hit_cap {
+                        format!(
+                            "empty reply after using all {cap} output tokens (reasoning); \
+                             retrying with {}",
+                            self.generation.stop.max_tokens
+                        )
+                    } else {
+                        "empty reply; asking again".into()
+                    },
+                });
+                transcript.push(TranscriptItem::User {
+                    text: EMPTY_REPLY_NUDGE.into(),
+                });
+                session.record(EventKind::TurnFinished { turn });
+                self.flush(&session);
+                continue;
             }
             if reply.tool_calls.is_empty() {
                 let verdict = if verify_rounds < MAX_VERIFY_ROUNDS {
@@ -1020,6 +1058,15 @@ fn answer_unexecuted(
         answer(call, false, reason.to_string(), session, transcript);
     }
 }
+
+/// How many empty replies in a row are retried before the run ends.
+pub const MAX_EMPTY_RETRIES: usize = 2;
+/// The largest output budget an empty-reply retry grows to.
+const EMPTY_RETRY_MAX_TOKENS: usize = 65_536;
+const EMPTY_REPLY_NUDGE: &str = "[harness] Your last reply was empty: it used the whole output \
+budget on internal reasoning and produced nothing visible. Keep your reasoning short and reply \
+now with the answer itself (or your next tool call). If the answer is long, write it \
+concisely or to a file and summarise it.";
 
 /// The message a failed verification sends back to the model.
 pub fn verification_feedback(output: &str) -> String {
@@ -1874,6 +1921,41 @@ mod tests {
                 .iter()
                 .any(|event| matches!(&event.kind, EventKind::Compaction { .. }))
         );
+    }
+
+    #[test]
+    fn empty_reply_at_the_output_cap_is_retried_with_more_room() {
+        let tools = registry();
+        let empty = ModelReply {
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 4_096,
+                ..Usage::default()
+            },
+            ..ModelReply::default()
+        };
+        let mut model = ScriptedModel::new(vec![empty, ModelReply::text("the answer")]);
+        let mut executor = RecordingExecutor::new("x");
+        let mut approver = DenyAsk;
+        let mut generation = GenerationRequest::autoregressive();
+        generation.stop.max_tokens = 4_096;
+        let mut agent = Agent::new(
+            generic_autoregressive(),
+            LoopConfig::default(),
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        )
+        .with_generation(generation);
+        let run = agent.run("summarise everything", "sys");
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(run.final_text, "the answer");
+        assert_eq!(agent.generation.stop.max_tokens, 8_192);
+        assert!(run.session.events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Error { message } if message.contains("retrying with 8192")
+        )));
     }
 
     #[test]

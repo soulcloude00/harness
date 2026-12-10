@@ -389,21 +389,30 @@ impl HarnessConfig {
     }
 
     /// The system prompt for a workspace. Stable within a session, so it caches.
+    ///
+    /// Ordered for prompt caching: everything that is the same for every session of this
+    /// harness comes first (mode prompt, sub-call note, the harness's own guidance), and the
+    /// workspace-specific part (root, environment, project notes) comes last. Providers that
+    /// cache prefixes without session affinity (SubQ routes each request to any replica) can
+    /// then share the static part across every session and project.
     pub fn system_prompt(&self, root: &Path) -> String {
         let mut prompt = match (&self.system_prompt, self.mode) {
             (Some(custom), _) => custom.clone(),
-            (None, HarnessMode::Guided) => {
-                format!(
-                    "{CODING_SYSTEM_PROMPT}\n\nWorkspace root: {}",
-                    root.display()
-                )
-            }
-            (None, HarnessMode::Freehand) => freehand_prompt(root, self.self_managed_context),
+            (None, HarnessMode::Guided) => CODING_SYSTEM_PROMPT.to_string(),
+            (None, HarnessMode::Freehand) => freehand_prompt(self.self_managed_context),
         };
         if self.decomposition {
             prompt.push_str("\n\n");
             prompt.push_str(DECOMPOSITION_NOTE);
         }
+        if !self.prompt_appendix.trim().is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(self.prompt_appendix.trim());
+        }
+        prompt.push_str(&format!(
+            "\n\n# This workspace\n\nWorkspace root: {}",
+            root.display()
+        ));
         if self.bootstrap {
             prompt.push_str("\n\n");
             prompt.push_str(&environment_snapshot(root));
@@ -413,10 +422,6 @@ impl HarnessConfig {
         {
             prompt.push_str("\n\n");
             prompt.push_str(&notes);
-        }
-        if !self.prompt_appendix.trim().is_empty() {
-            prompt.push_str("\n\n");
-            prompt.push_str(self.prompt_appendix.trim());
         }
         prompt
     }
@@ -866,15 +871,14 @@ more than fits comfortably in your context. `arh -p --approve auto \"subtask\"` 
 sub-agent in this workspace and prints its result. Shell loops can fan these out over many \
 items. Sub-calls start with a fresh context, so pass them everything they need.";
 
-fn freehand_prompt(root: &Path, self_managed: bool) -> String {
-    let mut prompt = format!(
+fn freehand_prompt(self_managed: bool) -> String {
+    let mut prompt = String::from(
         "You are running inside a minimal agent harness. Each turn you may call the `bash` \
-         tool. Commands run with `sh` in the workspace root ({}) and return their combined \
-         output and exit code. Pass `timeout_s` (1-86400, default 120) for long commands; to \
+         tool. Commands run with `sh` in the workspace root (given below) and return their \
+         combined output and exit code. Pass `timeout_s` (1-86400, default 120) for long commands; to \
          run something in the background, redirect its output to a file and check on it \
          later.\n\nAfter each turn, a line starting with `[harness]` reports the turn number, \
          context size, tokens used, spend, and elapsed time.",
-        root.display()
     );
     if self_managed {
         prompt.push_str(
@@ -1544,5 +1548,20 @@ mod tests {
             "{changes}"
         );
         assert!(changes.contains("new `verify` hook"), "{changes}");
+    }
+
+    #[test]
+    fn system_prompt_puts_the_workspace_last() {
+        for config in [HarnessConfig::guided(), HarnessConfig::freehand()] {
+            let a = config.system_prompt(Path::new("/tmp/project-a"));
+            let b = config.system_prompt(Path::new("/tmp/project-b"));
+            let shared = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+            let static_part = a.find("# This workspace").unwrap();
+            assert!(
+                shared >= static_part,
+                "{} shares only {shared} chars",
+                config.name
+            );
+        }
     }
 }

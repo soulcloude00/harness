@@ -792,6 +792,21 @@ impl BodyFile {
             .map_err(|e| format!("write request body {}: {e}", path.display()))?;
         file.write_all(body.as_bytes())
             .map_err(|e| format!("write request body: {e}"))?;
+        // Cache diagnostics: `ARH_DUMP_REQUESTS=dir` keeps a copy of every request body, so
+        // consecutive requests can be diffed for prefix changes.
+        if let Some(dir) = std::env::var_os("ARH_DUMP_REQUESTS") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let name = format!(
+                "{:020}-{}.json",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+                std::process::id()
+            );
+            let _ = std::fs::write(dir.join(name), body);
+        }
         Ok(Self(path))
     }
 }

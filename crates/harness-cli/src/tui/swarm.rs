@@ -571,19 +571,53 @@ impl Swarm {
         self.phase("working (no contract; single agent)");
         let run = self.run_agent("solo", &self.root, &self.goal, "", 40, logs, None)?;
         let status = self.snapshot_status();
+        let answer = run.final_text.trim();
+        let delivered = run.end == EndReason::Completed && !answer.is_empty();
+        let body = if answer.is_empty() {
+            // Say what happened rather than report "done" with nothing in it.
+            let turns = run.turns;
+            let last = run
+                .session
+                .events
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    harness_core::EventKind::ModelReply { text, .. } if !text.trim().is_empty() => {
+                        Some(text.trim().to_string())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            format!(
+                "**No result was delivered.** The agent stopped after {turns} turn(s) ({}) \
+                 without a final answer. Its last visible message: \"{}\". The full session is \
+                 `solo.jsonl` in the logs.",
+                end_label(run.end),
+                tail(&last, 300)
+            )
+        } else {
+            answer.to_string()
+        };
         let text = format!(
             "**Swarm report** · {}\n\nThe orchestrator could not produce a contract, so one \
-             agent did the work directly ({}).\n\n{}\n\n{} tokens · {} · logs `{}`",
+             agent did the work directly ({}).\n\n{body}\n\n{} tokens · {} · logs `{}`",
             self.goal,
             end_label(run.end),
-            run.final_text.trim(),
             harness_tui::glyphs::tokens(status.tokens),
             elapsed(started),
             logs.display()
         );
+        let _ = std::fs::write(logs.join("report.md"), &text);
         Ok(Report {
-            headline: format!("single agent · {}", end_label(run.end)),
-            ok: run.end == EndReason::Completed,
+            headline: format!(
+                "single agent · {}",
+                if delivered {
+                    end_label(run.end)
+                } else {
+                    "no result"
+                }
+            ),
+            ok: delivered,
             text,
         })
     }
@@ -719,7 +753,15 @@ impl Swarm {
         };
         let mut approver = self.agent.policy(self.approver(label))?;
         let mut client = self.spec.client_with_cancel(Some(self.cancel.clone()));
-        loop_config.max_turns = loop_config.max_turns.min(max_turns);
+        // `max_turns` counts from the start of a session, so a resumed one needs its earlier
+        // turns added back, or a retry would end before it starts.
+        let prior = resume.as_ref().map_or(0, |log| {
+            log.events
+                .iter()
+                .filter(|event| matches!(event.kind, harness_core::EventKind::TurnStarted { .. }))
+                .count()
+        });
+        loop_config.max_turns = loop_config.max_turns.min(max_turns) + prior;
         let system = if role.is_empty() {
             system
         } else {
@@ -867,7 +909,15 @@ You are the orchestrator of a team of builder agents. Split the goal into 1-8 fi
 per file; builders work in parallel and only see the contract, so make it precise: exact names, \
 signatures, and behavior at every boundary between files. Include a test file as its own entry \
 when the goal deserves tests. Checks must be fast, non-interactive commands that fail when the \
-work is wrong (for example running the tests). Do not build anything yourself.";
+work is wrong (for example running the tests). Do not build anything yourself.
+
+Explore only as much as the contract needs: list the tree and skim the key files; do not read \
+every file in full (the team will). Write the contract within about 8 turns.
+
+If the goal is to review, audit, or explain existing code rather than to build, each entry is a \
+written report instead: path `arh-review/<area>.md`, and a task naming the files that reviewer \
+covers and what to look for (bugs, risks, dead code, missing tests). Split the code so each \
+reviewer gets a share it can read in full. Checks may then be an empty list.";
 
 const BUILDER_ROLE: &str = "\
 You are a builder on a team working in parallel. Follow the contract exactly at every boundary; \
