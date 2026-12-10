@@ -33,6 +33,8 @@ pub struct EndpointSpec {
     pub api_key_env: Option<String>,
     /// A literal key (from user config). Takes precedence over `api_key_env`.
     pub api_key: Option<String>,
+    /// The ChatGPT sign-in file, for the `chatgpt` endpoint.
+    pub chatgpt_auth: Option<std::path::PathBuf>,
     default_profile: Option<String>,
 }
 
@@ -82,6 +84,7 @@ impl EndpointSpec {
             model,
             api_key_env,
             api_key: None,
+            chatgpt_auth: None,
             default_profile: preset.default_profile.map(str::to_string),
         })
     }
@@ -103,10 +106,7 @@ impl EndpointSpec {
                 let mut config = OpenAiCompatibleConfig::new(&self.base_url, &self.model);
                 config.api_key_env = self.api_key_env.clone();
                 config.api_key = self.api_key.clone();
-                Box::new(OpenAiCompatibleClient::new(
-                    config,
-                    CurlTransport::default(),
-                ))
+                Box::new(OpenAiCompatibleClient::new(config, transport()))
             }
             Protocol::Anthropic => {
                 let mut config = AnthropicConfig::new(&self.model);
@@ -121,6 +121,17 @@ impl EndpointSpec {
                 config.api_key_env = self.api_key_env.clone();
                 config.api_key = self.api_key.clone();
                 Box::new(GeminiClient::new(config, transport()))
+            }
+            Protocol::ChatGpt => {
+                let mut tokens = crate::chatgpt_auth::ChatGptTokens::new(
+                    self.chatgpt_auth.clone().unwrap_or_default(),
+                );
+                Box::new(crate::responses::ResponsesClient::new(
+                    &self.base_url,
+                    &self.model,
+                    Box::new(move || tokens.access_token()),
+                    transport(),
+                ))
             }
             Protocol::Demo => Box::new(DemoClient {
                 cancel,

@@ -695,7 +695,7 @@ fn proposer_shell(proposals: &Path) -> Option<Box<dyn harness_core::ToolExecutor
             let policy = SandboxPolicy {
                 writable_roots: vec![cwd.clone()],
                 // Stored credentials are off limits to the proposer.
-                read_deny_roots: vec![crate::config::keys_path()],
+                read_deny_roots: crate::config::secret_paths(),
                 allow_network: false,
                 timeout: std::time::Duration::from_secs(60),
                 env: safe_env(),

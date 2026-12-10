@@ -1209,6 +1209,7 @@ pub fn is_retryable_error(error: &str) -> bool {
         "freeusagelimiterror",
         "usage limit reached",
         "insufficient_quota",
+        "subscription_sharing_usage_limit_exceeded",
         "quota exceeded",
         "billing",
     ];

@@ -37,6 +37,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "Improve the harness itself: prompts, tools, hooks (status · show <id> · history · init · stop)",
     ),
     ("/key", "Store an API key for this endpoint"),
+    (
+        "/login",
+        "Sign in with ChatGPT and run on your Plus/Pro plan (/logout signs out)",
+    ),
     ("/copy", "Copy the last reply (or drag to select text)"),
     ("/clear", "Start a new session"),
     ("/resume", "Resume a saved session"),
@@ -231,6 +235,8 @@ pub enum Misc {
         update: super::swarm::Update,
     },
     Models(Result<Vec<Item>, String>),
+    /// The ChatGPT sign-in finished: the account label and whether plan usage was granted.
+    Login(Result<(String, bool), String>),
     /// A progress line from `/improve`.
     Improve(String),
     /// A structured progress event from `/improve` (see `evolve::Events`).
@@ -890,6 +896,7 @@ impl App {
                         ));
                     }
                 }
+                Misc::Login(result) => self.finish_login(result),
                 Misc::Models(result) => {
                     if let Some(picker) = self.picker.as_mut()
                         && picker.kind == PickerKind::Model
@@ -1722,7 +1729,9 @@ impl App {
                     ),
                 },
             },
-            "key" | "login" => self.set_key(arg),
+            "key" => self.set_key(arg),
+            "login" => self.chatgpt_login(arg),
+            "logout" => self.chatgpt_logout(),
             other => self.notice(
                 Notice::Warn,
                 format!("unknown command /{other} · /help lists commands"),
@@ -2551,6 +2560,15 @@ impl App {
         match EndpointSpec::resolve(name, Some(&model), base_url.as_deref(), None, false) {
             Ok(mut spec) => {
                 spec.api_key = saved.key_for(name);
+                config::attach_chatgpt(&mut spec);
+                if spec.protocol == Protocol::ChatGpt
+                    && harness_core::chatgpt_auth::load_auth(&config::chatgpt_auth_path()).is_none()
+                {
+                    self.notice(
+                        Notice::Warn,
+                        "Not signed in to ChatGPT. Type /login to sign in (Plus or Pro plan).",
+                    );
+                }
                 if let Some(warning) = spec.missing_key() {
                     self.notice(Notice::Warn, warning);
                 }
@@ -3569,6 +3587,124 @@ impl App {
     }
 }
 
+impl App {
+    /// `/login`: Sign in with ChatGPT (OpenAI's documented flow for open-source local apps), so
+    /// the `chatgpt` endpoint runs on the user's Plus/Pro plan. Opens the browser; the callback
+    /// lands on a 127.0.0.1 listener; tokens are stored with mode 0600 and never shown.
+    fn chatgpt_login(&mut self, arg: &str) {
+        if !arg.is_empty() && arg != "chatgpt" {
+            self.flash("usage: /login (signs in with ChatGPT) · API keys: /key");
+            return;
+        }
+        let identity = match harness_core::chatgpt_auth::host_identity(&config::chatgpt_host_path())
+        {
+            Ok(identity) => identity,
+            Err(error) => {
+                self.notice(Notice::Error, error);
+                return;
+            }
+        };
+        let hint = harness_core::chatgpt_auth::load_auth(&config::chatgpt_auth_path())
+            .and_then(|auth| auth.email);
+        let pending =
+            match harness_core::chatgpt_auth::begin_login(&identity, "arh", hint.as_deref()) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    self.notice(Notice::Error, error);
+                    return;
+                }
+            };
+        let opened = open_in_browser(&pending.url);
+        self.push(Block::Output(format!(
+            "**Continue with ChatGPT** — {} Approve arh and allow it to use your ChatGPT plan. \
+             Waiting up to 5 minutes.\n\nIf the browser did not open, visit:\n```\n{}\n```",
+            if opened {
+                "a browser tab is open."
+            } else {
+                "open the link below."
+            },
+            pending.url
+        )));
+        let tx = self.misc_tx.clone();
+        std::thread::spawn(move || {
+            let result = pending
+                .finish(std::time::Duration::from_secs(300))
+                .and_then(|auth| {
+                    let mut identity = identity;
+                    identity.client_id = Some(auth.client_id.clone());
+                    harness_core::chatgpt_auth::write_private(
+                        &config::chatgpt_host_path(),
+                        &identity,
+                    )?;
+                    harness_core::chatgpt_auth::write_private(&config::chatgpt_auth_path(), &auth)?;
+                    Ok((auth.account_label(), auth.plan_usage()))
+                });
+            let _ = tx.send(Misc::Login(result));
+        });
+    }
+
+    fn finish_login(&mut self, result: Result<(String, bool), String>) {
+        match result {
+            Ok((account, true)) => {
+                self.notice(
+                    Notice::Info,
+                    format!(
+                        "Signed in as {account}; ChatGPT plan usage is on. Switching to the \
+                         chatgpt endpoint (usage: chatgpt.com/settings/usage)."
+                    ),
+                );
+                self.set_endpoint("chatgpt");
+            }
+            Ok((account, false)) => self.notice(
+                Notice::Warn,
+                format!(
+                    "Signed in as {account}, but plan usage was not granted, so arh cannot run \
+                     on your ChatGPT plan. /login again and allow it, or use an API key (/key)."
+                ),
+            ),
+            Err(error) => self.notice(Notice::Error, format!("ChatGPT sign-in failed: {error}")),
+        }
+    }
+
+    /// `/logout`: revoke the session and delete the stored tokens (the host identity stays, so
+    /// signing in again reuses the same registered client).
+    fn chatgpt_logout(&mut self) {
+        let path = config::chatgpt_auth_path();
+        let Some(auth) = harness_core::chatgpt_auth::load_auth(&path) else {
+            self.notice(Notice::Info, "Not signed in to ChatGPT.");
+            return;
+        };
+        let _ = std::fs::remove_file(&path);
+        let label = auth.account_label();
+        match harness_core::chatgpt_auth::revoke(&auth) {
+            Ok(()) => self.notice(
+                Notice::Info,
+                format!("Signed out {label} and revoked the session."),
+            ),
+            Err(error) => self.notice(
+                Notice::Warn,
+                format!("Signed out {label} locally; revoking at OpenAI failed ({error})."),
+            ),
+        }
+    }
+}
+
+/// Open a URL in the default browser. Returns whether a browser command ran.
+fn open_in_browser(url: &str) -> bool {
+    let command = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(command)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Sessions live under a directory per workspace, so `--continue` resumes this project's chat.
 pub fn sessions_for(root: &Path) -> PathBuf {
     config::project_sessions(root)
@@ -3714,6 +3850,23 @@ fn list_models(spec: &EndpointSpec) -> Result<Vec<Item>, String> {
             return Ok(vec![model_item("demo", None, Some("offline"), None)]);
         }
         Protocol::Gemini => return Ok(vec![model_item(&spec.model, None, None, None)]),
+        Protocol::ChatGpt => {
+            let path = spec
+                .chatgpt_auth
+                .clone()
+                .unwrap_or_else(config::chatgpt_auth_path);
+            let token = harness_core::chatgpt_auth::ChatGptTokens::new(path).access_token()?;
+            return Ok(harness_core::chatgpt_auth::list_models(&token)?
+                .into_iter()
+                .map(|(slug, name)| {
+                    let mut item = model_item(&slug, None, Some("ChatGPT plan"), None);
+                    if name != slug {
+                        item.detail = name;
+                    }
+                    item
+                })
+                .collect());
+        }
         Protocol::OpenAiCompatible | Protocol::Anthropic => {}
     }
     let (stdout, ok, stderr) = fetch_models(spec)?;

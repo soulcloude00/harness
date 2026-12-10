@@ -33,6 +33,8 @@ pub enum Protocol {
     Anthropic,
     /// Google Gemini `generateContent`.
     Gemini,
+    /// OpenAI Responses API on the user's ChatGPT plan (Sign in with ChatGPT).
+    ChatGpt,
     /// Offline deterministic model for demos and smoke tests; no network.
     Demo,
 }
@@ -43,6 +45,7 @@ impl Protocol {
             Self::OpenAiCompatible => "openai-compatible",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
+            Self::ChatGpt => "chatgpt",
             Self::Demo => "demo",
         }
     }
@@ -128,6 +131,15 @@ pub fn endpoint_presets() -> Vec<EndpointPreset> {
         openai("ollama", "http://localhost:11434/v1", None),
         openai("lmstudio", "http://localhost:1234/v1", None),
         openai("llamacpp", "http://localhost:8080/v1", None),
+        EndpointPreset {
+            // Sign in with /login; inference runs on the user's ChatGPT Plus/Pro plan.
+            name: "chatgpt",
+            protocol: Protocol::ChatGpt,
+            base_url: "https://api.openai.com/v1",
+            default_model: None,
+            api_key_env: None,
+            default_profile: None,
+        },
         EndpointPreset {
             name: "demo",
             protocol: Protocol::Demo,
@@ -818,7 +830,7 @@ impl Drop for BodyFile {
 }
 
 /// A value for a curl config file: double-quoted with `\` and `"` escaped.
-fn curl_quote(value: &str) -> String {
+pub(crate) fn curl_quote(value: &str) -> String {
     let mut out = String::from("\"");
     for c in value.chars() {
         match c {

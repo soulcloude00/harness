@@ -168,6 +168,28 @@ pub fn keys_path() -> PathBuf {
     config_dir().join("keys.json")
 }
 
+/// The ChatGPT sign-in (tokens; mode 0600).
+pub fn chatgpt_auth_path() -> PathBuf {
+    config_dir().join("chatgpt.json")
+}
+
+/// This machine's Sign in with ChatGPT identity (host id and issued client id).
+pub fn chatgpt_host_path() -> PathBuf {
+    config_dir().join("chatgpt-host.json")
+}
+
+/// Files sandboxed commands must never read.
+pub fn secret_paths() -> Vec<PathBuf> {
+    vec![keys_path(), chatgpt_auth_path()]
+}
+
+/// Point a `chatgpt` endpoint at the stored sign-in.
+pub fn attach_chatgpt(spec: &mut harness_core::EndpointSpec) {
+    if spec.protocol == harness_core::Protocol::ChatGpt && spec.chatgpt_auth.is_none() {
+        spec.chatgpt_auth = Some(chatgpt_auth_path());
+    }
+}
+
 /// Load the config; a missing or unreadable file is an empty config.
 pub fn load() -> UserConfig {
     load_from(&config_dir())

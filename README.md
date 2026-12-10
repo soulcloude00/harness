@@ -41,8 +41,9 @@ cat build.log | arh -p --no-tools "list the distinct errors"   # one bounded mod
 | Command | What it does |
 |---|---|
 | `/model` | pick a model (live list with context window, price, owner; `tab` → endpoints) |
-| `/endpoint NAME [URL]` | switch provider: `local`, `anthropic`, `openai`, `gemini`, `openrouter`, `ollama`, `opencode-free`, `demo`, … |
+| `/endpoint NAME [URL]` | switch provider: `local`, `chatgpt`, `anthropic`, `openai`, `gemini`, `openrouter`, `ollama`, `opencode-free`, `subq`, `demo`, … |
 | `/key KEY` | store an API key for the current endpoint (per endpoint, file mode 0600, never shown) |
+| `/login`, `/logout` | Sign in with ChatGPT and run on your Plus/Pro plan (endpoint `chatgpt`), or sign out |
 | `/harness` | show or switch the harness: `flow` (default), `guided`, or an evolved one |
 | `/improve [N]` | let the harness improve itself (below); `status` · `show ID` · `history` · `stop` |
 | `/memory` | what this project remembers; `search QUERY` · `forget SESSION` · `clear` |
@@ -58,6 +59,8 @@ Keys:
 - `ctrl+t` cycles tool display: full / compact / hidden. `ctrl+o` expands tool output.
 - `shift+enter` adds a new line.
 - Approval cards: `y` once, `a` always (per tool, or per program for shell), `n` deny.
+
+**ChatGPT plan.** `/login` uses OpenAI's documented *Sign in with ChatGPT* flow for open-source, locally run apps: arh registers its own OAuth client (PKCE, a `127.0.0.1` callback), asks for permission to use your plan, and switches to the `chatgpt` endpoint (OpenAI Responses API). Tokens live in `chatgpt.json` (mode 0600), refresh automatically, and are unreadable from the sandbox like `keys.json`. arh never reads other apps' credentials, such as the Codex CLI's `auth.json`. Plus shares a 5-hour usage limit across every app on the plan; see chatgpt.com/settings/usage.
 
 Settings and the active harness per model live in `~/.config/arh/config.json`. API keys live separately in `keys.json` (mode 0600). Sessions live in `~/.local/share/arh/`.
 

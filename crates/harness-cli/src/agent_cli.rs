@@ -110,6 +110,7 @@ impl EndpointArgs {
         {
             spec.api_key = Some(key);
         }
+        crate::config::attach_chatgpt(&mut spec);
         Ok(spec)
     }
 
@@ -309,8 +310,18 @@ impl AgentArgs {
                 .and_then(|name| std::env::var(name).ok())
         });
         let shared_key = key.filter(|_| saved.share_key_with_subcalls);
-        let needs_key = spec.api_key.is_some() || spec.api_key_env.is_some();
-        if needs_key && shared_key.is_none() {
+        // ChatGPT plan usage: a sub-call gets a short-lived access token, never the refresh
+        // token, and only when the user allowed sharing.
+        let chatgpt = spec.protocol == harness_core::Protocol::ChatGpt;
+        let chatgpt_token = (chatgpt && saved.share_key_with_subcalls)
+            .then(|| {
+                harness_core::chatgpt_auth::ChatGptTokens::new(crate::config::chatgpt_auth_path())
+                    .access_token()
+                    .ok()
+            })
+            .flatten();
+        let needs_key = spec.api_key.is_some() || spec.api_key_env.is_some() || chatgpt;
+        if needs_key && shared_key.is_none() && chatgpt_token.is_none() {
             harness.decomposition = false;
         }
         let live_root = crate::config::data_dir().join("live");
@@ -351,12 +362,15 @@ impl AgentArgs {
         if let Some(key) = &shared_key {
             env.insert("ARH_SUBCALL_KEY".to_string(), key.clone());
         }
+        if let Some(token) = &chatgpt_token {
+            env.insert("ARH_CHATGPT_ACCESS_TOKEN".to_string(), token.clone());
+        }
         // Sub-calls inherit their parent's archive; otherwise it's this project's sessions.
         let archive = harness.memory.then(|| self.archive_dir(root));
         if let Some(dir) = &archive {
             env.insert("ARH_ARCHIVE".to_string(), dir.display().to_string());
         }
-        let read_deny = vec![crate::config::keys_path()];
+        let read_deny = crate::config::secret_paths();
         let (tools, executor) = if self.no_tools {
             (ToolRegistry::new(), ToolRouter::new())
         } else {
