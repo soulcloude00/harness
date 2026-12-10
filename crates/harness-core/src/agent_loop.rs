@@ -508,6 +508,9 @@ impl<'a> Agent<'a> {
 
         let mut verify_rounds = 0usize;
         let mut empty_retries = 0usize;
+        let mut truncations = 0usize;
+        // Text of replies cut off at the output limit, waiting for their continuation.
+        let mut carried = String::new();
         // A resumed session that was already checked is not checked again.
         let mut finish_checked = session.events.iter().any(
             |event| matches!(&event.kind, EventKind::Nudge { reason, .. } if reason == FINISH_CHECK_REASON),
@@ -631,7 +634,8 @@ impl<'a> Agent<'a> {
             });
             self.flush(&session);
             if !reply.text.is_empty() {
-                final_text = reply.text.clone();
+                // A reply continued after a cut-off is one answer, not just its last piece.
+                final_text = format!("{carried}{}", reply.text);
             }
             if !reply.text.is_empty() || !reply.tool_calls.is_empty() {
                 transcript.push(TranscriptItem::Assistant {
@@ -693,6 +697,31 @@ impl<'a> Agent<'a> {
             if !reply.text.trim().is_empty() || !reply.tool_calls.is_empty() {
                 empty_retries = 0;
             }
+            // A text reply that stopped at the output limit was cut off, not finished: ending
+            // the run on it loses the rest of the answer (or the tool call it was leading to).
+            let cap = self.generation.stop.max_tokens;
+            if reply.tool_calls.is_empty()
+                && !reply.text.trim().is_empty()
+                && cap > 0
+                && reply.usage.output_tokens as usize >= cap * 98 / 100
+                && truncations < MAX_TRUNCATION_CONTINUES
+                && turn < self.config.max_turns
+            {
+                truncations += 1;
+                carried = final_text.clone();
+                session.record(EventKind::Nudge {
+                    reason: "output_truncated".into(),
+                    text: TRUNCATED_NUDGE.into(),
+                });
+                transcript.push(TranscriptItem::User {
+                    text: TRUNCATED_NUDGE.into(),
+                });
+                session.record(EventKind::TurnFinished { turn });
+                self.flush(&session);
+                continue;
+            }
+            truncations = 0;
+            carried.clear();
             if reply.tool_calls.is_empty()
                 && self.config.finish_check
                 && !finish_checked
@@ -1231,6 +1260,12 @@ const EMPTY_REPLY_NUDGE: &str = "[harness] Your last reply was empty: it used th
 budget on internal reasoning and produced nothing visible. Don't solve everything in one \
 thought: take the next small step now (one tool call that tests or builds one piece), or give \
 the answer if you have it. Write long answers to a file and summarise them.";
+
+/// How many cut-off replies in a row are continued.
+const MAX_TRUNCATION_CONTINUES: usize = 3;
+const TRUNCATED_NUDGE: &str = "[harness] Your reply was cut off at the output limit. Continue \
+exactly where it stopped, without repeating what you already wrote (or make your next tool \
+call).";
 
 const FINISH_CHECK_REASON: &str = "finish_check";
 /// Sent once when an unattended run first tries to finish.
@@ -2134,6 +2169,36 @@ mod tests {
                 .iter()
                 .any(|event| matches!(&event.kind, EventKind::Compaction { .. }))
         );
+    }
+
+    #[test]
+    fn a_reply_cut_off_at_the_output_limit_is_continued() {
+        let tools = registry();
+        let cut = |text: &str| ModelReply {
+            usage: Usage {
+                output_tokens: 1_000,
+                ..Usage::default()
+            },
+            ..ModelReply::text(text)
+        };
+        let mut model = ScriptedModel::new(vec![cut("The answer is 4"), ModelReply::text("2.")]);
+        let mut executor = RecordingExecutor::new("x");
+        let mut approver = DenyAsk;
+        let mut generation = GenerationRequest::autoregressive();
+        generation.stop.max_tokens = 1_000;
+        let run = Agent::new(
+            generic_autoregressive(),
+            LoopConfig::default(),
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        )
+        .with_generation(generation)
+        .run("what is it?", "sys");
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(run.final_text, "The answer is 42.");
+        assert!(format!("{:?}", model.requests[1]).contains("cut off at the output limit"));
     }
 
     #[test]

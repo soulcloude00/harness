@@ -29,6 +29,10 @@ pub enum Cmd {
     Reset(Box<SessionLog>, PathBuf),
     /// Switch harness: `Some(preset or file)`, or `None` for this model's saved default.
     Harness(Option<String>),
+    /// Report what the context window holds (`/context`).
+    Context,
+    /// A side question answered from the current conversation, which it doesn't join (`/btw`).
+    Aside(String),
 }
 
 pub enum Out {
@@ -53,6 +57,69 @@ pub enum Out {
     /// The workspace was checkpointed before a prompt: the commit, and how many session
     /// events there were before it (for `/revert`).
     Checkpoint(String, usize),
+    /// Text to show as a reply block (reports, side answers).
+    Note(String),
+}
+
+/// Refuses every tool call: side questions answer from what is already known.
+struct RefuseAll;
+
+impl harness_core::Approver for RefuseAll {
+    fn approve(
+        &mut self,
+        _call: &harness_core::ToolCall,
+        _permission: harness_core::Permission,
+    ) -> harness_core::ApprovalDecision {
+        harness_core::ApprovalDecision::Rejected
+    }
+}
+
+/// A token breakdown of what the next request would carry.
+fn context_report(
+    system: &str,
+    tools: &harness_core::ToolRegistry,
+    session: &harness_core::SessionLog,
+    window: usize,
+) -> String {
+    let system_tokens = harness_core::estimate_tokens(system);
+    let tool_tokens = tools.schema_tokens();
+    let transcript = harness_core::Transcript::from_session(session);
+    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+    for item in &transcript.items {
+        let value = serde_json::to_value(item).unwrap_or_default();
+        let kind = value
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("other")
+            .replace('_', " ");
+        *kinds.entry(kind).or_default() += harness_core::estimate_tokens(&value.to_string());
+    }
+    let messages: usize = kinds.values().sum();
+    let used = system_tokens + tool_tokens + messages;
+    let pct = |n: usize| {
+        if window == 0 {
+            String::new()
+        } else {
+            format!(" ({:.1}%)", n as f64 * 100.0 / window as f64)
+        }
+    };
+    let mut out = format!(
+        "**context** · about {used} of {window} tokens{}\n\n| part | tokens |\n|---|---|\n\
+         | system prompt | {system_tokens}{} |\n| tool definitions | {tool_tokens}{} |\n",
+        pct(used),
+        pct(system_tokens),
+        pct(tool_tokens)
+    );
+    for (kind, tokens) in &kinds {
+        out.push_str(&format!("| {kind} | {tokens}{} |\n", pct(*tokens)));
+    }
+    out.push_str(&format!(
+        "| free | {}{} |\n\nEstimates (about 4 characters per token); `/cost` shows what the \
+         provider counted.",
+        window.saturating_sub(used),
+        pct(window.saturating_sub(used))
+    ));
+    out
 }
 
 /// Give the main agent a `swarm` tool: delegate a multi-file build to a background team and
@@ -287,6 +354,61 @@ fn serve(
                     }
                 }
             }
+            Cmd::Context => {
+                let report = context_report(&system, &tools, &session, profile.context_window);
+                let _ = tx.send(Out::Note(report));
+            }
+            Cmd::Aside(question) => {
+                // A copy of the conversation; the side question and its answer are dropped.
+                let last_turn = session
+                    .events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match event.kind {
+                        harness_core::EventKind::TurnStarted { turn } => Some(turn),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let config = harness_core::LoopConfig {
+                    max_turns: last_turn + 2,
+                    finish_check: false,
+                    ..loop_config
+                };
+                let mut refuse = RefuseAll;
+                let mut no_tools = harness_core::ToolRouter::new();
+                cancel.reset();
+                let run = Agent::new(
+                    profile.clone(),
+                    config,
+                    &tools,
+                    &mut client,
+                    &mut no_tools,
+                    &mut refuse,
+                )
+                .with_generation(generation.clone())
+                .with_cancel(cancel.clone())
+                .resume(
+                    session.clone(),
+                    &format!(
+                        "[side question: answer briefly from what you already know, without \
+                         calling tools; this exchange is not kept in the conversation]\n\n\
+                         {question}"
+                    ),
+                    &system,
+                );
+                let answer = if run.final_text.trim().is_empty() {
+                    "(no answer)".to_string()
+                } else {
+                    run.final_text
+                };
+                let _ = tx.send(Out::Note(format!("**btw** · {question}\n\n{answer}")));
+                // Its own turn limit is an implementation detail, not something to report.
+                let end = match run.end {
+                    harness_core::EndReason::Interrupted => harness_core::EndReason::Interrupted,
+                    _ => harness_core::EndReason::Completed,
+                };
+                let _ = tx.send(Out::Done(end));
+            }
             Cmd::Reset(new_session, file) => {
                 session = *new_session;
                 session_file = file;
@@ -369,6 +491,22 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_report_breaks_the_window_down() {
+        let mut session = harness_core::SessionLog::new();
+        session.record(harness_core::EventKind::UserMessage {
+            text: "fix the parser please".repeat(20),
+        });
+        let mut tools = harness_core::ToolRegistry::new();
+        tools.register(harness_core::harness_config::bash_tool_spec());
+        let report = context_report(&"system ".repeat(400), &tools, &session, 100_000);
+        assert!(report.contains("| system prompt |"), "{report}");
+        assert!(report.contains("| tool definitions |"), "{report}");
+        assert!(report.contains("| user |"), "{report}");
+        assert!(report.contains("| free |"), "{report}");
+        assert!(report.contains("of 100000 tokens"), "{report}");
+    }
 
     #[test]
     fn always_keys_group_shell_by_program() {

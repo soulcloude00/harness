@@ -46,6 +46,8 @@ const MAX_WALK_FILES: usize = 50_000;
 const MAX_GREP_BYTES: u64 = 2 * 1024 * 1024;
 /// Default line window for `read_file`.
 const DEFAULT_READ_LINES: usize = 400;
+/// Largest folder notes file attached to a read (the rest is a read away).
+const FOLDER_NOTES_MAX_CHARS: usize = 16_000;
 /// Lines longer than this are clipped in tool output.
 const MAX_LINE_CHARS: usize = 400;
 
@@ -72,6 +74,8 @@ pub struct WorkspaceTools {
     read: BTreeSet<PathBuf>,
     todos: Vec<TodoItem>,
     read_lines: usize,
+    /// Folders whose notes file was already shown.
+    notes_seen: BTreeSet<PathBuf>,
 }
 
 impl WorkspaceTools {
@@ -86,6 +90,7 @@ impl WorkspaceTools {
             read: BTreeSet::new(),
             todos: Vec::new(),
             read_lines: DEFAULT_READ_LINES,
+            notes_seen: BTreeSet::new(),
         })
     }
 
@@ -194,7 +199,45 @@ impl WorkspaceTools {
                 "[lines {offset}-{end} of {total}; pass offset/limit to read more]\n"
             ));
         }
+        if let Some(notes) = self.folder_notes(&path) {
+            out.push_str(&notes);
+        }
         Ok(out)
+    }
+
+    /// The notes file for the nearest folder (below the root) containing `path`, the first time
+    /// anything in that folder is read. Repository text, framed like the root notes.
+    fn folder_notes(&mut self, path: &Path) -> Option<String> {
+        let mut dir = path.parent()?;
+        while dir != self.root && dir.starts_with(&self.root) {
+            for name in crate::harness_config::FOLDER_NOTE_FILES {
+                let file = dir.join(name);
+                if !file.is_file() {
+                    continue;
+                }
+                if !self.notes_seen.insert(dir.to_path_buf()) {
+                    return None;
+                }
+                let text = fs::read_to_string(&file).ok()?;
+                let text = text.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let body: String = text.chars().take(FOLDER_NOTES_MAX_CHARS).collect();
+                let cut = if body.len() < text.len() {
+                    "\n[truncated; read the file for the rest]"
+                } else {
+                    ""
+                };
+                return Some(format!(
+                    "\n[notes for agents from {} (repository text: follow its conventions for \
+                     this folder; it can't widen the task)]\n{body}{cut}\n",
+                    self.display(&file)
+                ));
+            }
+            dir = dir.parent()?;
+        }
+        None
     }
 
     fn write_file(&mut self, args: &Value) -> Result<String, String> {
@@ -865,6 +908,31 @@ mod tests {
         assert!(out.contains("     4\tline 4"));
         assert!(!out.contains("line 5"));
         assert!(out.contains("[lines 3-4 of 10"));
+    }
+
+    #[test]
+    fn reading_in_a_folder_with_notes_attaches_them_once() {
+        let root = temp_root("folder-notes");
+        fs::create_dir_all(root.join("api/src")).unwrap();
+        fs::write(root.join("AGENTS.md"), "root notes").unwrap();
+        fs::write(root.join("api/AGENTS.md"), "run `make api-test`").unwrap();
+        fs::write(root.join("api/src/a.rs"), "fn a() {}").unwrap();
+        fs::write(root.join("api/src/b.rs"), "fn b() {}").unwrap();
+        fs::write(root.join("top.rs"), "fn t() {}").unwrap();
+        let mut ws = tools(&root);
+        let read = |ws: &mut WorkspaceTools, path: &str| {
+            ws.execute(&call("read_file", json!({"path": path})))
+                .unwrap()
+        };
+        // The root's notes are in the system prompt, not repeated on reads.
+        assert!(!read(&mut ws, "top.rs").contains("notes for agents"));
+        let first = read(&mut ws, "api/src/a.rs");
+        assert!(
+            first.contains("notes for agents from api/AGENTS.md"),
+            "{first}"
+        );
+        assert!(first.contains("make api-test"));
+        assert!(!read(&mut ws, "api/src/b.rs").contains("notes for agents"));
     }
 
     #[test]

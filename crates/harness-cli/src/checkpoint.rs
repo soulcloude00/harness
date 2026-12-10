@@ -108,6 +108,29 @@ impl Checkpoints {
             .collect())
     }
 
+    /// Lines added and removed since `commit` (what a restore would undo).
+    pub fn line_stats(&self, commit: &str) -> Result<(usize, usize), String> {
+        self.git(&["add", "-A", "."])?;
+        let mut added = 0;
+        let mut removed = 0;
+        for line in self
+            .git(&["diff", "--cached", "--numstat", commit])?
+            .lines()
+        {
+            let mut parts = line.split_whitespace();
+            // Binary files show "-".
+            added += parts
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0);
+            removed += parts
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0);
+        }
+        Ok((added, removed))
+    }
+
     /// Put the workspace back as it was at `commit`: changed files are restored, files created
     /// since are removed. The current state is committed first, so a revert can be undone.
     pub fn restore(&self, commit: &str) -> Result<Vec<String>, String> {
@@ -140,6 +163,7 @@ mod tests {
         std::fs::remove_file(root.join(".gitignore")).unwrap();
         std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
         std::fs::write(root.join("target/big.bin"), "rebuilt").unwrap();
+        assert_eq!(checkpoints.line_stats(&before).unwrap(), (2, 1));
         let mut changed = checkpoints.restore(&before).unwrap();
         changed.sort();
         assert_eq!(changed, vec!["src/a.rs", "src/new.rs"]);

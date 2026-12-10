@@ -397,6 +397,59 @@ mod tests {
         assert!(text.contains("y yes"));
     }
 
+    fn enter(app: &mut App, text: &str) {
+        app.editor.clear();
+        app.completion = None;
+        app.on_paste(text);
+        app.completion = None;
+        app.on_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter,
+        ));
+    }
+
+    #[test]
+    fn goal_continues_until_the_agent_says_done() {
+        let (mut app, tx) = app();
+        enter(&mut app, "/goal make the tests pass");
+        assert!(app.running);
+        assert_eq!(app.goal.as_ref().unwrap().rounds, 1);
+        let finish = |app: &mut App, text: &str| {
+            tx.send(Out::Delta(text.into())).unwrap();
+            tx.send(Out::Done(harness_core::EndReason::Completed))
+                .unwrap();
+            app.drain();
+        };
+        finish(&mut app, "fixed one of two\nGOAL: CONTINUE");
+        // Another round started on its own.
+        assert!(app.running);
+        assert_eq!(app.goal.as_ref().unwrap().rounds, 2);
+        finish(&mut app, "all green\nGOAL: DONE");
+        assert!(!app.running);
+        assert!(app.goal.is_none());
+        // Blocked pauses for the user.
+        enter(&mut app, "/goal deploy");
+        finish(&mut app, "GOAL: BLOCKED need the API token");
+        assert!(!app.running);
+        assert!(app.goal.as_ref().unwrap().paused);
+    }
+
+    #[test]
+    fn bang_commands_run_and_ride_along_with_the_next_message() {
+        let (mut app, _tx) = app();
+        enter(&mut app, "!echo from-the-user");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.shell_context.is_empty() && std::time::Instant::now() < deadline {
+            app.drain();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(app.shell_context.len(), 1);
+        assert!(app.shell_context[0].contains("from-the-user"));
+        assert!(screen(&mut app).contains("$ echo from-the-user"));
+        enter(&mut app, "what did that print?");
+        assert!(app.shell_context.is_empty());
+        assert!(app.running);
+    }
+
     #[test]
     fn slash_menu_and_queueing() {
         let (mut app, _tx) = app();

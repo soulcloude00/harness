@@ -495,28 +495,46 @@ impl Job {
         (new, out.truncated)
     }
 
-    /// Stop the command and everything it started.
-    pub fn kill(&mut self) {
+    /// Stop the command and everything it started: SIGTERM first so it can clean up (flush
+    /// files, remove locks), then SIGKILL if it is still running after `grace`.
+    pub fn stop(&mut self, grace: Duration) {
         if self.status().is_some() {
             return;
         }
         #[cfg(unix)]
         {
-            let _ = Command::new("kill")
-                .arg("-KILL")
-                .arg(format!("-{}", self.child.id()))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let group = format!("-{}", self.child.id());
+            let signal = |name: &str| {
+                let _ = Command::new("kill")
+                    .args([name, group.as_str()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            };
+            signal("-TERM");
+            let deadline = Instant::now() + grace;
+            while Instant::now() < deadline {
+                if self.status().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            signal("-KILL");
         }
         let _ = self.child.kill();
         self.status = self.child.wait().ok();
+    }
+
+    /// Stop with the default 5 s grace period.
+    pub fn kill(&mut self) {
+        self.stop(Duration::from_secs(5));
     }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.kill();
+        // The run is over; don't hold its exit for long.
+        self.stop(Duration::from_millis(500));
     }
 }
 

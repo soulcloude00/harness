@@ -46,7 +46,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/resume", "Resume a saved session"),
     (
         "/revert",
-        "Undo the last prompt: its file changes and its turn in the conversation",
+        "Undo the last prompt (or last N): its file changes and its turns",
     ),
     (
         "/fork",
@@ -55,6 +55,18 @@ pub const COMMANDS: &[(&str, &str)] = &[
     (
         "/plan",
         "Ask for a plan before any changes: /plan <task>, then reply to go ahead",
+    ),
+    (
+        "/btw",
+        "Ask a side question about the work so far; it isn't added to the conversation",
+    ),
+    (
+        "/goal",
+        "Keep working until an objective is done: /goal <objective> · status · resume · clear",
+    ),
+    (
+        "/context",
+        "What the context window holds: prompt, tools, messages, free",
     ),
     ("/cost", "Token usage and cost"),
     ("/tools", "Tools the agent can call"),
@@ -265,7 +277,35 @@ pub enum Misc {
     Files(Vec<String>),
     /// The serving window the endpoint advertises for a model.
     Window(String, usize),
+    /// A `!command` the user ran finished: the command and its output (with exit status).
+    Shell(String, String),
 }
+
+#[derive(Clone, Debug)]
+pub struct Goal {
+    pub objective: String,
+    pub rounds: usize,
+    pub paused: bool,
+}
+
+/// Rounds `/goal` runs before pausing for the user.
+const GOAL_MAX_ROUNDS: usize = 50;
+
+fn goal_prompt(objective: &str, first: bool) -> String {
+    let lead = if first {
+        format!("Goal: {objective}\n\nWork toward this goal until it is done.")
+    } else {
+        format!("Continue working toward the goal: {objective}")
+    };
+    format!(
+        "{lead} When you stop, end your reply with exactly one line: `GOAL: DONE` if it is \
+         achieved and verified, `GOAL: BLOCKED <reason>` if you need the user, or \
+         `GOAL: CONTINUE` if there is more to do (you'll be asked to continue)."
+    )
+}
+
+/// Most of a `!command`'s output kept for the agent.
+const SHELL_CONTEXT_CHARS: usize = 12_000;
 
 pub struct App {
     pub theme: Theme,
@@ -301,6 +341,10 @@ pub struct App {
     pub session_file: PathBuf,
     /// Workspace checkpoints taken before each prompt: (commit, session events before it).
     pub checkpoints: Vec<(String, usize)>,
+    /// Output of `!commands`, sent along with the next message.
+    pub shell_context: Vec<String>,
+    /// `/goal`: the objective, rounds used, and whether it is paused.
+    pub goal: Option<Goal>,
     pub usage: Usage,
     pub context: Option<(usize, usize)>,
     pub files: Vec<String>,
@@ -367,6 +411,8 @@ impl App {
             root,
             session_file,
             checkpoints: Vec::new(),
+            shell_context: Vec::new(),
+            goal: None,
             usage: Usage::default(),
             context: None,
             files: Vec::new(),
@@ -912,6 +958,20 @@ impl App {
                     }
                 }
                 Misc::Login(result) => self.finish_login(result),
+                Misc::Shell(command, output) => {
+                    let shown = harness_core::truncate_middle(&output, SHELL_CONTEXT_CHARS);
+                    self.push(Block::Output(format!(
+                        "```\n$ {command}\n{}\n```",
+                        shown.trim_end()
+                    )));
+                    // The agent sees it with the next message.
+                    self.shell_context.push(format!(
+                        "<user_shell command={:?}>\n{}\n</user_shell>",
+                        command,
+                        shown.trim_end()
+                    ));
+                    self.flash("output added · the agent sees it with your next message");
+                }
                 Misc::Models(result) => {
                     if let Some(picker) = self.picker.as_mut()
                         && picker.kind == PickerKind::Model
@@ -991,6 +1051,7 @@ impl App {
             }
             Out::Swarm(goal) => self.start_swarm(goal, false),
             Out::Checkpoint(commit, events) => self.checkpoints.push((commit, events)),
+            Out::Note(text) => self.push(Block::Output(text)),
             Out::Harness(name) => {
                 self.harness_name = name;
                 if matches!(self.blocks.first(), Some(Block::Welcome { .. })) {
@@ -1044,7 +1105,115 @@ impl App {
         }
         if let Some((display, task)) = self.queue.pop_front() {
             self.start_run(display, task, false);
+            return;
         }
+        self.continue_goal(end);
+    }
+
+    fn goal_command(&mut self, arg: &str) {
+        match arg {
+            "" | "status" => match &self.goal {
+                Some(goal) => self.notice(
+                    Notice::Info,
+                    format!(
+                        "goal{}: {} · round {} of {GOAL_MAX_ROUNDS} · /goal clear stops it",
+                        if goal.paused { " (paused)" } else { "" },
+                        goal.objective,
+                        goal.rounds
+                    ),
+                ),
+                None => self.flash("no goal · /goal <objective> works until it's done"),
+            },
+            "clear" | "stop" => {
+                self.goal = None;
+                self.flash("goal cleared");
+            }
+            "resume" => {
+                let Some(goal) = self.goal.as_mut() else {
+                    self.flash("no goal to resume");
+                    return;
+                };
+                goal.paused = false;
+                goal.rounds = 0;
+                let prompt = goal_prompt(&goal.objective, false);
+                if !self.running {
+                    self.start_run("/goal resume".into(), prompt, true);
+                }
+            }
+            objective => {
+                if self.running {
+                    self.flash("wait for the agent to finish (or esc)");
+                    return;
+                }
+                self.goal = Some(Goal {
+                    objective: objective.to_string(),
+                    rounds: 1,
+                    paused: false,
+                });
+                let task = expand_mentions(objective, &self.root);
+                self.start_run(format!("/goal {objective}"), goal_prompt(&task, true), true);
+            }
+        }
+    }
+
+    /// After a run: keep going toward the goal unless the agent said it's done or blocked.
+    fn continue_goal(&mut self, end: EndReason) {
+        let Some(goal) = self.goal.as_mut() else {
+            return;
+        };
+        if goal.paused {
+            return;
+        }
+        if end != EndReason::Completed && end != EndReason::MaxTurns {
+            goal.paused = true;
+            self.notice(Notice::Info, "goal paused · /goal resume continues it");
+            return;
+        }
+        let last = self
+            .blocks
+            .iter()
+            .rev()
+            .find_map(|block| match block {
+                Block::Assistant(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let status = last
+            .lines()
+            .rev()
+            .find_map(|line| {
+                line.trim()
+                    .trim_matches('`')
+                    .strip_prefix("GOAL:")
+                    .map(str::trim)
+            })
+            .unwrap_or("")
+            .to_string();
+        if status.starts_with("DONE") {
+            self.goal = None;
+            self.notice(Notice::Info, "goal done");
+            return;
+        }
+        if status.starts_with("BLOCKED") {
+            goal.paused = true;
+            self.notice(
+                Notice::Warn,
+                "goal blocked · answer the agent, then /goal resume",
+            );
+            return;
+        }
+        if goal.rounds >= GOAL_MAX_ROUNDS {
+            goal.paused = true;
+            self.notice(
+                Notice::Warn,
+                format!("goal paused after {GOAL_MAX_ROUNDS} rounds · /goal resume continues"),
+            );
+            return;
+        }
+        goal.rounds += 1;
+        let prompt = goal_prompt(&goal.objective, false);
+        let label = format!("goal · round {}", goal.rounds);
+        self.start_run(label, prompt, true);
     }
 
     /// Fold one session event into the transcript.
@@ -1407,7 +1576,15 @@ impl App {
             self.command(command.trim());
             return;
         }
-        let task = expand_mentions(trimmed, &self.root);
+        if let Some(command) = trimmed.strip_prefix('!') {
+            self.run_user_shell(command.trim().to_string());
+            return;
+        }
+        let mut task = expand_mentions(trimmed, &self.root);
+        if !self.shell_context.is_empty() {
+            let shells = std::mem::take(&mut self.shell_context).join("\n");
+            task = format!("Commands I ran, for context:\n{shells}\n\n{task}");
+        }
         if self.running {
             self.push(Block::User(trimmed.to_string()));
             self.queue.push_back((trimmed.to_string(), task));
@@ -1415,6 +1592,40 @@ impl App {
         } else {
             self.start_run(trimmed.to_string(), task, true);
         }
+    }
+
+    /// `!command`: run it as the user, in the workspace, outside the agent's sandbox (it is the
+    /// user's own command), and keep its output for the agent's next message.
+    fn run_user_shell(&mut self, command: String) {
+        if command.is_empty() {
+            self.flash("usage: !<command>  (its output goes to the agent with your next message)");
+            return;
+        }
+        let tx = self.misc_tx.clone();
+        let root = self.root.clone();
+        self.flash(format!("running: {command}"));
+        std::thread::spawn(move || {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+            let output = std::process::Command::new(&shell)
+                .arg("-c")
+                .arg(&command)
+                .current_dir(&root)
+                .stdin(std::process::Stdio::null())
+                .output();
+            let text = match output {
+                Ok(out) => {
+                    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                    text.push_str(&String::from_utf8_lossy(&out.stderr));
+                    match out.status.code() {
+                        Some(0) => text,
+                        Some(code) => format!("{text}[exit {code}]"),
+                        None => format!("{text}[killed by signal]"),
+                    }
+                }
+                Err(error) => format!("could not run: {error}"),
+            };
+            let _ = tx.send(Misc::Shell(command, text));
+        });
     }
 
     fn start_run(&mut self, display: String, task: String, show: bool) {
@@ -1727,8 +1938,28 @@ impl App {
                 }
             }
             "resume" | "sessions" => self.open_resume_picker(),
-            "revert" | "undo" | "rewind" => self.revert(),
+            "revert" | "undo" | "rewind" => self.revert(arg),
             "fork" | "branch" => self.fork(),
+            "goal" => self.goal_command(arg),
+            "context" | "ctx" => {
+                if self.running {
+                    self.flash("wait for the agent to finish (or esc)");
+                } else {
+                    let _ = self.handles.cmds.send(Cmd::Context);
+                }
+            }
+            "btw" | "aside" => {
+                if arg.is_empty() {
+                    self.flash("usage: /btw <question>");
+                } else if self.running {
+                    self.flash("wait for the agent to finish (or esc)");
+                } else {
+                    self.running = true;
+                    self.run_started = Some(Instant::now());
+                    self.activity = "Answering aside".into();
+                    let _ = self.handles.cmds.send(Cmd::Aside(arg.to_string()));
+                }
+            }
             "plan" => {
                 if arg.is_empty() {
                     self.flash("usage: /plan <task>");
@@ -1773,29 +2004,44 @@ impl App {
 
     /// Undo the last prompt: restore the workspace checkpoint taken before it and drop that
     /// prompt and everything after it from the conversation. The prompt goes back in the input.
-    fn revert(&mut self) {
+    fn revert(&mut self, arg: &str) {
         if self.running {
             self.flash("interrupt the agent first (esc)");
             return;
         }
-        let Some((commit, events)) = self.checkpoints.pop() else {
+        let count = match arg.trim() {
+            "" => 1,
+            n => match n.parse::<usize>() {
+                Ok(n) if n >= 1 => n,
+                _ => {
+                    self.flash("usage: /revert [N]  (undo the last N prompts)");
+                    return;
+                }
+            },
+        };
+        if self.checkpoints.is_empty() {
             self.notice(
                 Notice::Info,
                 "nothing to revert: no prompt in this session has a checkpoint",
             );
             return;
-        };
+        }
+        let count = count.min(self.checkpoints.len());
+        let (commit, events) = self.checkpoints[self.checkpoints.len() - count].clone();
         let store = crate::config::data_dir().join("checkpoints");
-        let changed = match crate::checkpoint::Checkpoints::open(&self.root, &store)
-            .and_then(|checkpoints| checkpoints.restore(&commit))
-        {
-            Ok(changed) => changed,
+        let restored =
+            crate::checkpoint::Checkpoints::open(&self.root, &store).and_then(|checkpoints| {
+                let stats = checkpoints.line_stats(&commit)?;
+                Ok((checkpoints.restore(&commit)?, stats))
+            });
+        let (changed, (added, removed)) = match restored {
+            Ok(result) => result,
             Err(error) => {
-                self.checkpoints.push((commit, events));
                 self.notice(Notice::Error, format!("revert failed: {error}"));
                 return;
             }
         };
+        self.checkpoints.truncate(self.checkpoints.len() - count);
         let path = self.session_file.clone();
         let mut prompt = None;
         if let Ok(mut session) = SessionLog::load(&path) {
@@ -1819,12 +2065,17 @@ impl App {
         }
         let files = match changed.len() {
             0 => "no file changes".to_string(),
-            1 => format!("restored {}", changed[0]),
-            n => format!("restored {n} files"),
+            1 => format!("restored {} (+{added} -{removed})", changed[0]),
+            n => format!("restored {n} files (+{added} -{removed})"),
+        };
+        let what = if count == 1 {
+            "the last prompt".to_string()
+        } else {
+            format!("the last {count} prompts")
         };
         self.notice(
             Notice::Info,
-            format!("reverted the last prompt · {files} · its text is back in the input"),
+            format!("reverted {what} · {files} · the first one's text is back in the input"),
         );
     }
 
@@ -3135,6 +3386,7 @@ fn help_text() -> String {
          - `esc` interrupt the agent · messages sent while it works are queued\n\
          - `↑`/`↓` history · `pgup`/`pgdn` or `shift+↑/↓` scroll · mouse wheel scrolls\n\
          - `@` attach a file · `/` commands · `ctrl+o` expand tool output\n\
+         - `!command` runs it yourself; its output goes to the agent with your next message\n\
          - approvals: `y` once · `a` always (this tool or program) · `n` deny\n\
          - `ctrl+c` clear input / interrupt / quit (twice) · `ctrl+d` quit\n",
     );
