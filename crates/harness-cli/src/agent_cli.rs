@@ -153,8 +153,9 @@ pub struct AgentArgs {
     /// Extra approval rules: `tool:regex` allows, `!tool:regex` denies. Repeatable.
     #[arg(long = "allow", value_name = "RULE")]
     pub rules: Vec<String>,
-    /// Harness to run: `guided` (typed tools, prescriptive prompt), `freehand` (one bash
-    /// tool, meter, self-managed context; best with frontier models), or a JSON config file.
+    /// Harness to run: `flow` (default: the model decides; one bash tool, meter,
+    /// self-managed context), `guided` (typed tools, prescriptive prompt), or a JSON config.
+    /// `freehand` is the old name of `flow`.
     #[arg(long, env = "ARH_HARNESS")]
     pub harness: Option<String>,
     /// Maximum model turns per task (default: the harness's).
@@ -254,7 +255,8 @@ impl AgentArgs {
     }
 
     /// The harness config with command-line overrides applied.
-    /// The harness to run: `--harness`, else the one adopted for this model, else `guided`.
+    /// The harness to run: `--harness`, else the one adopted for this model, else `flow`
+    /// (or `guided` when there is no shell for flow's single tool).
     pub fn harness_spec(&self, spec: &EndpointSpec) -> String {
         if let Some(harness) = &self.harness {
             return harness.clone();
@@ -265,7 +267,11 @@ impl AgentArgs {
             .get(&crate::config::harness_key(&spec.endpoint, &spec.model))
         {
             Some(chosen) if HarnessConfig::load(chosen).is_ok() => chosen.clone(),
-            _ => "guided".to_string(),
+            // Flow's one tool is the shell; without one, the typed tools are all there is.
+            _ if self.read_only || self.sandbox == "off" || self.sandbox == "none" => {
+                "guided".to_string()
+            }
+            _ => "flow".to_string(),
         }
     }
 

@@ -52,7 +52,7 @@ pub struct EvolveArgs {
     /// Parallel task runs.
     #[arg(long, default_value_t = 4)]
     pub jobs: usize,
-    /// Seed configs: presets or JSON files (default: guided and freehand).
+    /// Seed configs: presets or JSON files (default: flow and guided).
     #[arg(long = "seed")]
     pub seeds: Vec<String>,
     /// Print the current frontier and exit.
@@ -215,7 +215,7 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
     // Seeds.
     if existing_candidates(&store).is_empty() {
         let seeds = if args.seeds.is_empty() {
-            vec!["guided".to_string(), "freehand".to_string()]
+            vec!["flow".to_string(), "guided".to_string()]
         } else {
             args.seeds.clone()
         };
@@ -986,7 +986,7 @@ fn proposer_task(count: usize, has_shell: bool, store: &Path) -> String {
 }
 
 const SCHEMA: &str = r#"- name: string
-- mode: "guided" (typed file tools + prescriptive prompt) | "freehand" (one bash tool, descriptive prompt)
+- mode: "flow" (one bash tool, descriptive prompt; the model decides) | "guided" (typed file tools + prescriptive prompt)
 - system_prompt: string or null (replaces the mode's prompt)
 - prompt_appendix: string (added after the prompt; best place for targeted guidance, <= 8000 chars)
 - bootstrap, meter, self_managed_context, decomposition: bool
@@ -1386,7 +1386,7 @@ mod tests {
             "c000"
         );
         assert_eq!(
-            add_candidate(&store, &HarnessConfig::freehand(), None).unwrap(),
+            add_candidate(&store, &HarnessConfig::flow(), None).unwrap(),
             "c001"
         );
         let score = CandidateScore {
@@ -1411,7 +1411,7 @@ mod tests {
         .unwrap();
         let text = refresh_frontier(&store).unwrap();
         assert!(text.contains("| c001 | ★ | 100% |"));
-        assert!(text.contains("freehand (Freehand)"));
+        assert!(text.contains("flow (Flow)"));
         assert!(store.join("frontier.md").exists());
     }
 
@@ -1454,18 +1454,18 @@ mod tests {
     #[test]
     fn adoption_requires_reliability_improvement_and_generalisation() {
         let guided = HarnessConfig::guided();
-        let freehand = HarnessConfig::freehand();
+        let flow = HarnessConfig::flow();
         let brief = HarnessConfig {
             name: "brief".into(),
             prompt_appendix: "be brief".into(),
-            ..HarnessConfig::freehand()
+            ..HarnessConfig::flow()
         };
         // Cheaper at equal reliability, holds up on test: adopt.
         let infos = vec![
             info("c000", guided.clone(), &[true, true], 7_000, None),
             info(
                 "c001",
-                freehand.clone(),
+                flow.clone(),
                 &[true, true],
                 3_000,
                 Some(&[true, true]),
@@ -1476,7 +1476,7 @@ mod tests {
         assert!(adoption.summary.contains("was 100% at 7.0k"));
         // Already the best: keep.
         assert!(
-            choose_adoption(&infos, &freehand, true)
+            choose_adoption(&infos, &flow, true)
                 .unwrap_err()
                 .contains("still the best")
         );
@@ -1485,7 +1485,7 @@ mod tests {
             info("c000", guided.clone(), &[true, true], 7_000, None),
             info(
                 "c001",
-                freehand.clone(),
+                flow.clone(),
                 &[true, true],
                 3_000,
                 Some(&[true, true]),
@@ -1499,7 +1499,7 @@ mod tests {
         );
         // 15% cheaper is within run-to-run noise: keep.
         let infos = vec![
-            info("c000", freehand.clone(), &[true, true], 3_000, None),
+            info("c000", flow.clone(), &[true, true], 3_000, None),
             info(
                 "c001",
                 brief.clone(),
@@ -1509,13 +1509,13 @@ mod tests {
             ),
         ];
         assert!(
-            choose_adoption(&infos, &freehand, true)
+            choose_adoption(&infos, &flow, true)
                 .unwrap_err()
                 .contains("clearly better")
         );
         // Only 5% cheaper: not worth switching.
         let infos = vec![
-            info("c000", freehand.clone(), &[true, true], 3_000, None),
+            info("c000", flow.clone(), &[true, true], 3_000, None),
             info(
                 "c001",
                 brief.clone(),
@@ -1525,7 +1525,7 @@ mod tests {
             ),
         ];
         assert!(
-            choose_adoption(&infos, &freehand, true)
+            choose_adoption(&infos, &flow, true)
                 .unwrap_err()
                 .contains("clearly better")
         );
@@ -1554,7 +1554,7 @@ mod tests {
         // Nothing solved by anyone: unsolved is not "cheaper" (∞ ≤ 0.8·∞ must not count).
         let infos = vec![
             info("c000", guided.clone(), &[false, false], 7_000, None),
-            info("c001", freehand, &[false, false], 1_000, Some(&[false])),
+            info("c001", flow, &[false, false], 1_000, Some(&[false])),
         ];
         assert!(
             choose_adoption(&infos, &guided, true)
@@ -1652,18 +1652,18 @@ mod tests {
     fn identical_proposals_are_duplicates() {
         let store = std::env::temp_dir().join(format!("arh-dup-{}", harness_core::new_id("t")));
         std::fs::create_dir_all(&store).unwrap();
-        add_candidate(&store, &HarnessConfig::freehand(), None).unwrap();
+        add_candidate(&store, &HarnessConfig::flow(), None).unwrap();
         // Same behaviour under another name and in another folder: a duplicate.
         let copy = HarnessConfig {
             name: "renamed".into(),
             notes: "same thing".into(),
             base_dir: Some(store.join("elsewhere")),
-            ..HarnessConfig::freehand()
+            ..HarnessConfig::flow()
         };
         assert_eq!(duplicate_of(&store, &copy).as_deref(), Some("c000"));
         let changed = HarnessConfig {
             prompt_appendix: "be brief".into(),
-            ..HarnessConfig::freehand()
+            ..HarnessConfig::flow()
         };
         assert!(duplicate_of(&store, &changed).is_none());
     }

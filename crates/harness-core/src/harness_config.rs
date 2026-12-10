@@ -5,7 +5,7 @@
 //! - `guided`: typed file tools, a prescriptive coding prompt, a repeat guard, and early
 //!   compaction. This is what weaker models need (Freehand, arXiv 2612.02442, reports the
 //!   prescriptive first-party harnesses winning for Sonnet-5.5-class and smaller models).
-//! - `freehand`: one `bash` tool with a model-chosen timeout, a short descriptive prompt, a
+//! - `flow` (formerly `freehand`): one `bash` tool with a model-chosen timeout, a short descriptive prompt, a
 //!   facts-only meter, a self-managed (editable) context, and last-resort compaction only. For
 //!   frontier models Freehand reports +5.1 points at 49% lower cost than first-party harnesses.
 //!
@@ -34,7 +34,10 @@ use crate::transcript::{Transcript, TranscriptItem};
 #[serde(rename_all = "snake_case")]
 pub enum HarnessMode {
     Guided,
-    Freehand,
+    /// The model decides everything: one `bash` tool, a short prompt, self-managed context.
+    /// Accepts the old name `freehand`.
+    #[serde(alias = "freehand")]
+    Flow,
 }
 
 /// Everything the harness decides for the model, as data.
@@ -180,10 +183,11 @@ impl HarnessConfig {
         }
     }
 
-    pub fn freehand() -> Self {
+    /// The default: the model chooses how to work (after the Freehand paper).
+    pub fn flow() -> Self {
         Self {
-            name: "freehand".into(),
-            mode: HarnessMode::Freehand,
+            name: "flow".into(),
+            mode: HarnessMode::Flow,
             system_prompt: None,
             prompt_appendix: String::new(),
             bootstrap: true,
@@ -208,11 +212,12 @@ impl HarnessConfig {
         }
     }
 
-    /// A preset name (`guided`, `freehand`) or a path to a JSON config.
+    /// A preset name (`flow`, `guided`; `freehand` is the old name of `flow`) or a path to a
+    /// JSON config.
     pub fn load(spec: &str) -> Result<Self, String> {
         match spec {
             "guided" => return Ok(Self::guided()),
-            "freehand" => return Ok(Self::freehand()),
+            "flow" | "freehand" => return Ok(Self::flow()),
             _ => {}
         }
         // A harness is a JSON file or a folder holding config.json plus its scripts.
@@ -223,7 +228,7 @@ impl HarnessConfig {
             path.to_path_buf()
         };
         let text = std::fs::read_to_string(&file)
-            .map_err(|e| format!("harness `{spec}`: not a preset (guided, freehand) and {e}"))?;
+            .map_err(|e| format!("harness `{spec}`: not a preset (flow, guided) and {e}"))?;
         let mut config: Self =
             serde_json::from_str(&text).map_err(|e| format!("harness `{spec}`: {e}"))?;
         config.base_dir = file
@@ -399,7 +404,7 @@ impl HarnessConfig {
         let mut prompt = match (&self.system_prompt, self.mode) {
             (Some(custom), _) => custom.clone(),
             (None, HarnessMode::Guided) => CODING_SYSTEM_PROMPT.to_string(),
-            (None, HarnessMode::Freehand) => freehand_prompt(self.self_managed_context),
+            (None, HarnessMode::Flow) => flow_prompt(self.self_managed_context),
         };
         if self.decomposition {
             prompt.push_str("\n\n");
@@ -540,10 +545,10 @@ impl HarnessConfig {
                     None => Ok((registry, router)),
                 }
             }
-            HarnessMode::Freehand => {
+            HarnessMode::Flow => {
                 if options.shell == ShellBackend::Off || options.read_only {
                     return Err(
-                        "freehand mode needs a shell; drop --read-only/--sandbox off".into(),
+                        "the flow harness needs a shell; drop --read-only/--sandbox off or use --harness guided".into(),
                     );
                 }
                 let root = root
@@ -649,8 +654,7 @@ impl HarnessConfig {
                     self.mode,
                     match self.mode {
                         HarnessMode::Guided => "typed file tools and a prescriptive prompt",
-                        HarnessMode::Freehand =>
-                            "one bash tool, a short prompt, self-managed context",
+                        HarnessMode::Flow => "one bash tool, a short prompt, self-managed context",
                     }
                 )
                 .to_lowercase(),
@@ -871,7 +875,7 @@ more than fits comfortably in your context. `arh -p --approve auto \"subtask\"` 
 sub-agent in this workspace and prints its result. Shell loops can fan these out over many \
 items. Sub-calls start with a fresh context, so pass them everything they need.";
 
-fn freehand_prompt(self_managed: bool) -> String {
+fn flow_prompt(self_managed: bool) -> String {
     let mut prompt = String::from(
         "You are running inside a minimal agent harness. Each turn you may call the `bash` \
          tool. Commands run with `sh` in the workspace root (given below) and return their \
@@ -1181,7 +1185,7 @@ impl<S: Sandbox> LoopHooks for PluginRuntime<S> {
     }
 }
 
-/// Freehand's single tool.
+/// The flow harness's single tool.
 pub fn bash_tool_spec() -> ToolSpec {
     ToolSpec::new(
         "bash",
@@ -1272,7 +1276,7 @@ mod tests {
 
     #[test]
     fn presets_round_trip_and_validate() {
-        for preset in [HarnessConfig::guided(), HarnessConfig::freehand()] {
+        for preset in [HarnessConfig::guided(), HarnessConfig::flow()] {
             preset.validate().unwrap();
             let json = serde_json::to_string(&preset).unwrap();
             let back: HarnessConfig = serde_json::from_str(&json).unwrap();
@@ -1295,10 +1299,10 @@ mod tests {
     }
 
     #[test]
-    fn freehand_is_one_bash_tool_with_a_descriptive_prompt() {
+    fn flow_is_one_bash_tool_with_a_descriptive_prompt() {
         let root = temp_root();
         std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
-        let config = HarnessConfig::freehand();
+        let config = HarnessConfig::flow();
         let options = ToolkitOptions {
             shell: ShellBackend::Process,
             ..ToolkitOptions::default()
@@ -1537,11 +1541,11 @@ mod tests {
     fn describes_changes_in_plain_words() {
         let base = HarnessConfig::guided();
         assert!(base.changes_from(&base).is_empty());
-        let mut next = HarnessConfig::freehand();
+        let mut next = HarnessConfig::flow();
         next.prompt_appendix = "Run the tests before finishing.".into();
         next.hooks.verify = Some("sh verify.sh".into());
         let changes = next.changes_from(&base).join("\n");
-        assert!(changes.contains("mode: guided → freehand"), "{changes}");
+        assert!(changes.contains("mode: guided → flow"), "{changes}");
         assert!(changes.contains("max turns: 40 → 1000"), "{changes}");
         assert!(
             changes.contains("+ Run the tests before finishing."),
@@ -1552,7 +1556,7 @@ mod tests {
 
     #[test]
     fn system_prompt_puts_the_workspace_last() {
-        for config in [HarnessConfig::guided(), HarnessConfig::freehand()] {
+        for config in [HarnessConfig::guided(), HarnessConfig::flow()] {
             let a = config.system_prompt(Path::new("/tmp/project-a"));
             let b = config.system_prompt(Path::new("/tmp/project-b"));
             let shared = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();

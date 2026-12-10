@@ -1,5 +1,7 @@
 # Benchmarks
 
+`flow` is the harness formerly called `freehand`; older tables use the old name.
+
 How the harness performs, measured with its own evaluator: real task workspaces, a sandboxed
 agent run, and an immutable shell `check` that decides success. Numbers are from one model on
 one machine; rerun them for yours (commands below).
@@ -94,7 +96,7 @@ near the 4M limit compacts before the server would reject a request.
 ```bash
 python3 examples/suites/gen_hard.py          # regenerate and verify the suite
 arh evolve --store /tmp/bench --suite examples/suites/hard.jsonl \
-  --iterations 0 --runs 2 --seed guided --seed freehand \
+  --iterations 0 --runs 2 --seed flow --seed guided \
   --seed examples/harnesses/test-first
 arh evolve --store /tmp/bench --show         # the frontier table
 ```
@@ -106,5 +108,5 @@ Comparing agents on SubQ (needs `codex` and `opencode` on PATH and `SUBQ_API_KEY
 
 ```bash
 python3 -I examples/suites/compare_agents.py examples/suites/hard.jsonl /tmp/cmp \
-  arh-freehand,arh-guided,codex,opencode 2 6
+  arh-flow,arh-guided,codex,opencode 2 6
 ```

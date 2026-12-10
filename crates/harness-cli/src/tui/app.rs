@@ -30,7 +30,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/approve", "Approval mode: ask · auto · never"),
     (
         "/harness",
-        "Show or switch the harness (guided, freehand, evolved)",
+        "Show or switch the harness (flow, guided, evolved)",
     ),
     (
         "/improve",
@@ -1889,15 +1889,16 @@ impl App {
     fn open_harness_picker(&mut self) {
         let mut items = vec![
             Item {
-                label: "guided".into(),
-                detail: "typed tools, prescriptive prompt · best for most models".into(),
-                value: "guided".into(),
+                label: "flow".into(),
+                detail: "the model decides: one bash tool, meter, self-managed context · default"
+                    .into(),
+                value: "flow".into(),
                 ..Default::default()
             },
             Item {
-                label: "freehand".into(),
-                detail: "one bash tool, meter, self-managed context · frontier models".into(),
-                value: "freehand".into(),
+                label: "guided".into(),
+                detail: "typed file tools, prescriptive prompt · for weaker models".into(),
+                value: "guided".into(),
                 ..Default::default()
             },
         ];
@@ -1997,7 +1998,7 @@ impl App {
         let current = self.current_harness().harness_spec(&self.spec);
         args.push("--incumbent".into());
         args.push(current.clone());
-        let mut seeds = vec!["guided".to_string(), "freehand".to_string()];
+        let mut seeds = vec!["flow".to_string(), "guided".to_string()];
         if !seeds.contains(&current) {
             seeds.push(current);
         }

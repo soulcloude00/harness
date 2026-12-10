@@ -230,7 +230,7 @@ Front ends: `arh -p` (headless), `arh swarm` (parallel agents, optional git work
 `arh watch`, `arh replay`, and the `harness-tui` crate.
 
 Added in v0.3 (paper-aligned):
-- `harness_config.rs`: the harness as data. `guided` and `freehand` presets, validation (the
+- `harness_config.rs`: the harness as data. `flow` (formerly `freehand`, the default) and `guided` presets, validation (the
   Meta-Harness interface check), prompts, toolkit selection, and the environment bootstrap.
 - Freehand (arXiv 2612.02442): `bash` tool with per-call `timeout_s`, descriptive ~200-word
   prompt, facts-only meter (`LoopConfig::meter`), self-managed context (`Agent::context_file`:

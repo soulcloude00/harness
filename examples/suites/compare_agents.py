@@ -1,7 +1,7 @@
 """Run a suite through several agent CLIs on the same SubQ model and grade with the same checks.
 
 Usage: python3 -I examples/suites/compare_agents.py SUITE OUT_DIR AGENT[,AGENT...] RUNS JOBS
-Agents: arh-freehand, arh-guided, codex, opencode. Needs SUBQ_API_KEY in the environment.
+Agents: arh-flow, arh-guided, codex, opencode (arh-<harness> runs any harness). Needs SUBQ_API_KEY in the environment.
 Codex and OpenCode run with private homes under OUT_DIR (your own configs are not read).
 Set ARH_CMP_MODEL to change the model (default subq-savant-1.4).
 Tokens are normalized to: every input token (uncached + cache read + cache write) + output.

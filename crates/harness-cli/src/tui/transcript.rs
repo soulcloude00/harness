@@ -671,7 +671,7 @@ fn shell_body(output: &str, t: &Theme, limit: usize) -> Vec<Line<'static>> {
     out
 }
 
-/// Freehand's bash output: plain text ending in `[exit N]`.
+/// The flow harness's bash output: plain text ending in `[exit N]`.
 fn bash_body(output: &str, t: &Theme, limit: usize) -> Vec<Line<'static>> {
     let dim = Style::default().fg(t.dim);
     let mut lines: Vec<&str> = output

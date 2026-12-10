@@ -43,7 +43,7 @@ cat build.log | arh -p --no-tools "list the distinct errors"   # one bounded mod
 | `/model` | pick a model (live list with context window, price, owner; `tab` → endpoints) |
 | `/endpoint NAME [URL]` | switch provider: `local`, `anthropic`, `openai`, `gemini`, `openrouter`, `ollama`, `opencode-free`, `demo`, … |
 | `/key KEY` | store an API key for the current endpoint (per endpoint, file mode 0600, never shown) |
-| `/harness` | show or switch the harness: `guided`, `freehand`, or an evolved one |
+| `/harness` | show or switch the harness: `flow` (default), `guided`, or an evolved one |
 | `/improve [N]` | let the harness improve itself (below); `status` · `show ID` · `history` · `stop` |
 | `/memory` | what this project remembers; `search QUERY` · `forget SESSION` · `clear` |
 | `/swarm GOAL` | hand a multi-file build to a background team (below); `/swarm` status · `stop` · `report` · `demo` |
@@ -62,7 +62,7 @@ Keys:
 Settings and the active harness per model live in `~/.config/arh/config.json`. API keys live separately in `keys.json` (mode 0600). Sessions live in `~/.local/share/arh/`.
 
 **Security model**
-- The agent's shell, Freehand's `bash`, every plugin script, and the `/improve` proposer run in a sandbox. On macOS that's Seatbelt, which confines writes to the workspace and **denies reading `keys.json`**, so neither a model nor a prompt injection can read your stored keys.
+- The agent's shell, flow's `bash`, every plugin script, and the `/improve` proposer run in a sandbox. On macOS that's Seatbelt, which confines writes to the workspace and **denies reading `keys.json`**, so neither a model nor a prompt injection can read your stored keys.
 - The shell environment never carries credentials.
 - Destructive commands are always denied.
 - `arh -p` sub-calls made from inside the sandbox get a key only if you turn on `/settings` → *Share key with sub-calls*. Otherwise sub-calls are simply not offered for endpoints that need a key.
@@ -114,7 +114,7 @@ workspace's `AGENTS.md` / `CLAUDE.md`.
 
 `/improve` runs a Meta-Harness search (arXiv 2603.28052) for the model you are using. It can change **anything about the harness that doesn't need recompiling**: prompts and settings, and also **new code**, meaning new tools and loop hooks written as scripts. That's what makes it work the same on any machine where `arh` is installed, with no Rust toolchain.
 
-1. **Seeds.** The `guided` and `freehand` presets, plus your current harness, run against a task suite with executable checks. The suite is your project's `.arh/suite.jsonl` (`/improve init` writes a starter one), or a bundled coding suite.
+1. **Seeds.** The `flow` and `guided` presets, plus your current harness, run against a task suite with executable checks. The suite is your project's `.arh/suite.jsonl` (`/improve init` writes a starter one), or a bundled coding suite.
 2. **Proposals.** A proposer agent reads every candidate's config, scripts, scores, and raw traces, then writes new harness folders. On macOS it also gets a sandboxed shell, confined to its proposals folder, so it can test its scripts. It can write nothing else.
 3. **Validation gate.** Each proposal must pass before it costs any evaluation:
    - the config validates;
@@ -131,7 +131,7 @@ workspace's `AGENTS.md` / `CLAUDE.md`.
    Adoption copies the whole folder (config and scripts) and swaps it in atomically.
 
 **You can watch it.** While a search runs, the chat shows:
-- what it is doing now (for example "round 1/2 · scoring c4 freehand-brief 5/12 · 4✓ 1✗");
+- what it is doing now (for example "round 1/2 · scoring c4 flow-brief 5/12 · 4✓ 1✗");
 - the proposer's reading of the traces: which tasks fail or waste tokens, and why;
 - each proposal's hypothesis and exactly what it changes compared with your harness;
 - every score next to yours ("+17 pts, 61% fewer tokens"), and every rejection with its reason;
@@ -174,15 +174,15 @@ Every plugin runs inside the same sandbox as the agent, with a timeout. Scripts 
 
 ## Harness design: three papers
 
-The harness is one declarative `HarnessConfig` (prompt, tools, compaction, meter, context policy), selected with `/harness`, `--harness guided|freehand|file.json`, or adopted by `/improve`.
+The harness is one declarative `HarnessConfig` (prompt, tools, compaction, meter, context policy), selected with `/harness`, `--harness flow|guided|file.json`, or adopted by `/improve`.
 
-- **Freehand** (Microsoft, arXiv 2612.02442). `freehand` gives the model:
+- **Freehand** (Microsoft, arXiv 2612.02442). The default harness, `flow` (it was called `freehand`; the old name still works), lets the model decide how to work. It gives the model:
   - one `bash` tool, with a timeout the model chooses for each call;
   - a short, descriptive prompt;
   - a facts-only meter line after each turn;
   - a self-managed context: the model may edit its history at `$ARH_CONTEXT`, and every edit is validated, logged, and replayable.
 
-  Compaction is last-resort only. The paper reports frontier models doing better with less scaffolding and weaker ones doing worse, which is why `guided` (typed tools, prescriptive prompt) stays the default until `/improve` finds otherwise for your model.
+  Compaction is last-resort only. The paper reports frontier models doing better with less scaffolding and weaker ones doing worse. In our runs flow matched guided's pass rate at half the tokens or less on both models tested, so it is the default; `guided` (typed tools, prescriptive prompt) remains for weaker models, for `--read-only`, and as an `/improve` seed. On SubQ even flow's short prompt is optional: a no-instructions variant tied it (6.9K vs 7.1K tokens per solve, both 100%).
 - **Meta-Harness** (Stanford/MIT, arXiv 2603.28052): `/improve`, above. The proposer sees raw traces, not summaries, and the evaluator is immutable.
 - **The Mismanaged Geniuses Hypothesis** (Zhang, Li, Khattab, 2026). Decomposition through code:
   - agents can call `arh -p --no-tools "q" < file` (one bounded model call) or `arh -p "subtask"` (a sub-agent) from the shell, and fan them out with `--map` or loops;

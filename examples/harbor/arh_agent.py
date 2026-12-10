@@ -8,7 +8,7 @@ Usage (from the repo root, after building a static Linux binary):
         -a arh_agent:ArhAgent -m openai/subq-savant-1.4 --base-url https://api.subq.ai/v1
 
 `ARH_LINUX_BINARY` overrides the binary path; `ARH_HARNESS` picks the harness (default
-freehand). The run's session log becomes an ATIF trajectory (`trajectory.json`).
+flow). The run's session log becomes an ATIF trajectory (`trajectory.json`).
 """
 
 from __future__ import annotations
@@ -125,7 +125,7 @@ class ArhAgent(BaseInstalledAgent):
     ) -> None:
         env: dict[str, str] = {}
         endpoint = self._endpoint_args(env)
-        harness = os.environ.get("ARH_HARNESS", "freehand")
+        harness = os.environ.get("ARH_HARNESS", "flow")
         var = f"ARH_TASK_{uuid.uuid4().hex.upper()}"
         env[var] = instruction
         logs = self.environment_logs_dir
