@@ -225,6 +225,37 @@ pub struct AgentRun {
     pub cost: Option<CostBreakdown>,
 }
 
+/// Messages the user sent while a run is working. The loop delivers them at its next step,
+/// so the user can redirect the agent without stopping it. Cloning shares the inbox.
+#[derive(Clone, Debug, Default)]
+pub struct Steering(Arc<std::sync::Mutex<std::collections::VecDeque<String>>>);
+
+impl Steering {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&self, text: impl Into<String>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(text.into());
+    }
+
+    /// Take everything waiting.
+    pub fn take(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+}
+
 /// A shareable stop flag. Cloning shares the flag.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
@@ -265,6 +296,7 @@ pub struct Agent<'a> {
     pub observer: Option<&'a mut dyn FnMut(&Event)>,
     /// Cooperative stop flag, checked before each model call, tool call, and retry wait.
     pub cancel: Option<CancelToken>,
+    steering: Option<Steering>,
     /// When set, the live transcript is mirrored to this JSON file after every turn and edits
     /// the model makes to it are validated and adopted before the next call (Freehand's
     /// self-managed context).
@@ -314,6 +346,7 @@ impl<'a> Agent<'a> {
             stream_sink: None,
             observer: None,
             cancel: None,
+            steering: None,
             emitted: 0,
             last_call: None,
             repeats: 0,
@@ -407,6 +440,16 @@ impl<'a> Agent<'a> {
     pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
         self.cancel = Some(cancel);
         self
+    }
+
+    /// Deliver messages the user sends mid-run at the next step (see [`Steering`]).
+    pub fn with_steering(mut self, steering: Steering) -> Self {
+        self.steering = Some(steering);
+        self
+    }
+
+    fn steering_pending(&self) -> bool {
+        self.steering.as_ref().is_some_and(|s| !s.is_empty())
     }
 
     /// Run one task to completion, turn limit, or error. Failures are recorded in the session
@@ -522,6 +565,17 @@ impl<'a> Agent<'a> {
             }
             turns = turn;
             session.record(EventKind::TurnStarted { turn });
+            // Messages the user sent while the last step ran: they join the conversation now,
+            // after the tool results, and the model sees them on this request.
+            for text in self
+                .steering
+                .as_ref()
+                .map(Steering::take)
+                .unwrap_or_default()
+            {
+                session.record(EventKind::UserMessage { text: text.clone() });
+                transcript.push(TranscriptItem::User { text });
+            }
 
             let budget = self.budget();
             let preplan = self.assemble(system, &transcript);
@@ -722,6 +776,16 @@ impl<'a> Agent<'a> {
             }
             truncations = 0;
             carried.clear();
+            // The user said something while this reply was being written: answer that before
+            // ending the run.
+            if reply.tool_calls.is_empty()
+                && self.steering_pending()
+                && turn < self.config.max_turns
+            {
+                session.record(EventKind::TurnFinished { turn });
+                self.flush(&session);
+                continue;
+            }
             if reply.tool_calls.is_empty()
                 && self.config.finish_check
                 && !finish_checked
@@ -2169,6 +2233,81 @@ mod tests {
                 .iter()
                 .any(|event| matches!(&event.kind, EventKind::Compaction { .. }))
         );
+    }
+
+    #[test]
+    fn messages_sent_mid_run_reach_the_model_at_its_next_step() {
+        let tools = registry();
+        let read = ModelReply {
+            tool_calls: vec![ToolCall {
+                id: "r".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+            }],
+            ..ModelReply::default()
+        };
+        let steering = Steering::new();
+        let inbox = steering.clone();
+        // The executor stands in for the user typing while a tool runs.
+        struct Typing(Steering);
+        impl ToolExecutor for Typing {
+            fn execute(&mut self, _call: &ToolCall) -> Result<String, String> {
+                self.0.push("use b.rs instead");
+                Ok("contents".into())
+            }
+        }
+        let mut model = ScriptedModel::new(vec![
+            read,
+            ModelReply::text("switching to b.rs; done"),
+            ModelReply::text("late answer"),
+        ]);
+        let mut executor = Typing(inbox);
+        let mut approver = AutoApprove;
+        let run = Agent::new(
+            generic_autoregressive(),
+            LoopConfig::default(),
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        )
+        .with_steering(steering.clone())
+        .run("fix a.rs", "sys");
+        assert_eq!(run.final_text, "switching to b.rs; done");
+        assert!(format!("{:?}", model.requests[1]).contains("use b.rs instead"));
+        assert!(steering.is_empty());
+        // Recorded as a user message, so the session replays it.
+        assert!(run.session.events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::UserMessage { text } if text == "use b.rs instead"
+        )));
+
+        // A message that lands while the final reply is written keeps the run going.
+        struct TypedDuringReply(Steering, usize);
+        impl ModelClient for TypedDuringReply {
+            fn complete(&mut self, _request: &ModelRequest) -> Result<ModelReply, String> {
+                self.1 += 1;
+                if self.1 == 1 {
+                    self.0.push("one more thing");
+                    Ok(ModelReply::text("done"))
+                } else {
+                    Ok(ModelReply::text("handled the extra thing"))
+                }
+            }
+        }
+        let steering = Steering::new();
+        let mut model = TypedDuringReply(steering.clone(), 0);
+        let run = Agent::new(
+            generic_autoregressive(),
+            LoopConfig::default(),
+            &tools,
+            &mut model,
+            &mut RecordingExecutor::new("x"),
+            &mut approver,
+        )
+        .with_steering(steering)
+        .run("task", "sys");
+        assert_eq!(run.final_text, "handled the extra thing");
     }
 
     #[test]

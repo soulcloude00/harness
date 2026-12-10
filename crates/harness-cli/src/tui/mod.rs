@@ -292,6 +292,7 @@ mod tests {
             out,
             cancel: CancelToken::new(),
             mode: Arc::new(Mutex::new(ApprovalMode::Ask)),
+            steering: harness_core::Steering::new(),
         };
         let spec = EndpointSpec::resolve("demo", None, None, None, true).unwrap();
         let profile = spec.profile(None).unwrap();
@@ -452,7 +453,7 @@ mod tests {
 
     #[test]
     fn slash_menu_and_queueing() {
-        let (mut app, _tx) = app();
+        let (mut app, tx) = app();
         app.on_paste("/mo");
         let text = screen(&mut app);
         assert!(text.contains("/model"), "{text}");
@@ -464,8 +465,13 @@ mod tests {
         app.on_key(crossterm::event::KeyEvent::from(
             crossterm::event::KeyCode::Enter,
         ));
+        // Sent to the running agent (steering), not held until it finishes.
+        assert!(app.queue.is_empty());
+        assert_eq!(app.steering().take(), vec!["next please".to_string()]);
+        // One that arrives too late for the run becomes the next prompt.
+        app.steering().push("late one");
+        tx.send(Out::Late(app.steering().take())).unwrap();
+        app.drain();
         assert_eq!(app.queue.len(), 1);
-        let text = screen(&mut app);
-        assert!(text.contains("queued: next please"));
     }
 }

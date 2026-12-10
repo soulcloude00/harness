@@ -59,6 +59,8 @@ pub enum Out {
     Checkpoint(String, usize),
     /// Text to show as a reply block (reports, side answers).
     Note(String),
+    /// Messages sent mid-run that arrived too late for it; they run next.
+    Late(Vec<String>),
 }
 
 /// Refuses every tool call: side questions answer from what is already known.
@@ -252,6 +254,8 @@ pub struct Handles {
     pub out: Receiver<Out>,
     pub cancel: CancelToken,
     pub mode: Arc<Mutex<ApprovalMode>>,
+    /// Messages for the running agent, delivered at its next step.
+    pub steering: harness_core::Steering,
 }
 
 pub struct Setup {
@@ -269,16 +273,18 @@ pub fn spawn(setup: Setup) -> Result<Handles, String> {
     let (out_tx, out_rx) = channel::<Out>();
     let cancel = CancelToken::new();
     let mode = Arc::new(Mutex::new(setup.mode));
+    let steering = harness_core::Steering::new();
     let handles = Handles {
         cmds: cmd_tx,
         out: out_rx,
         cancel: cancel.clone(),
         mode: Arc::clone(&mode),
+        steering: steering.clone(),
     };
     std::thread::Builder::new()
         .name("arh-agent".into())
         .spawn(move || {
-            if let Err(error) = serve(setup, cmd_rx, out_tx.clone(), cancel, mode) {
+            if let Err(error) = serve(setup, cmd_rx, out_tx.clone(), cancel, mode, steering) {
                 let _ = out_tx.send(Out::Fatal(error));
             }
         })
@@ -292,6 +298,7 @@ fn serve(
     tx: Sender<Out>,
     cancel: CancelToken,
     mode: Arc<Mutex<ApprovalMode>>,
+    steering: harness_core::Steering,
 ) -> Result<(), String> {
     let Setup {
         mut spec,
@@ -402,6 +409,10 @@ fn serve(
                     run.final_text
                 };
                 let _ = tx.send(Out::Note(format!("**btw** · {question}\n\n{answer}")));
+                let late = steering.take();
+                if !late.is_empty() {
+                    let _ = tx.send(Out::Late(late));
+                }
                 // Its own turn limit is an implementation detail, not something to report.
                 let end = match run.end {
                     harness_core::EndReason::Interrupted => harness_core::EndReason::Interrupted,
@@ -461,6 +472,7 @@ fn serve(
                     .with_generation(generation.clone())
                     .with_usage_ledger(ledger.clone())
                     .with_cancel(cancel.clone())
+                    .with_steering(steering.clone())
                     .with_stream_sink(&mut sink)
                     .with_observer(&mut observe)
                     .with_archive(session_file.clone());
@@ -478,6 +490,11 @@ fn serve(
                 }
                 if let Err(error) = harness_core::save_session(&session, &session_file) {
                     let _ = tx.send(Out::Fatal(format!("save session: {error}")));
+                }
+                // Sent after the run's last step: they become the next prompt.
+                let late = steering.take();
+                if !late.is_empty() {
+                    let _ = tx.send(Out::Late(late));
                 }
                 if tx.send(Out::Done(run.end)).is_err() {
                     break;

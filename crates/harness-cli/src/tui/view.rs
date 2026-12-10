@@ -351,7 +351,7 @@ fn draw_activity(frame: &mut Frame, app: &App, area: Rect, spinner: &str, now_ms
             lines.push(Line::from(spans));
         }
     }
-    for (display, _) in app.queue.iter().take(3) {
+    for (display, _) in app.queue.iter().filter(|(d, _)| !d.is_empty()).take(3) {
         lines.push(Line::from(Span::styled(
             format!(
                 "   queued: {}",

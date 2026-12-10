@@ -1052,6 +1052,12 @@ impl App {
             Out::Swarm(goal) => self.start_swarm(goal, false),
             Out::Checkpoint(commit, events) => self.checkpoints.push((commit, events)),
             Out::Note(text) => self.push(Block::Output(text)),
+            Out::Late(messages) => {
+                // Already shown when sent; they run next, before anything queued after them.
+                for task in messages.into_iter().rev() {
+                    self.queue.push_front((String::new(), task));
+                }
+            }
             Out::Harness(name) => {
                 self.harness_name = name;
                 if matches!(self.blocks.first(), Some(Block::Welcome { .. })) {
@@ -1108,6 +1114,12 @@ impl App {
             return;
         }
         self.continue_goal(end);
+    }
+
+    /// The running agent's inbox (messages sent mid-run).
+    #[cfg(test)]
+    pub fn steering(&self) -> &harness_core::Steering {
+        &self.handles.steering
     }
 
     fn goal_command(&mut self, arg: &str) {
@@ -1586,9 +1598,10 @@ impl App {
             task = format!("Commands I ran, for context:\n{shells}\n\n{task}");
         }
         if self.running {
+            // Steering: the running agent sees it at its next step.
             self.push(Block::User(trimmed.to_string()));
-            self.queue.push_back((trimmed.to_string(), task));
-            self.flash("queued · sends when the agent finishes");
+            self.handles.steering.push(task);
+            self.flash("sent · the agent sees it at its next step");
         } else {
             self.start_run(trimmed.to_string(), task, true);
         }
@@ -3383,7 +3396,7 @@ fn help_text() -> String {
     text.push_str(
         "\n**Keys**\n\n\
          - `enter` send · `shift+enter`/`alt+enter`/`ctrl+j` or a trailing `\\` for a new line\n\
-         - `esc` interrupt the agent · messages sent while it works are queued\n\
+         - `esc` interrupt the agent · a message sent while it works reaches it at its next step\n\
          - `↑`/`↓` history · `pgup`/`pgdn` or `shift+↑/↓` scroll · mouse wheel scrolls\n\
          - `@` attach a file · `/` commands · `ctrl+o` expand tool output\n\
          - `!command` runs it yourself; its output goes to the agent with your next message\n\
