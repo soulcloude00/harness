@@ -46,7 +46,7 @@ use crate::agent_cli::{
 };
 
 /// Tools only the orchestrator has.
-pub const ORCHESTRATOR_TOOLS: [&str; 9] = [
+pub const ORCHESTRATOR_TOOLS: [&str; 10] = [
     "spawn_agent",
     "wait",
     "answer_agent",
@@ -56,11 +56,12 @@ pub const ORCHESTRATOR_TOOLS: [&str; 9] = [
     "use_desktop",
     "request_takeover",
     "use_apps",
+    "use_secret",
 ];
 
 /// Tools that never act on the computer, so they run while the person holds it (and must, or a paused run could
 /// never coordinate, ask, or hear back).
-const RUNS_WHILE_HELD: [&str; 11] = [
+const RUNS_WHILE_HELD: [&str; 12] = [
     "wait",
     "answer_agent",
     "message_agent",
@@ -72,6 +73,7 @@ const RUNS_WHILE_HELD: [&str; 11] = [
     "spawn_agent",
     "recall",
     "use_apps",
+    "use_secret",
 ];
 
 const TAKEOVER_NOTE: &str = "When a step needs the person themselves on the screen (a CAPTCHA or other human check, \
@@ -114,6 +116,11 @@ codes in text. While the person holds the computer, actions wait; when they hand
 this computer. Ask for what you need from them with `use_apps`, as a plain request (\"the last 3 emails from Sam \
 about the deck\", \"draft a reply to Sam saying Friday works\"); you get the facts back. Anything it would send or \
 change waits for the person's confirmation.
+- Passwords, API keys, tokens and other secrets come from the person's vault: call `use_secret` with its name \
+(\"GitHub token\", \"login for acme.com\") and why; you get the path of a file that holds it. Use it only where \
+it's needed (e.g. TOKEN=\"$(cat <path>)\" inside the command) and tell sub-agents the path, not the value. Never \
+print, echo, log, copy or save a secret, and never put one in a message or your final answer. Never ask for \
+secrets in text: if the person has none saved, `use_secret` asks them securely.
 - Check results before you trust them. Do not finish while sub-agents are still running.
 - Your final message is what the human receives: the outcome, where the results are, and anything \
 they must do. Lead with the answer; keep it short.";
@@ -145,6 +152,9 @@ pub enum Kind {
     /// Something from the person's own apps and data, which only the host can reach (their mail, calendar, notes,
     /// memory). The host does it and answers with the facts; writes go through the host's own confirmation.
     Apps,
+    /// A secret from the person's vault (a password, an API key). `text` is the secret's name, then a newline and
+    /// why it's needed. The host answers with where to read it (a file path), never the value in the text.
+    Secret,
 }
 
 /// Lines written to stdout with `--json`.
@@ -543,7 +553,7 @@ impl Board {
     ) -> Option<String> {
         match self.host {
             Host::Nobody => None,
-            Host::Console if matches!(kind, Kind::Desktop | Kind::Apps) => None,
+            Host::Console if matches!(kind, Kind::Desktop | Kind::Apps | Kind::Secret) => None,
             Host::Console => console_ask(text, options),
             Host::Json => {
                 let (reply, answer) = channel();
@@ -896,6 +906,7 @@ fn render_question(id: &str, agent: &str, kind: Kind, text: &str) -> String {
         Kind::Desktop => format!("## `{agent}` needs the desktop ({id})\n{text}"),
         Kind::Takeover => format!("## `{agent}` needs the person on the screen ({id})\n{text}"),
         Kind::Apps => format!("## `{agent}` needs the person's apps ({id})\n{text}"),
+        Kind::Secret => format!("## `{agent}` needs a secret ({id})\n{text}"),
         Kind::Approval => format!(
             "## `{agent}` needs approval ({id})\n{text}\nAnswer with answer_agent(question_id=\
              \"{id}\", answer=\"approve\") or a refusal with the reason."
@@ -1064,6 +1075,20 @@ pub fn orchestrator_tool_specs() -> Vec<ToolSpec> {
         ))
         .with_max_result_tokens(6_000),
         allow(ToolSpec::new(
+            "use_secret",
+            "Get a password, API key, token or other secret from the person's vault, without it entering the \
+             conversation. Returns the path of a file that holds the value (read it with $(cat <path>) where it's \
+             used; never print it). If they have none saved under that name, they're asked for it securely.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "What it is, e.g. \"GitHub token\", \"OpenAI API key\", \"login for acme.com\"."},
+                    "reason": {"type": "string", "description": "Why it's needed, in a few words, shown to the person if they're asked."}
+                },
+                "required": ["name", "reason"]
+            }),
+        )),
+        allow(ToolSpec::new(
             "use_desktop",
             "Turn on this computer's desktop (screen, mouse, keyboard) for steps that cannot be done headless. \
              Returns how to reach it (e.g. the DISPLAY to use). Don't call it for work a shell or headless browser can do.",
@@ -1223,6 +1248,18 @@ impl ToolExecutor for OrchestratorTools {
                     None => "The person's apps can't be reached from here right now. Carry on without them and \
                              say in your final answer what you couldn't check."
                         .to_string(),
+                })
+            }
+            "use_secret" => {
+                let name = text_arg(call, "name")?.trim();
+                let reason = text_arg(call, "reason")?.trim();
+                let request = format!("{}\n{}", name.replace('\n', " "), reason);
+                Ok(match board.ask_host(Kind::Secret, &request, &[]) {
+                    Some(answer) => answer,
+                    None => format!(
+                        "No vault can be reached from here, so `{name}` isn't available. Don't ask for it in text; \
+                         carry on without it and say in your final answer what needs it."
+                    ),
                 })
             }
             "use_desktop" => {
@@ -2062,6 +2099,57 @@ mod tests {
         })
         .unwrap();
         assert_eq!(line["kind"], "apps");
+    }
+
+    #[test]
+    fn secrets_come_from_the_host_as_a_file_never_as_text() {
+        let (board, capture) = board_with(Host::Json, Arc::new(|_, _, _, _, _| done("")));
+        let asker = Arc::clone(&board);
+        let handle = std::thread::spawn(move || {
+            OrchestratorTools { board: asker }
+                .execute(&call(
+                    "use_secret",
+                    json!({"name": "GitHub token", "reason": "push the fix"}),
+                ))
+                .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let id = loop {
+            if let Some(Outbound::Question { id, kind, text, .. }) = capture.lines().last().cloned()
+            {
+                assert_eq!(kind, Kind::Secret);
+                assert_eq!(text, "GitHub token\npush the fix");
+                break id;
+            }
+            assert!(Instant::now() < deadline, "no secret request was sent");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        board
+            .handle(Inbound::Answer {
+                id,
+                text: "It's in /tmp/s/github-token.".into(),
+            })
+            .unwrap();
+        assert_eq!(handle.join().unwrap(), "It's in /tmp/s/github-token.");
+        let line = serde_json::to_value(Outbound::Question {
+            id: "h1".into(),
+            kind: Kind::Secret,
+            text: "t".into(),
+            options: vec![],
+            default: None,
+        })
+        .unwrap();
+        assert_eq!(line["kind"], "secret");
+        // With nobody to ask, the run hears there's no vault, and is told not to ask in text.
+        let (alone, _) = board_with(Host::Json, Arc::new(|_, _, _, _, _| done("")));
+        alone.host_gone();
+        let said = OrchestratorTools { board: alone }
+            .execute(&call(
+                "use_secret",
+                json!({"name": "GitHub token", "reason": "x"}),
+            ))
+            .unwrap();
+        assert!(said.contains("No vault") && said.contains("Don't ask for it in text"));
     }
 
     #[test]

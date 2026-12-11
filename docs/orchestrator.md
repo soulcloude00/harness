@@ -32,6 +32,7 @@ Endpoint, model, harness and sandbox flags are the usual `arh` ones; every sub-a
 | `ask_main {question, options?, default?}` | Ask the host. `default`: what happens if nobody answers in time (the host decides when) |
 | `use_desktop {reason}` | Ask the host to turn this computer's screen on; the answer says how to reach it (e.g. `DISPLAY=:0`) |
 | `request_takeover {reason}` | A person must do a step on screen (CAPTCHA, sign-in, code, payment); blocks until they hand back |
+| `use_secret {name, reason}` | A password, API key or token from the person's vault, without it entering the conversation: the host answers with the path of a file holding it (or asks the person securely if nothing is saved). Never printed or put in a message |
 | `use_apps {request}` | Something from the person's own apps and data (mail, calendar, notes, memory), which only the host can reach; returns the facts. Sends and changes wait for the person's confirmation on the host's side |
 
 Sub-agents get the normal toolkit plus `ask_orchestrator {question}` and `request_takeover {reason}`. Their tool calls
@@ -48,7 +49,7 @@ Out (stdout, one object per line, `type` is the tag):
 | `agent_started {agent, task}` · `agent_finished {agent, ok, end, text}` | sub-agents |
 | `progress {agent, text}` | a tool call or error (with `-v`, replies too), for a live view |
 | `agent_question {id, agent, kind, text}` | a sub-agent asked the orchestrator (informational) |
-| `question {id, kind, text, options, default?}` | **the host must answer** (`kind`: `question`, `approval`, `desktop`, `takeover`, `apps`) |
+| `question {id, kind, text, options, default?}` | **the host must answer** (`kind`: `question`, `approval`, `desktop`, `takeover`, `apps`, `secret`; for `secret`, `text` is the name, a newline, then why) |
 | `final {ok, end, text, turns, usage, cost, run_dir}` | last line; `text` is the orchestrator's report |
 
 In (stdin):
