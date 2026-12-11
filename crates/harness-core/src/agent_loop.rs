@@ -822,6 +822,20 @@ impl<'a> Agent<'a> {
                 self.flush(&session);
                 continue;
             }
+            // Out of retries and still nothing: the run failed. Calling it "completed" lets a
+            // caller (best-of-N, a benchmark) take an empty run for a finished one.
+            if reply.tool_calls.is_empty() && reply.text.trim().is_empty() {
+                session.record(EventKind::Error {
+                    message: format!(
+                        "no answer: {} empty replies in a row (reasoning used the whole output \
+                         budget each time)",
+                        empty_retries + 1
+                    ),
+                });
+                end = EndReason::Error;
+                session.record(EventKind::TurnFinished { turn });
+                break;
+            }
             if reply.tool_calls.is_empty()
                 && self.config.finish_check
                 && !finish_checked
@@ -2629,6 +2643,44 @@ mod tests {
         assert!(run.session.events.iter().any(|event| matches!(
             &event.kind,
             EventKind::Error { message } if message.contains("retrying with 8192")
+        )));
+    }
+
+    #[test]
+    fn a_run_that_never_answers_ends_as_an_error_not_completed() {
+        let tools = registry();
+        let empty = || ModelReply {
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 4_096,
+                ..Usage::default()
+            },
+            ..ModelReply::default()
+        };
+        let mut model = ScriptedModel::new((0..6).map(|_| empty()).collect());
+        let mut executor = RecordingExecutor::new("x");
+        let mut approver = DenyAsk;
+        let mut generation = GenerationRequest::autoregressive();
+        generation.stop.max_tokens = 4_096;
+        let run = Agent::new(
+            generic_autoregressive(),
+            LoopConfig {
+                finish_check: true,
+                ..LoopConfig::default()
+            },
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        )
+        .with_generation(generation)
+        .run("solve it", "sys");
+        assert_eq!(run.end, EndReason::Error);
+        assert!(run.final_text.is_empty());
+        // The finish check never fired on an empty reply.
+        assert!(!run.session.events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Nudge { reason, .. } if reason == "finish_check"
         )));
     }
 

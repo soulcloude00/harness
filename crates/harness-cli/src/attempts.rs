@@ -294,14 +294,28 @@ pub fn best_of(
 
 /// Pick an attempt: verified ones first, then completed ones; a judge breaks ties.
 fn choose(endpoint: &EndpointArgs, task: &str, results: &[Attempt]) -> (usize, String) {
+    // An attempt with no answer and no file changes did nothing; never keep it over one that
+    // did something.
+    let did_something =
+        |a: &Attempt| !a.answer.trim().is_empty() || a.changes.trim() != "(no file changes)";
+    let candidates: Vec<usize> = (0..results.len())
+        .filter(|&i| did_something(&results[i]))
+        .collect();
+    if candidates.len() == 1 {
+        return (candidates[0], "the only one that produced anything".into());
+    }
     let pool: Vec<usize> = if results.iter().any(|a| a.verified == Some(true)) {
         (0..results.len())
             .filter(|&i| results[i].verified == Some(true))
             .collect()
-    } else if results.iter().any(|a| a.completed) {
-        (0..results.len())
+    } else if candidates.iter().any(|&i| results[i].completed) {
+        candidates
+            .iter()
+            .copied()
             .filter(|&i| results[i].completed)
             .collect()
+    } else if !candidates.is_empty() {
+        candidates
     } else {
         (0..results.len()).collect()
     };
@@ -348,10 +362,14 @@ fn judge(
     let mut client = spec.client();
     let mut executor = ToolRouter::new();
     let mut approver = AutoApprove;
+    // Reasoning models think at length before comparing several long attempts; the default
+    // 4K budget can go entirely to reasoning and leave no verdict.
+    let mut generation = harness_core::GenerationRequest::autoregressive();
+    generation.stop.max_tokens = 32_768;
     let run = Agent::new(
         profile,
         LoopConfig {
-            max_turns: 2,
+            max_turns: 4,
             ..LoopConfig::default()
         },
         &tools,
@@ -359,6 +377,7 @@ fn judge(
         &mut executor,
         &mut approver,
     )
+    .with_generation(generation)
     .run(&prompt, JUDGE_SYSTEM);
     let text = run.final_text;
     let number = text
