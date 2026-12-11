@@ -46,14 +46,38 @@ use crate::agent_cli::{
 };
 
 /// Tools only the orchestrator has.
-pub const ORCHESTRATOR_TOOLS: [&str; 6] = [
+pub const ORCHESTRATOR_TOOLS: [&str; 9] = [
     "spawn_agent",
     "wait",
     "answer_agent",
     "message_agent",
     "cancel_agent",
     "ask_main",
+    "use_desktop",
+    "request_takeover",
+    "use_apps",
 ];
+
+/// Tools that never act on the computer, so they run while the person holds it (and must, or a paused run could
+/// never coordinate, ask, or hear back).
+const RUNS_WHILE_HELD: [&str; 11] = [
+    "wait",
+    "answer_agent",
+    "message_agent",
+    "cancel_agent",
+    "ask_main",
+    "use_desktop",
+    "request_takeover",
+    "ask_orchestrator",
+    "spawn_agent",
+    "recall",
+    "use_apps",
+];
+
+const TAKEOVER_NOTE: &str = "When a step needs the person themselves on the screen (a CAPTCHA or other human check, \
+signing in, a one-time code, a payment), call `request_takeover` saying exactly what they need to do. Never ask for \
+passwords or codes in text. While the person holds the computer your actions wait; when they hand it back, look at \
+the screen again before acting, since things may have changed.";
 
 /// The longest a single `wait` blocks before reporting "still running".
 const MAX_WAIT_SECS: u64 = 900;
@@ -79,6 +103,17 @@ reason. Use `message_agent` to redirect a working agent and `cancel_agent` to st
 facts you cannot get: irreversible or outward-facing actions (sending messages, payments, \
 deleting their data), confidential matters, or real ambiguity about what they want. Ask one \
 clear question with options when you can.
+- Work headless by default: the shell, scripts, command-line tools and a headless browser cover almost \
+everything. Only when a step truly needs a screen (a site that blocks headless browsers, a desktop app, checking \
+how something looks, filling a form by clicking) call `use_desktop` with the reason; it turns on this computer's \
+desktop and tells you how to reach it, and you pass that on to the sub-agents that need it.
+- When a step needs the person themselves on the screen (a CAPTCHA or other human check, signing in, a \
+one-time code, a payment), call `request_takeover` saying exactly what they need to do; never ask for passwords or \
+codes in text. While the person holds the computer, actions wait; when they hand it back, look again before acting.
+- The person's own apps and data (their email, calendar, notes, contacts, what they told the assistant) are not on \
+this computer. Ask for what you need from them with `use_apps`, as a plain request (\"the last 3 emails from Sam \
+about the deck\", \"draft a reply to Sam saying Friday works\"); you get the facts back. Anything it would send or \
+change waits for the person's confirmation.
 - Check results before you trust them. Do not finish while sub-agents are still running.
 - Your final message is what the human receives: the outcome, where the results are, and anything \
 they must do. Lead with the answer; keep it short.";
@@ -91,7 +126,7 @@ fn sub_agent_note(name: &str) -> String {
          instead of guessing; it answers or gets the answer from above. Some tool calls need \
          approval; those go to the orchestrator automatically. Your final message is your \
          report to the orchestrator: what you did, what you found (with paths), and anything \
-         left undone."
+         left undone. {TAKEOVER_NOTE}"
     )
 }
 
@@ -102,6 +137,14 @@ fn sub_agent_note(name: &str) -> String {
 pub enum Kind {
     Question,
     Approval,
+    /// The run needs a screen: the host starts the computer's desktop and answers how to reach it.
+    Desktop,
+    /// The person must do a step on the screen themselves (a CAPTCHA, a sign-in, a code, a payment). The host
+    /// hands them control and answers when they give it back.
+    Takeover,
+    /// Something from the person's own apps and data, which only the host can reach (their mail, calendar, notes,
+    /// memory). The host does it and answers with the facts; writes go through the host's own confirmation.
+    Apps,
 }
 
 /// Lines written to stdout with `--json`.
@@ -133,6 +176,9 @@ pub enum Outbound {
         kind: Kind,
         text: String,
         options: Vec<String>,
+        /// What the run will do if nobody answers in time (the host decides when that is).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<String>,
     },
     AgentFinished {
         agent: String,
@@ -155,9 +201,21 @@ pub enum Outbound {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Inbound {
-    Answer { id: String, text: String },
-    Message { text: String },
+    Answer {
+        id: String,
+        text: String,
+    },
+    Message {
+        text: String,
+    },
     Cancel,
+    /// The person took control of the computer: agents' actions wait until `resume`.
+    Pause,
+    /// The person handed the computer back, optionally saying what they did.
+    Resume {
+        #[serde(default)]
+        note: Option<String>,
+    },
 }
 
 /// Where protocol lines go.
@@ -246,6 +304,8 @@ struct State {
     waiting: bool,
     handles: Vec<JoinHandle<()>>,
     usage: Usage,
+    /// The person holds the computer: actions wait (see `Gated`).
+    paused: bool,
 }
 
 /// Runs one sub-agent to completion on the calling thread (already a fresh thread).
@@ -458,8 +518,32 @@ impl Board {
     /// The orchestrator asks the main agent (or the person at the terminal). `None` means
     /// nobody answered.
     pub fn ask_host(&self, kind: Kind, text: &str, options: &[String]) -> Option<String> {
+        self.ask_host_with(kind, text, options, None)
+    }
+
+    /// [`Board::ask_host`] with the answer the run would take if nobody replies in time.
+    pub fn ask_host_with(
+        &self,
+        kind: Kind,
+        text: &str,
+        options: &[String],
+        default: Option<&str>,
+    ) -> Option<String> {
+        self.ask_host_for(kind, text, options, default, None)
+    }
+
+    /// Asked on behalf of one agent: stopping that agent (`cancel`) withdraws the question too.
+    pub fn ask_host_for(
+        &self,
+        kind: Kind,
+        text: &str,
+        options: &[String],
+        default: Option<&str>,
+        cancel: Option<&CancelToken>,
+    ) -> Option<String> {
         match self.host {
             Host::Nobody => None,
+            Host::Console if matches!(kind, Kind::Desktop | Kind::Apps) => None,
             Host::Console => console_ask(text, options),
             Host::Json => {
                 let (reply, answer) = channel();
@@ -477,12 +561,18 @@ impl Board {
                     kind,
                     text: text.to_string(),
                     options: options.to_vec(),
+                    default: default.map(str::to_string),
                 });
                 let answer = loop {
                     match answer.recv_timeout(POLL) {
                         Ok(text) => break Some(text),
                         Err(RecvTimeoutError::Disconnected) => break None,
-                        Err(RecvTimeoutError::Timeout) if self.cancel.is_cancelled() => break None,
+                        Err(RecvTimeoutError::Timeout)
+                            if self.cancel.is_cancelled()
+                                || cancel.is_some_and(CancelToken::is_cancelled) =>
+                        {
+                            break None;
+                        }
                         Err(RecvTimeoutError::Timeout) => {}
                     }
                 };
@@ -515,7 +605,66 @@ impl Board {
                 self.stop();
                 Ok(())
             }
+            Inbound::Pause => {
+                self.hold(true, None);
+                Ok(())
+            }
+            Inbound::Resume { note } => {
+                self.hold(false, note.as_deref());
+                Ok(())
+            }
         }
+    }
+
+    /// The person took (`true`) or handed back (`false`) the computer. Every agent hears it at its next step.
+    pub fn hold(&self, held: bool, note: Option<&str>) {
+        let mut state = self.lock();
+        if state.paused == held {
+            return;
+        }
+        state.paused = held;
+        let text = if held {
+            "[The person took control of the computer. Your actions wait until they hand it back.]"
+                .to_string()
+        } else {
+            let said = note
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(|n| format!(" and said: {n}"))
+                .unwrap_or_default();
+            format!(
+                "[The person handed the computer back{said}. Things on it may have changed: look again before acting.]"
+            )
+        };
+        for member in state.agents.values() {
+            if matches!(member.status, Status::Running) {
+                member.steering.push(text.clone());
+            }
+        }
+        drop(state);
+        self.inbox.push(text);
+        self.wake.notify_all();
+    }
+
+    #[cfg(test)]
+    pub fn is_held(&self) -> bool {
+        self.lock().paused
+    }
+
+    /// Block while the person holds the computer. `false` when the run or this agent was stopped meanwhile.
+    pub fn wait_unheld(&self, cancel: &CancelToken) -> bool {
+        let mut state = self.lock();
+        while state.paused {
+            if cancel.is_cancelled() || self.cancel.is_cancelled() {
+                return false;
+            }
+            state = self
+                .wake
+                .wait_timeout(state, POLL)
+                .map(|(guard, _)| guard)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
+        true
     }
 
     /// The host went away: nobody will answer from now on.
@@ -523,6 +672,12 @@ impl Board {
         let mut state = self.lock();
         state.host_gone = true;
         state.host_waiting.clear();
+        let held = state.paused;
+        drop(state);
+        // Nobody is left to hand the computer back: don't keep the agents paused for a person who's gone.
+        if held {
+            self.hold(false, Some("(the session ended)"));
+        }
     }
 
     /// Stop the orchestrator and every sub-agent.
@@ -738,6 +893,9 @@ fn render_question(id: &str, agent: &str, kind: Kind, text: &str) -> String {
         Kind::Question => format!(
             "## `{agent}` asks ({id})\n{text}\nAnswer with answer_agent(question_id=\"{id}\")."
         ),
+        Kind::Desktop => format!("## `{agent}` needs the desktop ({id})\n{text}"),
+        Kind::Takeover => format!("## `{agent}` needs the person on the screen ({id})\n{text}"),
+        Kind::Apps => format!("## `{agent}` needs the person's apps ({id})\n{text}"),
         Kind::Approval => format!(
             "## `{agent}` needs approval ({id})\n{text}\nAnswer with answer_agent(question_id=\
              \"{id}\", answer=\"approve\") or a refusal with the reason."
@@ -892,6 +1050,29 @@ pub fn orchestrator_tool_specs() -> Vec<ToolSpec> {
                 "required": ["agent"]
             }),
         )),
+        takeover_spec(),
+        allow(ToolSpec::new(
+            "use_apps",
+            "Get something from the person's own apps and data (email, calendar, notes, contacts, their memory) \
+             or ask for something to be done there. Plain words, one request. Returns the facts; sending or \
+             changing anything waits for the person's confirmation.",
+            json!({
+                "type": "object",
+                "properties": {"request": {"type": "string", "description": "What you need, e.g. \"the dates of my next two flights from my email\"."}},
+                "required": ["request"]
+            }),
+        ))
+        .with_max_result_tokens(6_000),
+        allow(ToolSpec::new(
+            "use_desktop",
+            "Turn on this computer's desktop (screen, mouse, keyboard) for steps that cannot be done headless. \
+             Returns how to reach it (e.g. the DISPLAY to use). Don't call it for work a shell or headless browser can do.",
+            json!({
+                "type": "object",
+                "properties": {"reason": {"type": "string", "description": "What needs the screen."}},
+                "required": ["reason"]
+            }),
+        )),
         allow(ToolSpec::new(
             "ask_main",
             "Ask the main agent, who speaks for the human. Only for what you cannot decide: \
@@ -901,12 +1082,72 @@ pub fn orchestrator_tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "question": {"type": "string"},
-                    "options": {"type": "array", "items": {"type": "string"}, "description": "Choices, when there are a few."}
+                    "options": {"type": "array", "items": {"type": "string"}, "description": "Choices, when there are a few."},
+                    "default": {"type": "string", "description": "What you'll do if nobody answers in time: always give one when there's a sensible choice, so the job never stalls."}
                 },
                 "required": ["question"]
             }),
         )),
     ]
+}
+
+pub fn takeover_spec() -> ToolSpec {
+    ToolSpec::new(
+        "request_takeover",
+        "Hand the computer to the person for a step only they can do on the screen: a CAPTCHA or other human check, \
+         signing in, a one-time code, a payment. Say exactly what they need to do. Blocks until they hand it back.",
+        json!({
+            "type": "object",
+            "properties": {"reason": {"type": "string", "description": "What they need to do, e.g. \"sign in to your bank\"."}},
+            "required": ["reason"]
+        }),
+    )
+    .with_permission(Permission::Allow)
+    .with_read_only(false)
+}
+
+fn takeover(
+    board: &Board,
+    call: &ToolCall,
+    cancel: Option<&CancelToken>,
+) -> Result<String, String> {
+    let reason = text_arg(call, "reason")?;
+    Ok(match board.ask_host_for(Kind::Takeover, reason, &[], None, cancel) {
+        Some(answer) => format!(
+            "The person handed the computer back: {answer}. Look at the screen again before carrying on."
+        ),
+        None => "Nobody could take over right now. Skip this step if you can; otherwise stop and say in your \
+                 report what needs the person."
+            .to_string(),
+    })
+}
+
+/// Holds back actions on the computer while the person controls it.
+pub struct Gated<E> {
+    pub inner: E,
+    pub board: Arc<Board>,
+    pub cancel: CancelToken,
+}
+
+impl<E: ToolExecutor> ToolExecutor for Gated<E> {
+    fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+        if !RUNS_WHILE_HELD.contains(&call.name.as_str()) && !self.board.wait_unheld(&self.cancel) {
+            return Err("stopped while the person held the computer".into());
+        }
+        self.inner.execute(call)
+    }
+}
+
+/// A sub-agent's `request_takeover`: straight to the person, like a sign-in in dusk/OpenMausBot (no bot decides it).
+struct TakeoverTool {
+    board: Arc<Board>,
+    cancel: Option<CancelToken>,
+}
+
+impl ToolExecutor for TakeoverTool {
+    fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+        takeover(&self.board, call, self.cancel.as_ref())
+    }
 }
 
 pub fn ask_orchestrator_spec() -> ToolSpec {
@@ -974,6 +1215,25 @@ impl ToolExecutor for OrchestratorTools {
             }
             "message_agent" => board.message(text_arg(call, "agent")?, text_arg(call, "text")?),
             "cancel_agent" => board.cancel_agent(text_arg(call, "agent")?),
+            "request_takeover" => takeover(board, call, None),
+            "use_apps" => {
+                let request = text_arg(call, "request")?;
+                Ok(match board.ask_host(Kind::Apps, request, &[]) {
+                    Some(answer) => answer,
+                    None => "The person's apps can't be reached from here right now. Carry on without them and \
+                             say in your final answer what you couldn't check."
+                        .to_string(),
+                })
+            }
+            "use_desktop" => {
+                let reason = text_arg(call, "reason")?;
+                Ok(match board.ask_host(Kind::Desktop, reason, &[]) {
+                    Some(answer) => answer,
+                    None => "No desktop is available on this computer. Do it headless if you can; otherwise say \
+                             in your final answer what needs a screen."
+                        .to_string(),
+                })
+            }
             "ask_main" => {
                 let question = text_arg(call, "question")?;
                 let options: Vec<String> = call
@@ -987,13 +1247,18 @@ impl ToolExecutor for OrchestratorTools {
                             .collect()
                     })
                     .unwrap_or_default();
-                Ok(match board.ask_host(Kind::Question, question, &options) {
-                    Some(answer) => format!("The main agent answered: {answer}"),
-                    None => "Nobody above you is available. Make the call yourself, choosing the \
+                let default = call.arguments.get("default").and_then(Value::as_str);
+                Ok(
+                    match board.ask_host_with(Kind::Question, question, &options, default) {
+                        Some(answer) => format!("The main agent answered: {answer}"),
+                        None => {
+                            "Nobody above you is available. Make the call yourself, choosing the \
                              safest reasonable option, and state the assumption in your final \
                              answer."
-                        .to_string(),
-                })
+                                .to_string()
+                        }
+                    },
+                )
             }
             other => Err(format!("unknown orchestrator tool `{other}`")),
         }
@@ -1065,14 +1330,27 @@ fn real_spawner(
                 ..
             } = agent.prepare(&root, &spec)?;
             tools.register(ask_orchestrator_spec());
-            let mut executor = executor.route(
-                ["ask_orchestrator"],
-                AskTool {
-                    board: Arc::clone(board),
-                    agent: name.to_string(),
-                    cancel: cancel.clone(),
-                },
-            );
+            tools.register(takeover_spec());
+            let mut executor = Gated {
+                inner: executor
+                    .route(
+                        ["ask_orchestrator"],
+                        AskTool {
+                            board: Arc::clone(board),
+                            agent: name.to_string(),
+                            cancel: cancel.clone(),
+                        },
+                    )
+                    .route(
+                        ["request_takeover"],
+                        TakeoverTool {
+                            board: Arc::clone(board),
+                            cancel: Some(cancel.clone()),
+                        },
+                    ),
+                board: Arc::clone(board),
+                cancel: cancel.clone(),
+            };
             system.push_str(&sub_agent_note(name));
             let fallback: Box<dyn Approver> = match approve {
                 ApprovalMode::Ask => Box::new(ToOrchestrator {
@@ -1224,12 +1502,16 @@ pub fn run(
     for spec in orchestrator_tool_specs() {
         tools.register(spec);
     }
-    let mut executor = executor.route(
-        ORCHESTRATOR_TOOLS,
-        OrchestratorTools {
-            board: Arc::clone(&board),
-        },
-    );
+    let mut executor = Gated {
+        inner: executor.route(
+            ORCHESTRATOR_TOOLS,
+            OrchestratorTools {
+                board: Arc::clone(&board),
+            },
+        ),
+        board: Arc::clone(&board),
+        cancel: board.cancel.clone(),
+    };
     system.push_str("\n\n");
     system.push_str(ORCHESTRATOR_NOTE);
     // Coordination takes turns of its own; give the orchestrator room.
@@ -1533,14 +1815,21 @@ mod tests {
             tools
                 .execute(&call(
                     "ask_main",
-                    json!({"question": "Send the email to Sam?", "options": ["send", "hold"]}),
+                    json!({"question": "Send the email to Sam?", "options": ["send", "hold"], "default": "hold"}),
                 ))
                 .unwrap()
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         let id = loop {
-            if let Some(Outbound::Question { id, options, .. }) = capture.lines().last().cloned() {
+            if let Some(Outbound::Question {
+                id,
+                options,
+                default,
+                ..
+            }) = capture.lines().last().cloned()
+            {
                 assert_eq!(options, ["send", "hold"]);
+                assert_eq!(default.as_deref(), Some("hold"));
                 break id;
             }
             assert!(Instant::now() < deadline, "no question was sent");
@@ -1559,6 +1848,220 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_desktop_is_requested_from_the_host() {
+        let (board, capture) = board_with(Host::Json, Arc::new(|_, _, _, _, _| done("")));
+        let asker = Arc::clone(&board);
+        let handle = std::thread::spawn(move || {
+            OrchestratorTools { board: asker }
+                .execute(&call(
+                    "use_desktop",
+                    json!({"reason": "the site blocks headless browsers"}),
+                ))
+                .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let id = loop {
+            if let Some(Outbound::Question { id, kind, text, .. }) = capture.lines().last().cloned()
+            {
+                assert_eq!(kind, Kind::Desktop);
+                assert!(text.contains("blocks headless"));
+                break id;
+            }
+            assert!(Instant::now() < deadline, "no desktop request was sent");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        board
+            .handle(Inbound::Answer {
+                id,
+                text: "The desktop is on: DISPLAY=:0".into(),
+            })
+            .unwrap();
+        assert_eq!(handle.join().unwrap(), "The desktop is on: DISPLAY=:0");
+        // Without anyone to start it, the run carries on headless.
+        let (board, _) = board_with(Host::Nobody, Arc::new(|_, _, _, _, _| done("")));
+        let answer = OrchestratorTools { board }
+            .execute(&call("use_desktop", json!({"reason": "x"})))
+            .unwrap();
+        assert!(answer.starts_with("No desktop is available"));
+    }
+
+    struct Counter(Arc<Mutex<Vec<String>>>);
+
+    impl ToolExecutor for Counter {
+        fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+            self.0.lock().unwrap().push(call.name.clone());
+            Ok("ran".into())
+        }
+    }
+
+    #[test]
+    fn actions_wait_while_the_person_holds_the_computer() {
+        let (board, _) = board_with(
+            Host::Json,
+            Arc::new(|_, _, _, cancel, _| {
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                done("")
+            }),
+        );
+        board.spawn_agent(Some("helper"), "browse").unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let gated = |board: &Arc<Board>| Gated {
+            inner: Counter(Arc::clone(&ran)),
+            board: Arc::clone(board),
+            cancel: CancelToken::new(),
+        };
+        board.handle(Inbound::Pause).unwrap();
+        assert!(board.is_held());
+        let mut shell = gated(&board);
+        let handle =
+            std::thread::spawn(move || shell.execute(&call("shell", json!({"command": "ls"}))));
+        // Coordination still runs while the person holds it.
+        gated(&board)
+            .execute(&call("message_agent", json!({})))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            *ran.lock().unwrap(),
+            ["message_agent"],
+            "the shell call waited"
+        );
+        let held_note = board.inbox.take();
+        assert!(held_note[0].contains("took control"));
+        board
+            .handle(serde_json::from_str(r#"{"type":"resume","note":"signed in"}"#).unwrap())
+            .unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), "ran");
+        assert_eq!(*ran.lock().unwrap(), ["message_agent", "shell"]);
+        assert!(board.inbox.take()[0].contains("handed the computer back and said: signed in"));
+        board.stop();
+        board.join(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_held_computer_does_not_trap_a_cancelled_run() {
+        let (board, _) = board_with(Host::Json, Arc::new(|_, _, _, _, _| done("")));
+        board.hold(true, None);
+        let cancel = CancelToken::new();
+        let mut gated = Gated {
+            inner: Counter(Arc::new(Mutex::new(Vec::new()))),
+            board: Arc::clone(&board),
+            cancel: cancel.clone(),
+        };
+        cancel.cancel();
+        assert!(gated.execute(&call("shell", json!({}))).is_err());
+    }
+
+    #[test]
+    fn agents_hand_the_screen_to_the_person_through_the_host() {
+        let (board, capture) = board_with(Host::Json, Arc::new(|_, _, _, _, _| done("")));
+        let asker = Arc::clone(&board);
+        let handle = std::thread::spawn(move || {
+            TakeoverTool {
+                board: asker,
+                cancel: None,
+            }
+            .execute(&call(
+                "request_takeover",
+                json!({"reason": "solve the CAPTCHA on the login page"}),
+            ))
+            .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let id = loop {
+            if let Some(Outbound::Question { id, kind, text, .. }) = capture.lines().last().cloned()
+            {
+                assert_eq!(kind, Kind::Takeover);
+                assert!(text.contains("CAPTCHA"));
+                break id;
+            }
+            assert!(Instant::now() < deadline, "no takeover request was sent");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        board
+            .handle(Inbound::Answer {
+                id,
+                text: "done, I'm signed in".into(),
+            })
+            .unwrap();
+        assert!(
+            handle
+                .join()
+                .unwrap()
+                .starts_with("The person handed the computer back: done")
+        );
+    }
+
+    #[test]
+    fn a_hold_ends_when_the_host_goes_away() {
+        let (board, _) = board_with(Host::Json, Arc::new(|_, _, _, _, _| done("")));
+        board.handle(Inbound::Pause).unwrap();
+        assert!(board.is_held());
+        board.host_gone();
+        assert!(!board.is_held());
+        assert!(board.wait_unheld(&CancelToken::new()));
+    }
+
+    #[test]
+    fn stopping_an_agent_withdraws_its_takeover_request() {
+        let (board, _) = board_with(Host::Json, Arc::new(|_, _, _, _, _| done("")));
+        let cancel = CancelToken::new();
+        let mut tool = TakeoverTool {
+            board: Arc::clone(&board),
+            cancel: Some(cancel.clone()),
+        };
+        let handle = std::thread::spawn(move || {
+            tool.execute(&call("request_takeover", json!({"reason": "CAPTCHA"})))
+                .unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        cancel.cancel();
+        assert!(handle.join().unwrap().starts_with("Nobody could take over"));
+    }
+
+    #[test]
+    fn the_persons_apps_are_reached_through_the_host() {
+        let (board, capture) = board_with(Host::Json, Arc::new(|_, _, _, _, _| done("")));
+        let asker = Arc::clone(&board);
+        let handle = std::thread::spawn(move || {
+            OrchestratorTools { board: asker }
+                .execute(&call(
+                    "use_apps",
+                    json!({"request": "my next two flights from my email"}),
+                ))
+                .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let id = loop {
+            if let Some(Outbound::Question { id, kind, text, .. }) = capture.lines().last().cloned()
+            {
+                assert_eq!(kind, Kind::Apps);
+                assert!(text.contains("flights"));
+                break id;
+            }
+            assert!(Instant::now() < deadline, "no apps request was sent");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        board
+            .handle(Inbound::Answer {
+                id,
+                text: "BOM-LIS 14 Mar, LIS-BOM 28 Mar".into(),
+            })
+            .unwrap();
+        assert_eq!(handle.join().unwrap(), "BOM-LIS 14 Mar, LIS-BOM 28 Mar");
+        let line = serde_json::to_value(Outbound::Question {
+            id: "h1".into(),
+            kind: Kind::Apps,
+            text: "t".into(),
+            options: vec![],
+            default: None,
+        })
+        .unwrap();
+        assert_eq!(line["kind"], "apps");
     }
 
     #[test]
@@ -1632,10 +2135,12 @@ mod tests {
             kind: Kind::Approval,
             text: "t".into(),
             options: vec![],
+            default: Some("skip it".into()),
         })
         .unwrap();
         assert_eq!(line["type"], "question");
         assert_eq!(line["kind"], "approval");
+        assert_eq!(line["default"], "skip it");
         let parsed: Inbound = serde_json::from_str(r#"{"type":"cancel"}"#).unwrap();
         assert_eq!(parsed, Inbound::Cancel);
     }

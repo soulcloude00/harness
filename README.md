@@ -117,6 +117,10 @@ platforms go in `~/.local/share/arh/share/` as `arh-<os>-<arch>`.
 
 ## Background swarms
 
+For hosts that drive arh as a program (a chat app handing it a job), `arh -p --orchestrate --json` runs one
+orchestrator that spawns sub-agents, settles their questions and asks the host only what it can't decide; see
+`docs/orchestrator.md`.
+
 `/swarm build a calculator package with tests` (or the agent's own `swarm` tool, which it uses
 for work that splits into several files) hands the goal to an orchestrator that runs beside the
 chat. The chat stays free; you see one status line, plus an approval card only when an action
@@ -295,5 +299,7 @@ cargo fmt --all
 ## Docs
 
 - `docs/HARNESS-DESIGN.md` - architecture, evidence-backed design rules, and measured ablations.
+- `docs/orchestrator.md` - `arh -p --orchestrate`: sub-agents, the question chain, desktop and take-control requests,
+  and the JSON line protocol a host (such as a chat assistant) uses to drive it.
 - `reports/Best LLM harness methods.md` - the research synthesis behind the design.
 - `AGENTS.md` - contributor notes for agents working in this repository.
