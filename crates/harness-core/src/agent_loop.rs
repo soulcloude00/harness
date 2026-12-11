@@ -1466,7 +1466,7 @@ const CARRIED_REASONING_TOKENS: usize = 6_000;
 /// The empty-reply nudge, with the thinking that was cut off so the next try builds on it.
 fn empty_reply_nudge(reasoning: &str) -> String {
     let reasoning = reasoning.trim();
-    if reasoning.is_empty() {
+    if !readable(reasoning) {
         return EMPTY_REPLY_NUDGE.to_string();
     }
     format!(
@@ -1475,6 +1475,16 @@ fn empty_reply_nudge(reasoning: &str) -> String {
          version of the deliverable and test it.\n<your_thinking>\n{}\n</your_thinking>",
         crate::truncate_middle(reasoning, CARRIED_REASONING_TOKENS)
     )
+}
+
+/// Whether reasoning is prose the model can read back, not an opaque token. Some servers (SubQ,
+/// sometimes) return encrypted reasoning (`rt1.0.DJcoz9…`) for round-tripping; handing that
+/// back as "your thinking" costs thousands of tokens and says nothing.
+fn readable(reasoning: &str) -> bool {
+    let sample: String = reasoning.chars().take(2_000).collect();
+    let chars = sample.chars().count();
+    let spaces = sample.chars().filter(|c| c.is_whitespace()).count();
+    chars > 0 && spaces * 40 >= chars
 }
 
 /// How many cut-off replies in a row are continued.
@@ -2811,6 +2821,11 @@ mod tests {
         )));
         // The cut-off thinking goes back with the retry, so it isn't redone from scratch.
         assert!(format!("{:?}", model.requests[1]).contains("plan: use a spectral method"));
+        // An opaque (encrypted) reasoning token is not handed back.
+        assert_eq!(
+            empty_reply_nudge("rt1.0.DJcoz9eeCIb1QEQ25/7KbvU90UNUm5TzkSirWCmsSiSKkeaAPIdQ+o7KQdQ"),
+            EMPTY_REPLY_NUDGE
+        );
     }
 
     #[test]
