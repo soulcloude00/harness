@@ -802,13 +802,15 @@ impl<'a> Agent<'a> {
                         "empty reply; asking again".into()
                     },
                 });
+                // Hand the cut-off thinking back: without it each retry starts from scratch and
+                // can spend its whole budget re-deriving the same plan (four empty replies in a
+                // row on a hard task, then no attempt at all).
+                let nudge = empty_reply_nudge(&reply.reasoning);
                 session.record(EventKind::Nudge {
                     reason: "empty_reply".into(),
-                    text: EMPTY_REPLY_NUDGE.into(),
+                    text: nudge.clone(),
                 });
-                transcript.push(TranscriptItem::User {
-                    text: EMPTY_REPLY_NUDGE.into(),
-                });
+                transcript.push(TranscriptItem::User { text: nudge });
                 session.record(EventKind::TurnFinished { turn });
                 self.flush(&session);
                 continue;
@@ -1450,13 +1452,30 @@ fn answer_unexecuted(
 const SPILL_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// How many empty replies in a row are retried before the run ends.
-pub const MAX_EMPTY_RETRIES: usize = 2;
+pub const MAX_EMPTY_RETRIES: usize = 3;
 /// The largest output budget an empty-reply retry grows to.
 const EMPTY_RETRY_MAX_TOKENS: usize = 65_536;
 const EMPTY_REPLY_NUDGE: &str = "[harness] Your last reply was empty: it used the whole output \
 budget on internal reasoning and produced nothing visible. Don't solve everything in one \
 thought: take the next small step now (one tool call that tests or builds one piece), or give \
 the answer if you have it. Write long answers to a file and summarise them.";
+
+/// Most of the cut-off thinking handed back with an empty-reply nudge, in tokens.
+const CARRIED_REASONING_TOKENS: usize = 6_000;
+
+/// The empty-reply nudge, with the thinking that was cut off so the next try builds on it.
+fn empty_reply_nudge(reasoning: &str) -> String {
+    let reasoning = reasoning.trim();
+    if reasoning.is_empty() {
+        return EMPTY_REPLY_NUDGE.to_string();
+    }
+    format!(
+        "{EMPTY_REPLY_NUDGE}\n\nYour thinking before the cut-off is below (clipped), so you don't \
+         have to redo it. Don't start over: continue from it and act now, e.g. write a first \
+         version of the deliverable and test it.\n<your_thinking>\n{}\n</your_thinking>",
+        crate::truncate_middle(reasoning, CARRIED_REASONING_TOKENS)
+    )
+}
 
 /// How many cut-off replies in a row are continued.
 const MAX_TRUNCATION_CONTINUES: usize = 3;
@@ -2759,6 +2778,7 @@ mod tests {
                 output_tokens: 4_096,
                 ..Usage::default()
             },
+            reasoning: "plan: use a spectral method on the disk".into(),
             ..ModelReply::default()
         };
         let mut model =
@@ -2789,6 +2809,8 @@ mod tests {
             &event.kind,
             EventKind::Error { message } if message.contains("retrying with 8192")
         )));
+        // The cut-off thinking goes back with the retry, so it isn't redone from scratch.
+        assert!(format!("{:?}", model.requests[1]).contains("plan: use a spectral method"));
     }
 
     #[test]
