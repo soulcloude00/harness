@@ -170,6 +170,7 @@ impl BenchmarkScaffold for AblationScaffold {
                 max_repeated_calls: 0,
                 meter: false,
                 finish_check: false,
+                time_limit_secs: None,
             }
         } else if self.full {
             LoopConfig {

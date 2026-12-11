@@ -175,6 +175,10 @@ pub struct AgentArgs {
     /// and the run must reconcile any disagreement. Costs up to one more run.
     #[arg(long)]
     pub cross_check: bool,
+    /// With --print: the run's wall-clock budget in seconds (e.g. a benchmark's agent
+    /// timeout). The model is told it, and how much is left when it tries to finish.
+    #[arg(long, value_name = "SECS")]
+    pub time_limit: Option<u64>,
     /// The project whose memory this agent reads, when it runs in a copy of the workspace
     /// (swarm builders). Defaults to the workspace itself.
     #[arg(skip)]
@@ -197,6 +201,7 @@ impl Default for AgentArgs {
             max_tokens: None,
             timeout: None,
             cross_check: false,
+            time_limit: None,
             memory_root: None,
         }
     }
@@ -893,7 +898,7 @@ pub fn print(
         harness,
         tools,
         mut executor,
-        system,
+        mut system,
         mut loop_config,
         generation,
         context_file,
@@ -902,6 +907,16 @@ pub fn print(
     } = agent.prepare(&root, &spec)?;
     // Nobody reviews a headless answer before it counts: check it once before finishing.
     loop_config.finish_check = !tools.is_empty();
+    if let Some(secs) = agent.time_limit.filter(|_| !tools.is_empty()) {
+        loop_config.time_limit_secs = Some(secs);
+        system.push_str(&format!(
+            "\n\nTime: you have about {} of wall-clock time for this task. The run is stopped \
+             when it runs out, and whatever is on disk then is what counts: keep a working \
+             deliverable in place as you go. Don't finish early while a requirement is unmet and \
+             time remains.",
+            harness_core::agent_loop::human_duration(secs)
+        ));
+    }
     let mut approver = agent.policy(mode_approver(approve))?;
     let mut client = spec.client();
     let session = match session_path {

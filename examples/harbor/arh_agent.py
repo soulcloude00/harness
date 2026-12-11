@@ -9,7 +9,9 @@ Usage (from the repo root, after building a static Linux binary):
 
 `ARH_LINUX_BINARY` overrides the binary path; `ARH_HARNESS` picks the harness (default
 flow); `ARH_ATTEMPTS=N` runs best-of-N (N times the cost); `ARH_CROSS_CHECK=1` has a second
-agent re-derive the key results before the run finishes (its events go to `check.jsonl`). The run's session log becomes an ATIF trajectory (`trajectory.json`).
+agent re-derive the key results before the run finishes (its events go to `check.jsonl`);
+`ARH_TIME_LIMIT=SECS` tells the agent its time budget (set it to the task's agent timeout;
+Harbor doesn't pass that to agents). The run's session log becomes an ATIF trajectory (`trajectory.json`).
 """
 
 from __future__ import annotations
@@ -146,6 +148,10 @@ class ArhAgent(BaseInstalledAgent):
             if attempts > 1
             else ""
         )
+        limit = int(os.environ.get("ARH_TIME_LIMIT", "0") or 0)
+        if limit > 0:
+            # Leave room to stop cleanly and save logs before the hard kill.
+            extra += f" --time-limit {max(limit - 600, 60)}"
         check_env = ""
         if os.environ.get("ARH_CROSS_CHECK", "").lower() in ("1", "true", "yes"):
             extra += " --cross-check"

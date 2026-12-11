@@ -379,6 +379,7 @@ fn serve(
                 let config = harness_core::LoopConfig {
                     max_turns: last_turn + 2,
                     finish_check: false,
+                    time_limit_secs: None,
                     ..loop_config
                 };
                 let mut refuse = RefuseAll;

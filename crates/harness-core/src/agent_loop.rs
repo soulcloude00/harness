@@ -221,6 +221,10 @@ pub struct LoopConfig {
     /// check each requirement against evidence. For unattended runs (`arh -p`), where nobody
     /// reviews the answer before it counts.
     pub finish_check: bool,
+    /// Wall-clock budget for the run, in seconds, when the caller has one (a benchmark's agent
+    /// timeout). The model is told how much is left when it tries to finish, so it doesn't stop
+    /// early with a requirement unmet and hours to spare.
+    pub time_limit_secs: Option<u64>,
 }
 
 impl Default for LoopConfig {
@@ -237,6 +241,7 @@ impl Default for LoopConfig {
             max_repeated_calls: 3,
             meter: false,
             finish_check: false,
+            time_limit_secs: None,
         }
     }
 }
@@ -880,13 +885,15 @@ impl<'a> Agent<'a> {
                 // Unattended runs end on the model's word. Its summary is often confident and
                 // wrong ("complete and verified" with a 160x error), so ask once for evidence.
                 finish_checked = true;
+                let text = match self.time_note() {
+                    Some(note) => format!("{FINISH_CHECK}\n\n{note}"),
+                    None => FINISH_CHECK.to_string(),
+                };
                 session.record(EventKind::Nudge {
                     reason: FINISH_CHECK_REASON.into(),
-                    text: FINISH_CHECK.into(),
+                    text: text.clone(),
                 });
-                transcript.push(TranscriptItem::User {
-                    text: FINISH_CHECK.into(),
-                });
+                transcript.push(TranscriptItem::User { text });
                 session.record(EventKind::TurnFinished { turn });
                 self.flush(&session);
                 continue;
@@ -907,6 +914,10 @@ impl<'a> Agent<'a> {
                 let verdict = self.review.as_mut().and_then(|review| review(&final_text));
                 match verdict {
                     Some(Review::Disagrees(text)) => {
+                        let text = match self.time_note() {
+                            Some(note) => format!("{text}\n\n{note}"),
+                            None => text,
+                        };
                         session.record(EventKind::Nudge {
                             reason: REVIEW_REASON.into(),
                             text: text.clone(),
@@ -1014,14 +1025,35 @@ impl<'a> Agent<'a> {
         let minutes = self
             .started
             .map_or(0, |started| started.elapsed().as_secs() / 60);
+        let limit = self
+            .config
+            .time_limit_secs
+            .map_or(String::new(), |secs| format!(" of {}", secs / 60));
         format!(
             "[harness] turn {turn} | context {} tokens | total in {} (cached {}) out {} | {spend} | \
-             {minutes} min elapsed",
+             {minutes}{limit} min elapsed",
             self.last_context,
             usage.input_tokens + usage.cache_read_tokens,
             usage.cache_read_tokens,
             usage.output_tokens,
         )
+    }
+
+    /// How much of the run's time budget is left, for a model about to finish.
+    fn time_note(&self) -> Option<String> {
+        let limit = self.config.time_limit_secs?;
+        let used = self
+            .started
+            .map_or(0, |started| started.elapsed().as_secs());
+        let left = limit.saturating_sub(used);
+        Some(format!(
+            "[harness] Time: {} used of {}, {} left. If a requirement isn't met yet and time \
+             remains, keep working on it rather than finishing; keep a working deliverable in \
+             place as you go.",
+            human_duration(used),
+            human_duration(limit),
+            human_duration(left)
+        ))
     }
 
     fn write_context(&mut self, transcript: &Transcript) {
@@ -1475,6 +1507,16 @@ fn empty_reply_nudge(reasoning: &str) -> String {
          version of the deliverable and test it.\n<your_thinking>\n{}\n</your_thinking>",
         crate::truncate_middle(reasoning, CARRIED_REASONING_TOKENS)
     )
+}
+
+/// `2 h 05 min`, `42 min`.
+pub fn human_duration(secs: u64) -> String {
+    let minutes = secs / 60;
+    if minutes >= 60 {
+        format!("{} h {:02} min", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes} min")
+    }
 }
 
 /// Whether reasoning is prose the model can read back, not an opaque token. Some servers (SubQ,
@@ -1944,6 +1986,7 @@ mod tests {
             max_repeated_calls: 0,
             meter: false,
             finish_check: false,
+            time_limit_secs: None,
         };
         let run = {
             let mut agent = Agent::new(
@@ -2375,6 +2418,7 @@ mod tests {
             max_repeated_calls: 0,
             meter: false,
             finish_check: false,
+            time_limit_secs: None,
         };
         let run = {
             let mut agent = Agent::new(
@@ -2586,6 +2630,46 @@ mod tests {
     }
 
     #[test]
+    fn a_run_with_a_time_limit_is_told_what_is_left_when_it_tries_to_finish() {
+        let tools = registry();
+        let read = || ModelReply {
+            tool_calls: vec![ToolCall {
+                id: "r".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+            }],
+            ..ModelReply::default()
+        };
+        let config = LoopConfig {
+            finish_check: true,
+            time_limit_secs: Some(8 * 3600),
+            ..LoopConfig::default()
+        };
+        let mut model = ScriptedModel::new(vec![
+            read(),
+            ModelReply::text("speed target not met; done"),
+            ModelReply::text("done"),
+        ]);
+        let mut executor = RecordingExecutor::new("ok");
+        let mut approver = AutoApprove;
+        let run = Agent::new(
+            generic_autoregressive(),
+            config,
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        )
+        .run("make it fast", "sys");
+        assert_eq!(run.end, EndReason::Completed);
+        let request = format!("{:?}", model.requests[2]);
+        assert!(request.contains("used of 8 h 00 min"), "{request}");
+        assert!(request.contains("keep working on it rather than finishing"));
+        assert_eq!(human_duration(42 * 60 + 5), "42 min");
+        assert_eq!(human_duration(2 * 3600 + 5 * 60), "2 h 05 min");
+    }
+
+    #[test]
     fn finish_check_sends_an_unattended_run_back_once() {
         let tools = registry();
         let read = || ModelReply {
@@ -2598,6 +2682,7 @@ mod tests {
         };
         let config = LoopConfig {
             finish_check: true,
+            time_limit_secs: None,
             ..LoopConfig::default()
         };
         let mut model = ScriptedModel::new(vec![
@@ -2848,6 +2933,7 @@ mod tests {
             generic_autoregressive(),
             LoopConfig {
                 finish_check: true,
+                time_limit_secs: None,
                 ..LoopConfig::default()
             },
             &tools,
