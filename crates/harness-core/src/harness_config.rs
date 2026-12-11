@@ -1574,10 +1574,15 @@ impl<S: Sandbox> BashExecutor<S> {
             };
             *announced = true;
             if kill {
-                job.kill();
+                let exited = job.kill();
                 let (text, truncated) = job.take_output();
                 self.jobs.remove(&id);
-                return Ok(finish_text(text, truncated, format!("[job {id} killed]")));
+                let note = if exited {
+                    format!("[job {id} killed]")
+                } else {
+                    unkillable(&format!("job {id}"))
+                };
+                return Ok(finish_text(text, truncated, note));
             }
             let exited = job.wait(timeout, None);
             let (text, truncated) = job.take_output();
@@ -1619,13 +1624,14 @@ impl<S: Sandbox> BashExecutor<S> {
             return Ok(finish_text(text, truncated, exit_label(job.status())));
         }
         if job.elapsed() >= timeout || quiet.is_none() {
-            job.kill();
+            let exited = job.kill();
             let (rest, more) = job.take_output();
-            return Ok(finish_text(
-                text + &rest,
-                truncated || more,
-                format!("[timed out after {}s]", timeout.as_secs()),
-            ));
+            let mut note = format!("[timed out after {}s]", timeout.as_secs());
+            if !exited {
+                note.push(' ');
+                note.push_str(&unkillable("the command"));
+            }
+            return Ok(finish_text(text + &rest, truncated || more, note));
         }
         let id = self.next_job;
         self.next_job += 1;
@@ -1678,6 +1684,16 @@ fn exit_label(status: Option<std::process::ExitStatus>) -> String {
         Some(code) => format!("[exit {code}]"),
         None => "[killed by signal]".to_string(),
     }
+}
+
+/// What the model is told about a process that survived SIGKILL.
+fn unkillable(what: &str) -> String {
+    format!(
+        "[{what} did not exit {}s after SIGKILL: it is stuck in the kernel (often a hung GPU \
+         driver call) and was abandoned. It may still hold the device or files; check with \
+         `ps -eo pid,stat,cmd` (state D) before reusing them]",
+        crate::sandbox::REAP_LIMIT.as_secs()
+    )
 }
 
 fn finish_text(mut text: String, truncated: bool, status: String) -> String {

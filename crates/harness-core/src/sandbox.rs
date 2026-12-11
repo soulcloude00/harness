@@ -330,9 +330,18 @@ fn run_process(mut command: Command, policy: &SandboxPolicy) -> Result<SandboxOu
         Some(status) => (false, status),
         None => {
             let _ = child.kill();
+            // A process stuck in the kernel (a hung GPU driver call) survives SIGKILL; waiting
+            // for it without a limit hangs the whole run.
             let status = child
-                .wait()
-                .map_err(|e| format!("reap sandboxed command: {e}"))?;
+                .wait_timeout(REAP_LIMIT)
+                .map_err(|e| format!("reap sandboxed command: {e}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "the command timed out and did not exit {}s after SIGKILL (stuck in \
+                         the kernel, e.g. a hung GPU driver call); it was abandoned",
+                        REAP_LIMIT.as_secs()
+                    )
+                })?;
             (true, status)
         }
     };
@@ -363,7 +372,12 @@ pub struct Job {
     read: usize,
     started: Instant,
     status: Option<std::process::ExitStatus>,
+    /// Survived SIGKILL and was given up on; never waited for again.
+    abandoned: bool,
 }
+
+/// How long to wait for a killed process to exit before giving up on it.
+pub const REAP_LIMIT: Duration = Duration::from_secs(10);
 
 struct JobOutput {
     bytes: Vec<u8>,
@@ -434,6 +448,7 @@ impl Job {
             read: 0,
             started: Instant::now(),
             status: None,
+            abandoned: false,
         })
     }
 
@@ -496,10 +511,15 @@ impl Job {
     }
 
     /// Stop the command and everything it started: SIGTERM first so it can clean up (flush
-    /// files, remove locks), then SIGKILL if it is still running after `grace`.
-    pub fn stop(&mut self, grace: Duration) {
+    /// files, remove locks), then SIGKILL if it is still running after `grace`. Returns whether
+    /// it exited; a process that survives SIGKILL for [`REAP_LIMIT`] (stuck in the kernel, such
+    /// as a hung GPU driver call) is abandoned rather than waited for forever.
+    pub fn stop(&mut self, grace: Duration) -> bool {
         if self.status().is_some() {
-            return;
+            return true;
+        }
+        if self.abandoned {
+            return false;
         }
         #[cfg(unix)]
         {
@@ -515,26 +535,35 @@ impl Job {
             let deadline = Instant::now() + grace;
             while Instant::now() < deadline {
                 if self.status().is_some() {
-                    return;
+                    return true;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             signal("-KILL");
         }
         let _ = self.child.kill();
-        self.status = self.child.wait().ok();
+        match self.child.wait_timeout(REAP_LIMIT) {
+            Ok(Some(status)) => {
+                self.status = Some(status);
+                true
+            }
+            _ => {
+                self.abandoned = true;
+                false
+            }
+        }
     }
 
-    /// Stop with the default 5 s grace period.
-    pub fn kill(&mut self) {
-        self.stop(Duration::from_secs(5));
+    /// Stop with the default 5 s grace period. Returns whether it exited.
+    pub fn kill(&mut self) -> bool {
+        self.stop(Duration::from_secs(5))
     }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
         // The run is over; don't hold its exit for long.
-        self.stop(Duration::from_millis(500));
+        let _ = self.stop(Duration::from_millis(500));
     }
 }
 
