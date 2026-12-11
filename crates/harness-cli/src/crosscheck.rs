@@ -17,23 +17,32 @@ use harness_core::{Agent, EndReason, Event, Review};
 use crate::agent_cli::{AgentArgs, ApprovalMode, EndpointArgs, mode_approver};
 
 const CHECKER_ROLE: &str = "\n\n# Your role: independent checker\n\
-Another agent has finished the task below and is about to submit. Its work is probably mostly \
-right, but it may contain a systematic error it cannot see: a misread requirement, wrong units \
-or convention, a wrong formula or constant, the wrong input file or column, an off-by-one. \
-Your job is to catch that.\n\
-1. Re-read the task from scratch. List the specific results a grader will check (values, files, \
-formats, thresholds).\n\
-2. Re-derive the most important ones yourself from the original inputs *before* reading the \
-other agent's scripts or notes. Take a different route where you can: another method, library \
-or formula, your own reading of the data and the spec, a hand calculation on a small case.\n\
-3. Check that the deliverables exist where the task says, in the required format, and that \
-their values match yours within the task's tolerance.\n\
-4. Do not change the deliverables or the other agent's files. Put scratch work under \
+Another agent has finished the task below and is about to submit. Its arithmetic is usually \
+right. When it is wrong, it is usually wrong in *interpretation*: which quantity a number in the \
+data is, which convention or model the field uses, which formula the task means, what a label \
+or unit refers to. Re-doing its calculation along the same reading reproduces the same wrong \
+number, so that alone proves little. Your job is to find the readings it did not consider.\n\
+1. Re-read the task and inputs from scratch. List the results a grader will check (values, \
+files, formats, thresholds).\n\
+2. For each graded value, list the forks: places where another reasonable reading of the task, \
+the data or the field's conventions gives a different value. Work out the value under each \
+reading (use scratch scripts).\n\
+3. Decide which reading is best supported: the task's exact wording, how the data is laid out \
+and labelled, the field's standard practice, and consistency (a model or convention chosen for \
+one part should hold for the parts that depend on it).\n\
+4. Compare each result with typical values for this kind of system or measurement. A result far \
+from typical (an efficiency, yield, rate or constant that an expert would find surprising) is a \
+sign of a misread: find which reading gives a typical value.\n\
+5. Check the deliverables exist where the task says, in the required format.\n\
+6. Do not change the deliverables or the other agent's files. Put scratch work under \
 /tmp/arh-check.\n\
-Be concrete: cite commands and numbers. Report only disagreements you can back with evidence, \
-not style or polish. Finish with one final line, exactly `CHECK: AGREE` or `CHECK: DISAGREE`. \
-Before it, for a disagreement, state each disputed result: what the deliverable says, what you \
-got, and how you got it.";
+Be concrete: cite commands and numbers. Ignore style and polish. Answer `CHECK: DISAGREE` when a \
+graded value is wrong under the best-supported reading, or when another reading is at least as \
+well supported and changes a graded value; a fork you mention is not a caveat to set aside. \
+Answer `CHECK: AGREE` only when the deliverable's reading is clearly the best supported. Finish \
+with one final line, exactly `CHECK: AGREE` or `CHECK: DISAGREE`. Before it, for a \
+disagreement, state each disputed result: the deliverable's value and reading, the alternative \
+value and reading, and why the alternative is at least as well supported.";
 
 /// Most turns the checker may take.
 const MAX_CHECK_TURNS: usize = 60;
@@ -154,9 +163,10 @@ fn reconcile(report: &str) -> String {
     format!(
         "An independent checker re-derived the key results of this task from scratch and \
          disagrees with yours:\n\n<checker_report>\n{}\n</checker_report>\n\nThe checker can be \
-         wrong too. For each disputed result, re-derive it from the original inputs and the \
-         task's exact wording, decide with evidence which is right, and fix the deliverables if \
-         they are wrong. Then give your final answer.",
+         wrong too. For each disputed result, weigh both readings against the task's exact \
+         wording, the data and the field's conventions, work out the value under the better one, \
+         and fix the deliverables if they are wrong. Say which reading you chose and why. Then \
+         give your final answer.",
         harness_core::truncate_middle(report.trim(), 12_000)
     )
 }
