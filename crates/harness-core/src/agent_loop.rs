@@ -172,6 +172,22 @@ pub trait LoopHooks {
     }
 }
 
+/// Nudge reason (and verification label) of the independent review, so a resumed session that
+/// was already reviewed is not reviewed again.
+pub const REVIEW_REASON: &str = "cross_check";
+
+/// What an independent review of a finished run found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Review {
+    /// The review agrees; the text is its summary.
+    Agrees(String),
+    /// The review disagrees; the text goes to the model, which must reconcile before finishing.
+    Disagrees(String),
+}
+
+/// An independent review: gets the final answer, returns what it found (`None`: it couldn't run).
+pub type ReviewFn<'a> = dyn FnMut(&str) -> Option<Review> + 'a;
+
 /// How many times a failed verification may send the model back to work in one run.
 pub const MAX_VERIFY_ROUNDS: usize = 2;
 
@@ -317,6 +333,9 @@ pub struct Agent<'a> {
     pub usage_ledger: Option<std::path::PathBuf>,
     /// Programmable hooks (see [`LoopHooks`]).
     pub hooks: Option<&'a mut dyn LoopHooks>,
+    /// Independent review, run once when a run that used tools is about to finish. Gets the
+    /// final answer; `None` means it could not run.
+    pub review: Option<&'a mut ReviewFn<'a>>,
     /// Where full copies of truncated tool output go (the run's scratch folder).
     pub spill_dir: Option<std::path::PathBuf>,
     /// Session file in the project archive. The session is saved here before anything leaves
@@ -366,6 +385,7 @@ impl<'a> Agent<'a> {
             context_file: None,
             usage_ledger: None,
             hooks: None,
+            review: None,
             archive: None,
             spill_dir: None,
             started: None,
@@ -455,6 +475,11 @@ impl<'a> Agent<'a> {
     }
 
     /// Deliver messages the user sends mid-run at the next step (see [`Steering`]).
+    pub fn with_review(mut self, review: &'a mut ReviewFn<'a>) -> Self {
+        self.review = Some(review);
+        self
+    }
+
     pub fn with_steering(mut self, steering: Steering) -> Self {
         self.steering = Some(steering);
         self
@@ -594,6 +619,11 @@ impl<'a> Agent<'a> {
         let mut finish_checked = session.events.iter().any(
             |event| matches!(&event.kind, EventKind::Nudge { reason, .. } if reason == FINISH_CHECK_REASON),
         );
+        let mut reviewed = session.events.iter().any(|event| match &event.kind {
+            EventKind::Nudge { reason, .. } => reason == REVIEW_REASON,
+            EventKind::Verification { output, .. } => output.starts_with(REVIEW_REASON),
+            _ => false,
+        });
         for turn in start_turn..=self.config.max_turns {
             if self.cancelled() {
                 end = EndReason::Interrupted;
@@ -858,6 +888,38 @@ impl<'a> Agent<'a> {
                 session.record(EventKind::TurnFinished { turn });
                 self.flush(&session);
                 continue;
+            }
+            if reply.tool_calls.is_empty()
+                && !reviewed
+                && turn < self.config.max_turns
+                && self.review.is_some()
+                && transcript
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, TranscriptItem::ToolResult { .. }))
+            {
+                // A second agent re-derives the key results from scratch. Repeated attempts
+                // share their blind spots; a different derivation path doesn't.
+                reviewed = true;
+                self.flush(&session);
+                let verdict = self.review.as_mut().and_then(|review| review(&final_text));
+                match verdict {
+                    Some(Review::Disagrees(text)) => {
+                        session.record(EventKind::Nudge {
+                            reason: REVIEW_REASON.into(),
+                            text: text.clone(),
+                        });
+                        transcript.push(TranscriptItem::User { text });
+                        session.record(EventKind::TurnFinished { turn });
+                        self.flush(&session);
+                        continue;
+                    }
+                    Some(Review::Agrees(summary)) => session.record(EventKind::Verification {
+                        passed: true,
+                        output: format!("{REVIEW_REASON}: {summary}"),
+                    }),
+                    None => {}
+                }
             }
             if reply.tool_calls.is_empty() {
                 let verdict = if verify_rounds < MAX_VERIFY_ROUNDS {
@@ -2409,6 +2471,89 @@ mod tests {
         assert_eq!(run.end, EndReason::Completed);
         assert_eq!(run.final_text, "The answer is 42.");
         assert!(format!("{:?}", model.requests[1]).contains("cut off at the output limit"));
+    }
+
+    #[test]
+    fn an_independent_review_that_disagrees_sends_the_run_back_once() {
+        let tools = registry();
+        let read = || ModelReply {
+            tool_calls: vec![ToolCall {
+                id: "r".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+            }],
+            ..ModelReply::default()
+        };
+        let mut model = ScriptedModel::new(vec![
+            read(),
+            ModelReply::text("efficiency 0.55"),
+            read(),
+            ModelReply::text("efficiency 0.97"),
+        ]);
+        let mut executor = RecordingExecutor::new("ok");
+        let mut approver = AutoApprove;
+        let mut seen: Vec<String> = Vec::new();
+        let mut review = |answer: &str| {
+            seen.push(answer.to_string());
+            Some(Review::Disagrees("the checker got 0.97".into()))
+        };
+        let run = Agent::new(
+            generic_autoregressive(),
+            LoopConfig::default(),
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        )
+        .with_review(&mut review)
+        .run("measure it", "sys");
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(run.final_text, "efficiency 0.97");
+        // Reviewed once, on the first answer; the model saw the disagreement.
+        assert_eq!(seen, vec!["efficiency 0.55".to_string()]);
+        assert!(format!("{:?}", model.requests[2]).contains("the checker got 0.97"));
+        // A resumed session is not reviewed again.
+        let replayed = Transcript::from_session(&run.session);
+        assert!(replayed.items.iter().any(
+            |item| matches!(item, TranscriptItem::User { text } if text == "the checker got 0.97")
+        ));
+
+        // Agreement is recorded and the run ends; a run without tool use is never reviewed.
+        let mut model =
+            ScriptedModel::new(vec![read(), ModelReply::text("ok"), ModelReply::text("4")]);
+        let mut calls = 0;
+        let mut review = |_: &str| {
+            calls += 1;
+            Some(Review::Agrees("same result".into()))
+        };
+        let run = Agent::new(
+            generic_autoregressive(),
+            LoopConfig::default(),
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        )
+        .with_review(&mut review)
+        .run("check", "sys");
+        assert_eq!(run.final_text, "ok");
+        assert!(run.session.events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Verification { passed: true, output } if output.starts_with(REVIEW_REASON)
+        )));
+        let mut plain = ScriptedModel::new(vec![ModelReply::text("4")]);
+        let run = Agent::new(
+            generic_autoregressive(),
+            LoopConfig::default(),
+            &tools,
+            &mut plain,
+            &mut executor,
+            &mut approver,
+        )
+        .with_review(&mut review)
+        .run("2+2", "sys");
+        assert_eq!(run.final_text, "4");
+        assert_eq!(calls, 1);
     }
 
     #[test]

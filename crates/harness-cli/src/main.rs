@@ -4,6 +4,7 @@ mod agent_cli;
 mod attempts;
 mod checkpoint;
 mod config;
+mod crosscheck;
 mod evolve;
 mod orchestrate;
 mod share;

@@ -394,8 +394,10 @@ fn judge(
         .ok_or(format!(
             "the judge picked {number}, which is not a candidate"
         ))?;
+    // The conclusion (the line before the verdict), not the opening line of the reasoning.
     let reason = text
         .lines()
+        .rev()
         .find(|line| !line.trim().is_empty() && !line.contains("WINNER:"))
         .unwrap_or("")
         .trim()

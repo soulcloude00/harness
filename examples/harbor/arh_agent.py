@@ -8,7 +8,8 @@ Usage (from the repo root, after building a static Linux binary):
         -a arh_agent:ArhAgent -m openai/subq-savant-1.4 --base-url https://api.subq.ai/v1
 
 `ARH_LINUX_BINARY` overrides the binary path; `ARH_HARNESS` picks the harness (default
-flow); `ARH_ATTEMPTS=N` runs best-of-N (N times the cost). The run's session log becomes an ATIF trajectory (`trajectory.json`).
+flow); `ARH_ATTEMPTS=N` runs best-of-N (N times the cost); `ARH_CROSS_CHECK=1` has a second
+agent re-derive the key results before the run finishes (its events go to `check.jsonl`). The run's session log becomes an ATIF trajectory (`trajectory.json`).
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ _EVENTS = "arh.jsonl"
 _STDERR = "arh.stderr.txt"
 _TRAJECTORY = "trajectory.json"
 _DONE = "arh.exit"
+_CHECK = "check.jsonl"
 _POLL_SECONDS = 20
 _MAX_POLL_FAILURES = 30
 _SAVE_EVERY_POLLS = 5
@@ -144,6 +146,10 @@ class ArhAgent(BaseInstalledAgent):
             if attempts > 1
             else ""
         )
+        check_env = ""
+        if os.environ.get("ARH_CROSS_CHECK", "").lower() in ("1", "true", "yes"):
+            extra += " --cross-check"
+            check_env = f"ARH_CHECK_LOG={shlex.quote(str(logs / _CHECK))} "
         events = shlex.quote(str(logs / _EVENTS))
         stderr = shlex.quote(str(logs / _STDERR))
         done = shlex.quote(str(logs / _DONE))
@@ -153,7 +159,7 @@ class ArhAgent(BaseInstalledAgent):
         script = (
             "#!/bin/sh\n"
             # The task container is the sandbox, and tasks install system packages: no bwrap.
-            f"{_REMOTE_BINARY} -p --json --approve auto --sandbox process {endpoint} "
+            f"{check_env}{_REMOTE_BINARY} -p --json --approve auto --sandbox process {endpoint} "
             f'--harness {shlex.quote(harness)}{extra} "$task" </dev/null > {events} 2> {stderr}\n'
             f"echo $? > {done}\n"
         )
@@ -177,7 +183,7 @@ class ArhAgent(BaseInstalledAgent):
             polls += 1
             # Keep a recent copy of the logs: a container killed for memory takes them with it.
             if polls % _SAVE_EVERY_POLLS == 0:
-                for name in (_EVENTS, _STDERR):
+                for name in (_EVENTS, _STDERR, _CHECK):
                     try:
                         await environment.download_file(str(logs / name), self.logs_dir / name)
                     except Exception as error:

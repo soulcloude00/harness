@@ -42,7 +42,7 @@ pub mod workspace;
 pub use agent::{materialize_command, render_agent_prompt};
 pub use agent_loop::{
     Agent, AgentRun, CancelToken, LoopConfig, LoopHooks, MAX_VERIFY_ROUNDS, ModelClient,
-    ModelReply, ModelRequest, Steering, StreamEvent, append_usage_ledger, backoff_delay,
+    ModelReply, ModelRequest, Review, Steering, StreamEvent, append_usage_ledger, backoff_delay,
     is_retryable_error, parse_context_edit, read_usage_ledger, validate_context,
 };
 pub use anthropic::{AnthropicClient, AnthropicConfig, AnthropicStreamState};

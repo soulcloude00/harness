@@ -171,6 +171,10 @@ pub struct AgentArgs {
     /// Default shell command timeout in seconds (default: the harness's).
     #[arg(long)]
     pub timeout: Option<u64>,
+    /// With --print: before finishing, a second agent re-derives the key results from scratch
+    /// and the run must reconcile any disagreement. Costs up to one more run.
+    #[arg(long)]
+    pub cross_check: bool,
     /// The project whose memory this agent reads, when it runs in a copy of the workspace
     /// (swarm builders). Defaults to the workspace itself.
     #[arg(skip)]
@@ -192,6 +196,7 @@ impl Default for AgentArgs {
             max_cost: None,
             max_tokens: None,
             timeout: None,
+            cross_check: false,
             memory_root: None,
         }
     }
@@ -916,6 +921,8 @@ pub fn print(
         streamed: !json,
         verbose,
     };
+    let mut review =
+        |answer: &str| crate::crosscheck::review(endpoint, agent, task, answer, approve, json);
     let run = {
         let mut sink = |event: &StreamEvent| {
             if let StreamEvent::TextDelta(text) = event {
@@ -948,6 +955,9 @@ pub fn print(
         }
         if let Some(runtime) = hooks.as_mut() {
             agent_loop = agent_loop.with_hooks(runtime);
+        }
+        if agent.cross_check && !tools.is_empty() {
+            agent_loop = agent_loop.with_review(&mut review);
         }
         if !json {
             agent_loop = agent_loop.with_stream_sink(&mut sink);
