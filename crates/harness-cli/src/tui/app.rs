@@ -344,6 +344,8 @@ pub struct App {
     anchor: Option<(usize, usize, usize)>,
     pub checkpoint_error: Option<String>,
     pub approval_scroll: usize,
+    /// Only the request shown on the last frame can consume a decision key.
+    pub shown_approval: Option<(String, Option<String>)>,
     /// Click targets for rows in the visible menu. Rebuilt on each draw.
     pub menu_rows: Vec<(ratatui::layout::Rect, usize)>,
     pub home_rows: Vec<super::home::Shortcut>,
@@ -447,6 +449,7 @@ impl App {
             anchor: None,
             checkpoint_error: None,
             approval_scroll: 0,
+            shown_approval: None,
             menu_rows: Vec::new(),
             home_rows: Vec::new(),
             home_focus: None,
@@ -1743,6 +1746,14 @@ impl App {
                 }
                 _ => {}
             }
+            let shown = self.shown_approval.as_ref().is_some_and(|(id, source)| {
+                self.approvals
+                    .front()
+                    .is_some_and(|(call, _, origin)| call.id == *id && source == origin)
+            });
+            if !shown || ctrl || alt || key.kind != crossterm::event::KeyEventKind::Press {
+                return;
+            }
             let decision = match key.code {
                 KeyCode::Char('y') | KeyCode::Char('1') | KeyCode::Enter => Some(Decision::Once),
                 KeyCode::Char('a') | KeyCode::Char('2') => Some(Decision::Always),
@@ -1752,6 +1763,7 @@ impl App {
             if let Some(decision) = decision
                 && let Some((call, reply, _)) = self.approvals.pop_front()
             {
+                self.shown_approval = None;
                 self.approval_scroll = 0;
                 let _ = reply.send(decision);
                 if decision == Decision::Deny {

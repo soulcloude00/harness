@@ -197,6 +197,7 @@ fn event_loop(app: &mut App, mouse: bool) -> io::Result<()> {
                 Event::Key(key) if key.kind != KeyEventKind::Release => app.on_key(key),
                 Event::Paste(text) => app.on_paste(&text),
                 Event::Resize(..) => {
+                    app.shown_approval = None;
                     app.home_focus = None;
                     app.selection = None;
                 }
@@ -704,6 +705,42 @@ mod tests {
             assert!(at_size(&mut app, w, h).contains("› "));
             app.on_key(KeyCode::Esc.into());
         }
+    }
+
+    #[test]
+    fn only_a_visible_request_can_receive_a_fresh_approval() {
+        use super::worker::Decision;
+        let (mut app, tx) = app();
+        let (reply, answer) = channel();
+        for id in ["first", "second"] {
+            tx.send(Out::Approval {
+                reply: reply.clone(),
+                call: ToolCall {
+                    id: id.into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({"command":id}),
+                },
+            })
+            .unwrap();
+        }
+        app.drain();
+        assert!(at_size(&mut app, 19, 7).contains("Resize"));
+        app.on_key(KeyCode::Enter.into());
+        assert!(answer.try_recv().is_err());
+        assert!(at_size(&mut app, 80, 24).contains("first"));
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(answer.try_recv().is_err());
+        app.on_key(KeyCode::Enter.into());
+        app.on_key(KeyCode::Enter.into());
+        assert_eq!(answer.try_recv().unwrap(), Decision::Once);
+        assert!(answer.try_recv().is_err());
+        assert!(at_size(&mut app, 20, 8).contains("second"));
+        let mut held = KeyEvent::from(KeyCode::Enter);
+        held.kind = crossterm::event::KeyEventKind::Repeat;
+        app.on_key(held);
+        assert!(answer.try_recv().is_err());
+        app.on_key(KeyCode::Char('n').into());
+        assert_eq!(answer.try_recv().unwrap(), Decision::Deny);
     }
 
     #[test]

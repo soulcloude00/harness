@@ -86,6 +86,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, now_ms: u128) {
     app.home_rows.clear();
     app.view_rect = Rect::default();
     app.side_rows.clear();
+    app.shown_approval = None;
     frame
         .buffer_mut()
         .set_style(screen, Style::default().fg(t.text).bg(t.canvas));
@@ -326,6 +327,7 @@ fn approval(frame: &mut Frame, app: &mut App, area: Rect) -> u16 {
         ),
         row(content, content.bottom() + 1),
     );
+    app.shown_approval = Some((call.id.clone(), origin.clone()));
     rect.y
 }
 

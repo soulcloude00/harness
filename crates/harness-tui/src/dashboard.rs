@@ -441,6 +441,10 @@ impl DashboardState {
 /// `Blocked` agent back to `Working`) so a second key press cannot answer it twice; the caller
 /// delivers the decision.
 pub fn handle_key(state: &mut DashboardState, key: KeyEvent) -> Action {
+    handle_frame_key(state, key, true)
+}
+
+fn handle_frame_key(state: &mut DashboardState, key: KeyEvent, full_frame: bool) -> Action {
     if key.kind == KeyEventKind::Release {
         return Action::None;
     }
@@ -539,7 +543,13 @@ pub fn handle_key(state: &mut DashboardState, key: KeyEvent) -> Action {
             state.log_scroll = state.log_scroll.saturating_sub(PAGE);
             Action::None
         }
-        KeyCode::Char('y') | KeyCode::Char('n') => {
+        KeyCode::Char('y') | KeyCode::Char('n')
+            if full_frame
+                && view == View::Agents
+                && key.kind == KeyEventKind::Press
+                && !ctrl
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
             let approve = key.code == KeyCode::Char('y');
             let Some(agent) = state.selected_agent_mut() else {
                 return Action::None;
@@ -638,13 +648,17 @@ fn run_loop(
     terminal.hide_cursor()?;
     terminal.clear()?;
     let tick_every = Duration::from_millis(glyphs::TICK_MS);
+    let mut redraw = |state: &DashboardState| -> io::Result<bool> {
+        let now = glyphs::now_ms();
+        let drawn = terminal.draw(|frame| render(frame, state, now))?;
+        Ok(crate::render::fits(drawn.buffer.area))
+    };
     loop {
         let frame_start = Instant::now();
         if !tick(state) {
             break;
         }
-        let now = glyphs::now_ms();
-        terminal.draw(|frame| render(frame, state, now))?;
+        let mut full_frame = redraw(state)?;
         loop {
             let left = tick_every.saturating_sub(frame_start.elapsed());
             if left.is_zero() || !event::poll(left)? {
@@ -652,7 +666,7 @@ fn run_loop(
             }
             match event::read()? {
                 Event::Key(key) => {
-                    let action = handle_key(state, key);
+                    let action = handle_frame_key(state, key, full_frame);
                     match action {
                         Action::None => {}
                         Action::Quit => {
@@ -662,12 +676,10 @@ fn run_loop(
                         other => on_action(state, other),
                     }
                     // Redraw promptly after input rather than waiting out the tick.
-                    let now = glyphs::now_ms();
-                    terminal.draw(|frame| render(frame, state, now))?;
+                    full_frame = redraw(state)?;
                 }
                 Event::Resize(_, _) => {
-                    let now = glyphs::now_ms();
-                    terminal.draw(|frame| render(frame, state, now))?;
+                    full_frame = redraw(state)?;
                 }
                 _ => {}
             }
@@ -832,6 +844,18 @@ mod tests {
         });
         handle_key(&mut s, key(KeyCode::Tab));
         assert_eq!(s.view, View::Campaign);
+        s.agents[0].pending = Some(PendingApproval {
+            id: 11,
+            tool: "shell".into(),
+            summary: "echo hello".into(),
+        });
+        assert_eq!(handle_key(&mut s, key(KeyCode::Char('y'))), Action::None);
+        handle_key(&mut s, key(KeyCode::Tab));
+        assert_eq!(
+            handle_frame_key(&mut s, key(KeyCode::Char('y')), false),
+            Action::None
+        );
+        assert_eq!(s.agents[0].pending.as_ref().unwrap().id, 11);
         assert_eq!(
             handle_key(
                 &mut s,

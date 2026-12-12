@@ -22,6 +22,10 @@ const MIN_H: u16 = 8;
 /// Lines of one tool result shown before the rest is folded.
 const RESULT_LINES: usize = 12;
 
+pub(crate) fn fits(area: Rect) -> bool {
+    area.width >= MIN_W && area.height >= MIN_H
+}
+
 /// Draw the whole dashboard for wall-clock `now_ms`.
 pub fn render(frame: &mut Frame, state: &DashboardState, now_ms: u128) {
     let p = Palette::default();
@@ -29,7 +33,14 @@ pub fn render(frame: &mut Frame, state: &DashboardState, now_ms: u128) {
     if p.panel.is_some() {
         frame.render_widget(Block::default().style(p.base()), area);
     }
-    if area.width < MIN_W || area.height < MIN_H {
+    if !fits(area) {
+        if state
+            .selected_agent()
+            .is_some_and(|agent| agent.pending.is_some())
+        {
+            frame.render_widget(Paragraph::new("Resize to 24 × 8"), area);
+            return;
+        }
         let line = Line::from(vec![
             Span::styled(format!("{} ", glyphs::HIVE), Style::default().fg(p.swarm)),
             Span::raw(state.counts_text()),
@@ -1276,6 +1287,7 @@ mod tests {
     fn approval_details_and_decisions_fit_in_a_split_terminal() {
         let mut state = sample();
         state.selected = 1;
+        assert!(draw(&state, 23, 7, 0).contains("Resize"));
         for (w, h) in [(24, 8), (48, 18), (56, 9), (96, 14), (120, 17)] {
             let out = draw(&state, w, h, 0);
             for text in [
