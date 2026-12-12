@@ -19,7 +19,7 @@ pub enum RuleEffect {
 }
 
 /// One policy rule: a tool name (or `*`) and a regex over the call's subject — the command for
-/// `shell`, the path for file tools, the JSON arguments otherwise.
+/// `shell` or `bash`, the path for file tools, the JSON arguments otherwise.
 #[derive(Clone, Debug)]
 pub struct PolicyRule {
     pub tool: String,
@@ -88,9 +88,16 @@ pub fn default_deny_rules() -> Vec<PolicyRule> {
     ];
     rules
         .iter()
-        .map(|(pattern, reason)| {
-            PolicyRule::new("shell", pattern, RuleEffect::Deny, *reason)
-                .expect("built-in policy rule must compile")
+        .flat_map(|(pattern, reason)| {
+            let rule = PolicyRule::new("shell", pattern, RuleEffect::Deny, *reason)
+                .expect("built-in policy rule must compile");
+            [
+                rule.clone(),
+                PolicyRule {
+                    tool: "bash".into(),
+                    ..rule
+                },
+            ]
         })
         .collect()
 }
@@ -170,7 +177,7 @@ impl<A: Approver> Approver for PolicyApprover<A> {
 /// The text rules match against for a call.
 pub fn call_subject(call: &ToolCall) -> String {
     let field = match call.name.as_str() {
-        "shell" => "command",
+        "shell" | "bash" => "command",
         _ => "path",
     };
     call.arguments
@@ -274,6 +281,12 @@ mod tests {
                 "{command}"
             );
             assert!(policy.last_reason.as_deref().unwrap().starts_with("denied"));
+            let mut flow = shell(command);
+            flow.name = "bash".into();
+            assert_eq!(
+                policy.approve(&flow, Permission::Ask),
+                ApprovalDecision::Rejected
+            );
         }
         for command in [
             "rm -rf ./target",

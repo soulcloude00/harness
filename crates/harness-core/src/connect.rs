@@ -216,13 +216,19 @@ impl DemoClient {
     }
 
     fn plan(&self, request: &ModelRequest) -> ModelReply {
-        // Results since the last user turn are this task's observations.
-        let start = request
-            .transcript
-            .items
-            .iter()
-            .rposition(|item| matches!(item, TranscriptItem::User { .. }))
-            .map_or(0, |index| index + 1);
+        // The headless finish check is a synthetic user message. Keep the original
+        // task and its observations instead of doing the same survey all over again.
+        let task_turn = request.transcript.items.iter().enumerate().rev().find_map(
+            |(index, item)| match item {
+                TranscriptItem::User { text }
+                    if !text.starts_with(crate::agent_loop::FINISH_CHECK) =>
+                {
+                    Some((index + 1, text.as_str()))
+                }
+                _ => None,
+            },
+        );
+        let (start, task) = task_turn.unwrap_or((0, &request.task));
         let observations: Vec<(&str, bool, &str)> = request.transcript.items[start..]
             .iter()
             .filter_map(|item| match item {
@@ -238,6 +244,11 @@ impl DemoClient {
             ("glob", json!({"pattern": "*.md"})),
             ("shell", json!({"command": "uname -a && date"})),
         ];
+        if offered("bash") && !offered("list_dir") {
+            // Flow exposes bash instead of the guided workspace tools. Use only
+            // a fixed, bounded directory listing, subject to the normal policy.
+            steps = vec![("bash", json!({"command": "ls -1F | head -n 20"}))];
+        }
         // As an orchestrator (`arh -p --orchestrate`): hand the task to one sub-agent and
         // collect its report, asking the main agent first when the task says "ask first".
         let asked = request
@@ -269,7 +280,11 @@ impl DemoClient {
         let input_tokens = estimate_tokens(&request.prompt()) as u64;
         if let Some((name, arguments)) = available.get(observations.len()) {
             return ModelReply {
-                text: format!("Checking with `{name}`."),
+                text: if *name == "bash" {
+                    "I'll list the first 20 entries in this workspace.".into()
+                } else {
+                    format!("Checking with `{name}`.")
+                },
                 tool_calls: vec![ToolCall {
                     id: new_id("demo"),
                     name: (*name).to_string(),
@@ -284,21 +299,31 @@ impl DemoClient {
                 reasoning: String::new(),
             };
         }
-        let task = request
-            .transcript
-            .items
-            .iter()
-            .rev()
-            .find_map(|item| match item {
-                TranscriptItem::User { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .unwrap_or(request.task.as_str());
         let mut text = format!("## Demo summary\n\nTask: **{}**\n\n", task.trim());
         if observations.is_empty() {
             text.push_str("No tools were offered, so this answer is from the task alone.\n");
         }
         for (tool, ok, output) in &observations {
+            if *tool == "bash"
+                && *ok
+                && let Some(list) = output.trim_end().strip_suffix("[exit 0]")
+            {
+                let entries: Vec<_> = list
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .take(20)
+                    .map(|line| format!("`{line}`"))
+                    .collect();
+                if entries.is_empty() {
+                    text.push_str("No visible entries in the workspace.\n");
+                } else {
+                    text.push_str(&format!(
+                        "Workspace entries include {}.\n",
+                        entries.join(", ")
+                    ));
+                }
+                continue;
+            }
             let first = output.lines().next().unwrap_or("").trim();
             text.push_str(&format!(
                 "- `{tool}` ({}): {first}\n",
@@ -383,6 +408,44 @@ mod tests {
                 .contains("known:")
         );
         assert!(spec.profile(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn demo_flow_runs_once_and_keeps_the_task_through_finish_check() {
+        let root = std::env::temp_dir().join(new_id("demo-flow"));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("README.md"), "demo").unwrap();
+        let (tools, mut router) = crate::HarnessConfig::flow()
+            .toolkit(
+                &root,
+                &crate::ToolkitOptions {
+                    shell: crate::ShellBackend::Process,
+                    ..Default::default()
+                },
+                &Default::default(),
+                &[],
+            )
+            .unwrap();
+        let mut model = DemoClient::new(Duration::ZERO);
+        let mut approve = AutoApprove;
+        let run = Agent::new(
+            builtin_profile("generic-autoregressive").unwrap(),
+            LoopConfig {
+                finish_check: true,
+                ..LoopConfig::default()
+            },
+            &tools,
+            &mut model,
+            &mut router,
+            &mut approve,
+        )
+        .run("survey my project", "demo");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(run.session.tool_call_count(), 1);
+        for expected in ["survey my project", "README.md", "src/"] {
+            assert!(run.final_text.contains(expected), "{}", run.final_text);
+        }
     }
 
     #[test]

@@ -94,6 +94,12 @@ pub fn evolve_store(endpoint: &str, model: &str) -> PathBuf {
 /// Interactive UI preferences (`/settings` in the TUI).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UiConfig {
+    /// Colour scheme for the interactive terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    /// The introductory tips have been used or dismissed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub onboarded: bool,
     /// Tool call display: full, compact, or hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<String>,

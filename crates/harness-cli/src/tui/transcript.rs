@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-use super::markdown::{self, hard_wrap, wrap};
+use super::markdown::{self, wrap};
 use super::theme::Theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +48,34 @@ impl ToolBlock {
         self.state = state;
         self.output = output.into();
         self.finished = Some(Instant::now());
+    }
+
+    // A command may have a nonzero exit status even when the tool invocation succeeded.
+    fn command_status(&self) -> Option<&str> {
+        match self.name.as_str() {
+            "shell" => self
+                .output
+                .lines()
+                .next()?
+                .strip_prefix("exit: ")
+                .map(str::trim),
+            "bash" => {
+                let last = self.output.lines().next_back()?;
+                if last.starts_with("[timed out") {
+                    return Some("timeout");
+                }
+                last.strip_prefix("[exit ")?.strip_suffix(']')
+            }
+            _ => None,
+        }
+    }
+
+    fn display_state(&self) -> ToolState {
+        if self.state == ToolState::Ok && self.command_status().is_some_and(|code| code != "0") {
+            ToolState::Failed
+        } else {
+            self.state
+        }
     }
 
     fn duration(&self, now: Instant) -> Option<Duration> {
@@ -110,9 +138,6 @@ pub enum Notice {
 
 #[derive(Clone, Debug)]
 pub enum Block {
-    Welcome {
-        lines: Vec<(String, String)>,
-    },
     User(String),
     Assistant(String),
     Tool(ToolBlock),
@@ -152,9 +177,8 @@ impl Block {
     pub fn render(&self, ctx: &Ctx) -> Vec<Line<'static>> {
         let t = ctx.theme;
         match self {
-            Block::Welcome { lines } => welcome(lines, ctx),
             Block::User(text) => {
-                let style = Style::default().fg(t.text);
+                let style = Style::default().fg(t.text).bg(t.surface);
                 let mut out = Vec::new();
                 for (index, line) in text.lines().enumerate() {
                     let first = if index == 0 {
@@ -171,6 +195,9 @@ impl Block {
                         first,
                         vec![Span::raw("  ")],
                     ));
+                }
+                for line in &mut out {
+                    line.style = line.style.bg(t.surface);
                 }
                 out
             }
@@ -207,7 +234,7 @@ pub fn assistant(text: &str, ctx: &Ctx) -> Vec<Line<'static>> {
         .enumerate()
         .map(|(index, mut line)| {
             let lead = if index == 0 {
-                Span::styled("⏺ ", Style::default().fg(ctx.theme.text))
+                Span::styled("⏺ ", Style::default().fg(ctx.theme.tool))
             } else {
                 Span::raw("  ")
             };
@@ -215,52 +242,6 @@ pub fn assistant(text: &str, ctx: &Ctx) -> Vec<Line<'static>> {
             line
         })
         .collect()
-}
-
-fn welcome(lines: &[(String, String)], ctx: &Ctx) -> Vec<Line<'static>> {
-    let t = ctx.theme;
-    let inner = ctx.width.saturating_sub(4).clamp(20, 72);
-    let border = Style::default().fg(t.accent);
-    let mut out = vec![Line::from(Span::styled(
-        format!("╭{}╮", "─".repeat(inner + 2)),
-        border,
-    ))];
-    let mut row = |spans: Vec<Span<'static>>| {
-        let used: usize = spans.iter().map(|s| s.content.width()).sum();
-        let mut line = vec![Span::styled("│ ", border)];
-        line.extend(spans);
-        line.push(Span::raw(" ".repeat(inner.saturating_sub(used))));
-        line.push(Span::styled(" │", border));
-        out.push(Line::from(line));
-    };
-    row(vec![
-        Span::styled(
-            "◈ ",
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("arh", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled("  research harness", Style::default().fg(t.dim)),
-    ]);
-    row(Vec::new());
-    for (label, value) in lines {
-        let value = clip_width(value, inner.saturating_sub(12));
-        row(vec![
-            Span::styled(format!("{label:<11} "), Style::default().fg(t.dim)),
-            Span::raw(value),
-        ]);
-    }
-    out.push(Line::from(Span::styled(
-        format!("╰{}╯", "─".repeat(inner + 2)),
-        border,
-    )));
-    out.push(Line::from(Span::styled(
-        clip_width(
-            "  / commands · @ attach files · esc interrupt · ctrl+o expand · ctrl+c quit",
-            ctx.width,
-        ),
-        Style::default().fg(t.dim),
-    )));
-    out
 }
 
 /// Highlight `@path` mentions in a user line.
@@ -322,13 +303,11 @@ fn tool_card(tool: &ToolBlock, ctx: &Ctx) -> Vec<Line<'static>> {
         && tool
             .finished
             .is_some_and(|at| ctx.now.saturating_duration_since(at) < FLASH);
-    let (glyph, glyph_color) = match tool.state {
+    let (glyph, glyph_color) = match tool.display_state() {
         ToolState::Running => (ctx.spinner, t.warn),
-        ToolState::Ok if flashing => ("✓", t.ok),
-        ToolState::Ok => ("⏺", t.ok),
-        ToolState::Failed if flashing => ("✗", t.err),
-        ToolState::Failed => ("⏺", t.err),
-        ToolState::Denied => ("⏺", t.dim),
+        ToolState::Ok => ("✓", t.ok),
+        ToolState::Failed => ("✗", t.err),
+        ToolState::Denied => ("×", t.warn),
     };
     let (label, detail) = tool_title(&tool.name, &tool.args);
     let mut glyph_style = Style::default().fg(glyph_color);
@@ -367,7 +346,7 @@ fn tool_card(tool: &ToolBlock, ctx: &Ctx) -> Vec<Line<'static>> {
     }
     if ctx.tools == ToolDisplay::Compact {
         if let Some(summary) = compact_summary(tool) {
-            let color = match tool.state {
+            let color = match tool.display_state() {
                 ToolState::Failed | ToolState::Denied => t.err,
                 _ => t.dim,
             };
@@ -482,22 +461,11 @@ pub fn compact_summary(tool: &ToolBlock) -> Option<String> {
                 });
                 format!("{done}/{} done", todos.map_or(0, Vec::len))
             }
-            "shell" | "bash" => {
-                let code = tool
-                    .output
-                    .lines()
-                    .find_map(|line| line.strip_prefix("exit: "))
-                    .map(str::to_string)
-                    .or_else(|| {
-                        tool.output
-                            .lines()
-                            .last()
-                            .and_then(|line| line.strip_prefix("[exit "))
-                            .map(|rest| rest.trim_end_matches(']').to_string())
-                    })
-                    .unwrap_or_else(|| "?".into());
-                format!("exit {code}")
-            }
+            "shell" | "bash" => match tool.command_status() {
+                Some("timeout") => "timed out".into(),
+                Some(code) => format!("exit {code}"),
+                None => plural(lines(&tool.output), "line"),
+            },
             _ => plural(lines(&tool.output), "line"),
         }),
     }
@@ -515,7 +483,7 @@ pub fn hidden_summary(tools: &[&ToolBlock], ctx: &Ctx) -> Line<'static> {
     }
     let failed = tools
         .iter()
-        .filter(|tool| matches!(tool.state, ToolState::Failed | ToolState::Denied))
+        .filter(|tool| matches!(tool.display_state(), ToolState::Failed | ToolState::Denied))
         .count();
     let mut spans = vec![
         Span::styled(
@@ -784,12 +752,12 @@ fn clip_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
             out.push(span);
             continue;
         }
-        let room = width.saturating_sub(used).saturating_sub(1);
-        let piece = hard_wrap(&span.content, room.max(1))
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        out.push(Span::styled(format!("{piece}…"), span.style));
+        if used < width {
+            out.push(Span::styled(
+                clip_width(&span.content, width - used),
+                span.style,
+            ));
+        }
         break;
     }
     out
@@ -799,11 +767,20 @@ pub fn clip_width(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_string();
     }
-    let piece = hard_wrap(text, width.saturating_sub(1).max(1))
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    format!("{piece}…")
+    if width == 0 {
+        return String::new();
+    }
+    let mut result = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        used += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used >= width {
+            break;
+        }
+        result.push(ch);
+    }
+    result.push('…');
+    result
 }
 
 #[cfg(test)]
@@ -851,7 +828,7 @@ mod tests {
             "edited",
         );
         let lines = texts(&block, &theme);
-        assert_eq!(lines[0], "⏺ Edit(src/a.rs)");
+        assert_eq!(lines[0], "✓ Edit(src/a.rs)");
         assert_eq!(lines[1], "  ⎿  1 line(s) removed, 2 added");
         assert_eq!(lines[2], "     - let x = 1;");
         assert_eq!(lines[3], "     + let x = 2;");
@@ -868,7 +845,7 @@ mod tests {
             "exit: 101\nstdout:\nrunning 3 tests\n\nstderr:\nerror: failed\n",
         );
         let lines = texts(&block, &theme);
-        assert_eq!(lines[0], "⏺ Bash(cargo test)");
+        assert_eq!(lines[0], "✗ Bash(cargo test)");
         assert_eq!(lines[1], "  ⎿  running 3 tests");
         assert_eq!(lines[2], "     error: failed");
         assert_eq!(lines[3], "     exit 101");
@@ -931,7 +908,7 @@ mod tests {
             ..ctx(&theme)
         };
         let lines: Vec<String> = block.render(&compact).iter().map(plain).collect();
-        assert_eq!(lines, vec!["⏺ Edit(a.rs) · +2 −1"]);
+        assert_eq!(lines, vec!["✓ Edit(a.rs) · +2 −1"]);
         let shell = tool(
             "bash",
             json!({"command": "make"}),
@@ -939,7 +916,7 @@ mod tests {
             "built\n[exit 2]",
         );
         let lines: Vec<String> = shell.render(&compact).iter().map(plain).collect();
-        assert_eq!(lines, vec!["⏺ Bash(make) · exit 2"]);
+        assert_eq!(lines, vec!["✗ Bash(make) · exit 2"]);
     }
 
     #[test]

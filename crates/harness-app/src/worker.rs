@@ -41,6 +41,10 @@ pub fn start_discovery(s: &mut AppState) {
 }
 
 pub fn load_campaign(s: &mut AppState, root: PathBuf) {
+    if s.busy() {
+        return;
+    }
+    s.auto_loop = false;
     spawn_job(s, move |tx, waker| {
         let result = CampaignStore::open(root.clone()).and_then(|store| store.load());
         send(&tx, &waker, UiEvent::Loaded { root, result });
@@ -48,41 +52,68 @@ pub fn load_campaign(s: &mut AppState, root: PathBuf) {
 }
 
 pub fn create_campaign(s: &mut AppState) {
-    let root = expand_home(s.workspace_input.text.trim());
-    let fallback = root
-        .file_name()
-        .and_then(|x| x.to_str())
-        .unwrap_or("Research Campaign")
-        .replace('-', " ");
-    let name = if s.campaign_name_input.text.trim().is_empty() {
-        fallback
-    } else {
-        s.campaign_name_input.text.trim().to_string()
-    };
+    if s.busy() || !s.composer_open {
+        return;
+    }
+    if s.workspace_input.text.trim().is_empty() {
+        s.form_error = Some("Choose a workspace folder.".into());
+        return;
+    }
+    s.auto_loop = false;
+    s.creating = true;
+    s.form_error = None;
+    let workspace = s.workspace_input.text.trim().to_string();
+    let name = s.campaign_name_input.text.trim().to_string();
     let mode = s.mode();
-    let mut config = default_config(mode, root.clone(), name);
-    if !s.run_command_input.text.trim().is_empty() {
-        config.run_command = s.run_command_input.text.trim().to_string();
-    }
-    let agent = s.agent_command_input.text.trim();
-    config.agent_command = (!agent.is_empty()).then(|| agent.to_string());
-    let metric_name = s.metric_input.text.trim();
-    if !metric_name.is_empty() && metric_name != config.metric.name {
-        config.metric.regex = default_metric_regex(metric_name);
-        config.metric.name = metric_name.to_string();
-    }
-    config.metric.direction = match mode {
-        harness_core::ResearchMode::Training => MetricDirection::Minimize,
-        _ => MetricDirection::Maximize,
-    };
+    let command = s.run_command_input.text.trim().to_string();
+    let agent = s.agent_command_input.text.trim().to_string();
+    let metric = s.metric_input.text.trim().to_string();
+    let minimize = s.minimize;
 
     spawn_job(s, move |tx, waker| {
+        let root = expand_home(&workspace);
+        let name = if name.is_empty() {
+            root.file_name()
+                .and_then(|x| x.to_str())
+                .unwrap_or("Research Campaign")
+                .replace('-', " ")
+        } else {
+            name
+        };
+        let mut config = default_config(mode, root.clone(), name);
+        if !command.is_empty() {
+            config.run_command = command;
+        }
+        config.agent_command = (!agent.is_empty()).then_some(agent);
+        if !metric.is_empty() && metric != config.metric.name {
+            config.metric.regex = default_metric_regex(&metric);
+            config.metric.name = metric;
+        }
+        config.metric.direction = if minimize {
+            MetricDirection::Minimize
+        } else {
+            MetricDirection::Maximize
+        };
         let result = CampaignStore::init(config).and_then(|store| store.load());
         send(&tx, &waker, UiEvent::Created { root, result });
     });
 }
 
+pub fn toggle_loop(s: &mut AppState) {
+    if s.auto_loop {
+        s.auto_loop = false;
+        s.push_activity("Loop paused. The current step will finish.");
+    } else if s.ledger.is_some() && !s.busy() && !s.composer_open {
+        s.auto_loop = true;
+        s.push_activity("Loop started.");
+        step_campaign(s);
+    }
+}
+
 pub fn step_campaign(s: &mut AppState) {
+    if s.busy() {
+        return;
+    }
     let Some(root) = s.selected_root.clone() else {
         s.push_activity("Select or create a campaign first.");
         return;
@@ -107,6 +138,9 @@ pub fn step_campaign(s: &mut AppState) {
 }
 
 pub fn doctor_campaign(s: &mut AppState) {
+    if s.busy() {
+        return;
+    }
     let Some(root) = s.selected_root.clone() else {
         s.push_activity("Select or create a campaign first.");
         return;
@@ -120,6 +154,9 @@ pub fn doctor_campaign(s: &mut AppState) {
 }
 
 pub fn write_report(s: &mut AppState) {
+    if s.busy() {
+        return;
+    }
     let Some(root) = s.selected_root.clone() else {
         s.push_activity("Select or create a campaign first.");
         return;
@@ -138,6 +175,9 @@ pub fn write_report(s: &mut AppState) {
 }
 
 pub fn ingest_source(s: &mut AppState) {
+    if s.busy() {
+        return;
+    }
     let Some(root) = s.selected_root.clone() else {
         s.push_activity("Select or create a campaign before ingesting sources.");
         return;
@@ -147,12 +187,12 @@ pub fn ingest_source(s: &mut AppState) {
         s.push_activity("Enter a paper path or URL before ingesting.");
         return;
     }
-    let source = if raw.starts_with("http://") || raw.starts_with("https://") {
-        raw
-    } else {
-        expand_home(&raw).to_string_lossy().to_string()
-    };
     spawn_job(s, move |tx, waker| {
+        let source = if raw.starts_with("http://") || raw.starts_with("https://") {
+            raw
+        } else {
+            expand_home(&raw).to_string_lossy().to_string()
+        };
         let result = (|| {
             let store = CampaignStore::open(root.clone())?;
             let mut ledger = store.load()?;
@@ -180,7 +220,7 @@ pub fn drain_events(s: &mut AppState) -> bool {
     for event in events {
         changed |= apply_event(s, event);
     }
-    if s.auto_loop && !s.busy() && s.selected_root.is_some() {
+    if s.auto_loop && !s.busy() && !s.composer_open && s.selected_root.is_some() {
         step_campaign(s);
         changed = true;
     }
@@ -193,22 +233,24 @@ fn apply_event(s: &mut AppState, event: UiEvent) -> bool {
             s.busy_jobs = s.busy_jobs.saturating_sub(1);
             let count = roots.len();
             s.campaigns = roots;
-            if s.selected_root.is_none() {
-                s.selected_root = s.campaigns.first().cloned();
-                if let Some(root) = s.selected_root.clone() {
-                    load_campaign(s, root);
-                }
+            if s.selected_root.is_none()
+                && let Some(root) = s.campaigns.first().cloned()
+            {
+                load_campaign(s, root);
             }
-            s.push_activity(format!("Discovered {count} campaign workspace(s)."));
+            if count > 0 {
+                s.push_activity(format!(
+                    "Found {count} campaign{}.",
+                    if count == 1 { "" } else { "s" }
+                ));
+            }
             true
         }
         UiEvent::Loaded { root, result } => {
             s.busy_jobs = s.busy_jobs.saturating_sub(1);
             match result {
                 Ok(ledger) => {
-                    s.selected_root = Some(root.clone());
-                    s.ledger = Some(ledger);
-                    s.select_latest_experiment();
+                    s.show_ledger(root.clone(), ledger);
                     s.push_activity(format!("Loaded {}.", root.display()));
                 }
                 Err(error) => {
@@ -218,6 +260,7 @@ fn apply_event(s: &mut AppState, event: UiEvent) -> bool {
             true
         }
         UiEvent::Created { root, result } => {
+            s.creating = false;
             s.busy_jobs = s.busy_jobs.saturating_sub(1);
             match result {
                 Ok(ledger) => {
@@ -225,13 +268,13 @@ fn apply_event(s: &mut AppState, event: UiEvent) -> bool {
                         s.campaigns.push(root.clone());
                         s.campaigns.sort();
                     }
-                    s.selected_root = Some(root.clone());
-                    s.ledger = Some(ledger);
-                    s.selected_experiment = None;
-                    s.composer_open = false;
+                    s.show_ledger(root.clone(), ledger);
                     s.push_activity(format!("Campaign initialized at {}.", root.display()));
                 }
-                Err(error) => s.push_activity(format!("Campaign initialization failed: {error}")),
+                Err(error) => {
+                    s.form_error = Some(error.clone());
+                    s.push_activity(format!("Campaign initialization failed: {error}"));
+                }
             }
             true
         }
@@ -242,6 +285,9 @@ fn apply_event(s: &mut AppState, event: UiEvent) -> bool {
                     if s.selected_root.as_ref() == Some(&root) {
                         s.ledger = Some(ledger);
                         s.selected_experiment = Some(record.id.clone());
+                        s.chart_hover = None;
+                        s.ledger_page = 0;
+                        s.ledger_filter = 0;
                     }
                     s.push_activity(format!(
                         "Iteration {} finished as {} — {} ({})",
@@ -277,7 +323,10 @@ fn apply_event(s: &mut AppState, event: UiEvent) -> bool {
                         "Doctor for {}: {errors} error(s), {warnings} warning(s).",
                         root.display()
                     ));
-                    for diagnostic in diagnostics.iter().filter(|d| d.level != "ok").take(8) {
+                    if errors + warnings > 0 {
+                        s.activity_open = true;
+                    }
+                    for diagnostic in diagnostics.iter().filter(|d| d.level != "ok") {
                         s.push_activity(format!("{}: {}", diagnostic.level, diagnostic.message));
                     }
                 }

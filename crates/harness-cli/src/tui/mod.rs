@@ -2,8 +2,12 @@
 //! and OpenCode, built on the harness core and flokr-derived glyphs.
 
 mod app;
+mod dusk;
+mod find;
+mod home;
 mod input;
 mod markdown;
+mod menu;
 mod swarm;
 mod theme;
 mod transcript;
@@ -71,6 +75,14 @@ pub fn run(endpoint: &EndpointArgs, agent: &AgentArgs, options: TuiOptions) -> R
         session_file: session_file.clone(),
     })?;
     let mut app = App::new(spec, profile, root, session_file, handles, agent.clone());
+    app.initialize(&saved.ui);
+    let first_run = !saved.ui.onboarded
+        && saved.endpoint.is_none()
+        && resume.is_none()
+        && options.prompt.is_none();
+    if first_run {
+        app.toggle_guide();
+    }
     if let Some(warning) = app.spec.missing_key() {
         app.notice(Notice::Warn, warning);
     }
@@ -94,6 +106,12 @@ pub fn run(endpoint: &EndpointArgs, agent: &AgentArgs, options: TuiOptions) -> R
         drop(guard);
         outcome
     };
+    if first_run && app.guide.is_none() && result.is_ok() {
+        // A tour never sends a prompt or switches endpoints on its own.
+        let mut current = config::load();
+        current.ui.onboarded = true;
+        let _ = config::save(&current);
+    }
     // Running swarms stop with the session.
     for job in &app.swarms {
         job.cancel.cancel();
@@ -125,6 +143,7 @@ fn event_loop(app: &mut App, mouse: bool) -> io::Result<()> {
     use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
     const FRAME: Duration = Duration::from_millis(16);
     const IDLE: Duration = Duration::from_millis(250);
+    const LANDSCAPE: Duration = Duration::from_millis(125);
     let mut terminal: Terminal<CrosstermBackend<Stdout>> =
         Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
@@ -143,8 +162,10 @@ fn event_loop(app: &mut App, mouse: bool) -> io::Result<()> {
             }
             captured = app.mouse_capture;
         }
-        let animating = app.tick();
-        let due = last_frame.elapsed() >= FRAME;
+        let scene = app.animate_home();
+        let interval = if scene { LANDSCAPE } else { FRAME };
+        let animating = app.tick() || scene;
+        let due = last_frame.elapsed() >= interval;
         // One more frame after an animation ends, so its last state (a flash, a spinner)
         // never lingers on screen.
         let settled = was_animating && !animating;
@@ -161,7 +182,7 @@ fn event_loop(app: &mut App, mouse: bool) -> io::Result<()> {
             return Ok(());
         }
         let wait = if animating {
-            FRAME.saturating_sub(last_frame.elapsed())
+            interval.saturating_sub(last_frame.elapsed())
         } else {
             IDLE
         };
@@ -272,6 +293,7 @@ fn restore(mouse: bool, enhanced: bool) {
 
 #[cfg(test)]
 mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::sync::mpsc::channel;
     use std::sync::{Arc, Mutex};
 
@@ -314,11 +336,15 @@ mod tests {
     }
 
     fn screen(app: &mut App) -> String {
-        let mut terminal = ratatui::Terminal::new(TestBackend::new(90, 32)).unwrap();
+        at_size(app, 90, 32)
+    }
+
+    fn at_size(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| super::view::draw(frame, app, 0))
             .unwrap();
-        let buffer = terminal.backend().buffer().clone();
+        let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
             .map(|y| {
                 (0..buffer.area.width)
@@ -335,6 +361,232 @@ mod tests {
             at: 0,
             kind,
         }))
+    }
+
+    #[test]
+    fn tour_is_optional_and_only_inserts_drafts() {
+        let (mut app, _tx) = app();
+        app.on_key(KeyCode::F(1).into());
+        for (w, h) in [(48, 18), (80, 24), (110, 40), (200, 60)] {
+            let text = at_size(&mut app, w, h);
+            assert!(
+                text.contains("▀") && text.contains("1/3") && text.contains("Survey the repo"),
+                "{text}"
+            );
+        }
+        app.on_key(KeyCode::Tab.into());
+        assert!(screen(&mut app).contains("Choose a model"));
+        app.on_key(KeyCode::Enter.into());
+        assert_eq!(app.editor.text(), "/endpoint");
+        assert!(app.guide.is_none() && app.picker.is_none() && !app.running);
+        app.editor.clear();
+        app.command("welcome");
+        app.on_key(KeyCode::Esc.into());
+        assert!(screen(&mut app).contains("quick start"));
+        app.toggle_guide();
+        app.on_key(KeyCode::Char('h').into());
+        assert!(app.guide.is_none());
+        assert_eq!(app.editor.text(), "h");
+        app.theme = super::theme::Theme::terminal();
+        assert!(!screen(&mut app).contains("▀"));
+    }
+
+    #[test]
+    fn wide_home_keeps_the_editor_in_place_and_has_real_file_actions() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let (mut app, _tx) = app();
+        app.files = ["Cargo.lock", "work notes.md", "README.md", "src/main.rs"]
+            .map(String::from)
+            .to_vec();
+        let home = at_size(&mut app, 180, 60);
+        let input = home
+            .lines()
+            .position(|line| line.contains("Ask anything"))
+            .unwrap();
+        let border = home.lines().nth(input - 1).unwrap();
+        assert!(border.trim().chars().count() >= 160);
+        assert!(home.contains("Quick actions") && home.contains("@README.md"));
+        assert!(!home.contains("@Cargo.lock") && !home.contains("@work notes"));
+        assert!(home.lines().position(|line| line.contains("▀")).unwrap() < 6);
+        app.on_key(KeyCode::Tab.into());
+        app.on_key(KeyCode::Right.into());
+        app.on_key(KeyCode::Enter.into());
+        assert_eq!(app.editor.text(), "@README.md ");
+        assert!(!app.running);
+        let draft = at_size(&mut app, 180, 60);
+        assert!(draft.lines().nth(input).unwrap().contains("@README.md"));
+        let file = app.home_rows.last().unwrap().area;
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: file.x + 2,
+            row: file.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.editor.text(), "@README.md @src/main.rs ");
+        app.editor.clear();
+        let small = at_size(&mut app, 64, 20);
+        assert!(app.home_rows.is_empty() && !small.contains("Quick actions"));
+    }
+
+    #[test]
+    fn theme_preview_is_temporary_and_preserves_the_draft() {
+        use super::theme::{Scene, Theme};
+        let (mut app, _tx) = app();
+        app.editor.set("pending task");
+        app.command("theme");
+        for scene in Scene::ALL {
+            assert_eq!(app.theme_preview().unwrap().scene, scene);
+            for (w, h) in [(20, 8), (56, 14), (80, 24), (180, 60)] {
+                let text = at_size(&mut app, w, h);
+                assert!(text.contains(scene.name()), "{} {w}×{h}", scene.name());
+                assert_eq!(text.contains("▀"), scene != Scene::Terminal && h >= 24);
+            }
+            assert_eq!(app.theme, Theme::default());
+            app.on_key(KeyCode::Down.into());
+        }
+        app.on_paste("grove");
+        assert_eq!(app.theme_preview().unwrap().scene, Scene::Grove);
+        app.on_key(KeyCode::Esc.into());
+        assert!(app.theme_preview().is_none());
+        assert_eq!(app.theme, Theme::default());
+        assert_eq!(app.editor.text(), "pending task");
+    }
+
+    #[test]
+    fn reduced_motion_is_static_and_typing_pauses_the_scene() {
+        let (mut app, _tx) = app();
+        assert!(!app.animate_home());
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(90, 32)).unwrap();
+        let mut frame_at = |app: &mut App, ms| {
+            terminal
+                .draw(|frame| super::view::draw(frame, app, ms))
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+        assert_eq!(frame_at(&mut app, 0), frame_at(&mut app, 1250));
+        app.animations = true;
+        assert!(app.animate_home());
+        assert_ne!(frame_at(&mut app, 0), frame_at(&mut app, 1250));
+        let before = app.scene_time(1400);
+        app.on_paste("a draft");
+        assert!(!app.animate_home());
+        assert_eq!(app.scene_time(5500), before);
+        app.editor.clear();
+        assert_eq!(app.scene_time(7100), before);
+        assert_eq!(app.scene_time(7225), before + 125);
+    }
+
+    #[test]
+    fn small_windows_keep_the_editor_and_selected_menu_row_visible() {
+        let (mut app, _tx) = app();
+        for (w, h) in [(20, 8), (32, 9), (50, 12), (80, 18), (140, 32)] {
+            app.editor.set(&"多行文字 abc\n".repeat(16));
+            app.editor.insert("last");
+            let text = at_size(&mut app, w, h);
+            assert!(text.contains("last"), "{w}×{h} {text}");
+            app.editor.clear();
+            app.on_paste("/");
+            let text = at_size(&mut app, w, h);
+            assert!(text.contains("› /help"), "{text}");
+            app.on_key(KeyCode::Down.into());
+            assert!(at_size(&mut app, w, h).contains("› /find"));
+            app.editor.clear();
+            app.completion = None;
+            app.command("endpoint");
+            let text = at_size(&mut app, w, h);
+            assert!(text.contains("demo") && text.contains("esc"), "{text}");
+            app.on_key(KeyCode::Home.into());
+            assert!(at_size(&mut app, w, h).contains("› "));
+            app.on_key(KeyCode::Esc.into());
+        }
+    }
+
+    #[test]
+    fn approval_owns_the_display_and_can_scroll_past_a_long_command() {
+        let (mut app, tx) = app();
+        app.command("endpoint");
+        let (reply, answer) = channel();
+        let command = format!("echo START {} END", "ab ".repeat(60));
+        tx.send(Out::Approval {
+            reply,
+            call: ToolCall {
+                name: "bash".into(),
+                id: "x".into(),
+                arguments: serde_json::json!({"command":command}),
+            },
+        })
+        .unwrap();
+        app.drain();
+        for (w, h) in [(20, 8), (40, 10), (60, 15)] {
+            app.approval_scroll = 0;
+            let first = at_size(&mut app, w, h);
+            assert!(
+                first.contains("allow Bash?") && first.contains("y yes") && first.contains("START"),
+                "{first}"
+            );
+            assert!(!first.contains("Endpoints"));
+            for _ in 0..10 {
+                app.on_key(KeyCode::PageDown.into());
+            }
+            let last = at_size(&mut app, w, h);
+            assert!(last.contains(" END") || last.contains("END"), "{last}");
+            assert!(
+                last.contains("y yes") && last.contains("n "),
+                "decision hidden: {last}"
+            );
+        }
+        app.on_key(KeyCode::Char('n').into());
+        assert_eq!(answer.try_recv().unwrap(), super::worker::Decision::Deny);
+        assert_eq!(app.approval_scroll, 0);
+        assert!(screen(&mut app).contains("Endpoints"));
+    }
+
+    #[test]
+    fn scroll_anchor_and_find_survive_new_messages_and_a_resize() {
+        let (mut app, _tx) = app();
+        for i in 0..50 {
+            let prefix = if i == 3 || i == 33 { "Needle" } else { "Line" };
+            app.push(super::transcript::Block::Assistant(format!("{prefix} {i}")));
+        }
+        app.editor.set("draft");
+        screen(&mut app);
+        app.on_key(KeyCode::PageUp.into());
+        screen(&mut app);
+        let top = app.view_start;
+        app.push(super::transcript::Block::Assistant("new text".into()));
+        screen(&mut app);
+        assert_eq!(app.view_start, top);
+        let previous = app.scroll;
+        app.on_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        app.on_paste("needle");
+        let text = screen(&mut app);
+        assert!(
+            text.contains("2 / 2") && text.contains("Needle 33"),
+            "{text}"
+        );
+        app.on_key(KeyCode::Up.into());
+        let text = at_size(&mut app, 42, 12);
+        assert!(
+            text.contains("1 / 2") && text.contains("Needle 3"),
+            "{text}"
+        );
+        app.on_key(KeyCode::Esc.into());
+        assert_eq!(app.editor.text(), "draft");
+        assert_eq!(app.scroll, previous);
+        app.command("find missing");
+        assert!(screen(&mut app).contains("No matches"));
+        app.on_key(KeyCode::Tab.into());
+        assert!(app.find.is_none());
+    }
+
+    #[test]
+    fn key_commands_are_masked_even_when_wrapped() {
+        let (mut app, _tx) = app();
+        for lead in ["/key ", "  /key ", "/ key ", "/key\n"] {
+            app.editor.set(&format!("{lead}{}", "private".repeat(4)));
+            let text = at_size(&mut app, 23, 13);
+            assert!(!text.contains("private"), "{text}");
+        }
     }
 
     #[test]

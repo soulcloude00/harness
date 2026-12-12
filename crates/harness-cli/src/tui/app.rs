@@ -16,12 +16,19 @@ use ratatui::text::Line;
 
 use super::transcript::{Block, Ctx, Notice, ToolBlock, ToolDisplay, ToolState, hidden_summary};
 use super::worker::{Cmd, Decision, Handles, Out};
-use super::{input::Editor, theme::Theme};
+use super::{
+    input::Editor,
+    theme::{Scene, Theme},
+};
 use crate::agent_cli::{ApprovalMode, clip};
 use crate::config;
 
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keys and commands"),
+    ("/find", "Search this conversation (ctrl+f)"),
+    ("/welcome", "Quick start and sample prompts (F1)"),
+    ("/theme", "Preview colours and landscapes"),
+    ("/license", "License and attribution"),
     ("/model", "Pick a model on this endpoint"),
     (
         "/endpoint",
@@ -121,6 +128,7 @@ pub enum PickerKind {
     Endpoint,
     Resume,
     Settings,
+    Themes,
     Harness,
 }
 
@@ -266,7 +274,7 @@ pub enum Misc {
         id: String,
         update: super::swarm::Update,
     },
-    Models(Result<Vec<Item>, String>),
+    Models(u64, Result<Vec<Item>, String>),
     /// The ChatGPT sign-in finished: the account label and whether plan usage was granted.
     Login(Result<(String, bool), String>),
     /// A progress line from `/improve`.
@@ -284,7 +292,7 @@ pub enum Misc {
     },
     Files(Vec<String>),
     /// The serving window the endpoint advertises for a model.
-    Window(String, usize),
+    Window(u64, usize),
     /// A `!command` the user ran finished: the command and its output (with exit status).
     Shell(String, String),
 }
@@ -317,6 +325,16 @@ const SHELL_CONTEXT_CHARS: usize = 12_000;
 
 pub struct App {
     pub theme: Theme,
+    pub guide: Option<usize>,
+    pub find: Option<super::find::Find>,
+    pub approval_scroll: usize,
+    /// Click targets for rows in the visible menu. Rebuilt on each draw.
+    pub menu_rows: Vec<(ratatui::layout::Rect, usize)>,
+    pub home_rows: Vec<super::home::Shortcut>,
+    pub home_focus: Option<usize>,
+    // Advance the same scene clock across redraws, without jumping when typing pauses it.
+    scene_time: u128,
+    scene_tick: Option<u128>,
     pub blocks: Vec<Block>,
     cache: Vec<Option<Vec<Line<'static>>>>,
     cache_key: (usize, bool, ToolDisplay),
@@ -337,12 +355,17 @@ pub struct App {
     pub activity: String,
     /// Lines scrolled up from the bottom; 0 follows the tail.
     pub scroll: usize,
+    // Last scroll range. Appending a reply must not move the lines someone is reading.
+    scroll_range: usize,
     /// Pending approvals; the label names who asks when it is not the main agent.
     pub approvals: VecDeque<(ToolCall, Sender<Decision>, Option<String>)>,
     pub queue: VecDeque<(String, String)>,
     pub completion: Option<Completion>,
     dismissed_token: Option<String>,
     pub picker: Option<Picker>,
+    /// Ignore async results from old provider selections and dismissed model lists.
+    provider_revision: u64,
+    models_revision: u64,
     pub spec: EndpointSpec,
     pub profile: ModelProfile,
     pub root: PathBuf,
@@ -368,9 +391,8 @@ pub struct App {
     pub improve: Option<ImproveJob>,
     pub agent: crate::agent_cli::AgentArgs,
     pub selection: Option<Selection>,
-    /// Transcript geometry from the last frame: screen rect, top padding, first content row.
+    /// Transcript geometry from the last frame: screen rect and first content row.
     pub view_rect: ratatui::layout::Rect,
-    pub view_pad: usize,
     pub view_start: usize,
     /// Capture the mouse (wheel scroll and in-app selection) instead of leaving it to the
     /// terminal. The event loop applies changes.
@@ -393,9 +415,16 @@ impl App {
         agent: crate::agent_cli::AgentArgs,
     ) -> Self {
         let (misc_tx, misc_rx) = channel();
-        let root_for_skills = root.clone();
-        let mut app = Self {
+        Self {
             theme: Theme::default(),
+            guide: None,
+            find: None,
+            approval_scroll: 0,
+            menu_rows: Vec::new(),
+            home_rows: Vec::new(),
+            home_focus: None,
+            scene_time: 0,
+            scene_tick: None,
             blocks: Vec::new(),
             cache: Vec::new(),
             cache_key: (0, false, ToolDisplay::Full),
@@ -412,11 +441,14 @@ impl App {
             streamed_chars: 0,
             activity: String::new(),
             scroll: 0,
+            scroll_range: 0,
             approvals: VecDeque::new(),
             queue: VecDeque::new(),
             completion: None,
             dismissed_token: None,
             picker: None,
+            provider_revision: 0,
+            models_revision: 0,
             spec,
             profile,
             root,
@@ -424,10 +456,7 @@ impl App {
             checkpoints: Vec::new(),
             shell_context: Vec::new(),
             goal: None,
-            skills: harness_core::skills::discover(
-                &root_for_skills,
-                crate::config::user_home().as_deref(),
-            ),
+            skills: Vec::new(),
             usage: Usage::default(),
             context: None,
             files: Vec::new(),
@@ -439,7 +468,6 @@ impl App {
             agent,
             selection: None,
             view_rect: ratatui::layout::Rect::default(),
-            view_pad: 0,
             view_start: 0,
             mouse_capture: true,
             ctrl_c_at: None,
@@ -447,54 +475,103 @@ impl App {
             misc_tx,
             misc_rx,
             replaying: false,
-        };
-        let ui = config::load().ui;
-        app.tool_display = ui
+        }
+    }
+
+    /// Start discovery only for a real session. Rendering fixtures never touch the user's
+    /// config, contact an endpoint, or walk their filesystem.
+    pub fn initialize(&mut self, ui: &config::UiConfig) {
+        self.theme = ui
+            .theme
+            .as_deref()
+            .and_then(Scene::parse)
+            .map(Scene::theme)
+            .unwrap_or_default();
+        self.tool_display = ui
             .tools
             .as_deref()
             .and_then(ToolDisplay::parse)
             .unwrap_or(ToolDisplay::Full);
-        app.animations = ui.animations.unwrap_or(true);
-        app.smooth = ui.smooth_streaming.unwrap_or(true);
-        app.mouse_capture = ui.mouse.unwrap_or(true);
-        app.push(app.welcome());
-        app.index_files();
-        app.probe_window();
-        app
+        self.animations = ui.animations.unwrap_or(true);
+        self.smooth = ui.smooth_streaming.unwrap_or(true);
+        self.mouse_capture = ui.mouse.unwrap_or(true);
+        self.skills = harness_core::skills::discover(&self.root, config::user_home().as_deref());
+        self.index_files();
+        self.probe_window();
     }
 
     /// Learn the model's real context window from the endpoint, in the background.
     fn probe_window(&self) {
+        let revision = self.provider_revision;
         let spec = self.spec.clone();
         let tx = self.misc_tx.clone();
         std::thread::spawn(move || {
             if let Ok(windows) = model_windows(&spec)
                 && let Some(window) = windows.get(&spec.model)
             {
-                let _ = tx.send(Misc::Window(spec.model.clone(), *window));
+                let _ = tx.send(Misc::Window(revision, *window));
             }
         });
     }
 
-    fn welcome(&self) -> Block {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let workspace = self.root.display().to_string();
-        let workspace = if !home.is_empty() && workspace.starts_with(&home) {
-            format!("~{}", &workspace[home.len()..])
+    pub fn home(&self) -> bool {
+        (self.blocks.is_empty() || self.guide.is_some())
+            && !self.running
+            && self.streaming.is_empty()
+            && self.approvals.is_empty()
+            && self.improve.is_none()
+            && self.swarms.iter().all(|job| job.finished.is_some())
+    }
+
+    pub fn theme_preview(&self) -> Option<Theme> {
+        let picker = self
+            .picker
+            .as_ref()
+            .filter(|p| p.kind == PickerKind::Themes)?;
+        let selected = picker
+            .visible()
+            .get(picker.selected)
+            .and_then(|item| Scene::parse(&item.value));
+        Some(selected.map(Scene::theme).unwrap_or(self.theme))
+    }
+
+    pub fn animate_home(&self) -> bool {
+        self.animations
+            && self.approvals.is_empty()
+            && self.theme_preview().map_or_else(
+                || {
+                    self.theme.illustrated()
+                        && self.picker.is_none()
+                        && self.editor.is_empty()
+                        && self.home()
+                },
+                Theme::illustrated,
+            )
+    }
+
+    pub fn scene_time(&mut self, now: u128) -> u128 {
+        if self.animate_home() {
+            if let Some(previous) = self.scene_tick.replace(now) {
+                self.scene_time += now.saturating_sub(previous);
+            }
         } else {
-            workspace
-        };
-        Block::Welcome {
-            lines: vec![
-                ("model".into(), self.spec.model.clone()),
-                (
-                    "endpoint".into(),
-                    format!("{} · {}", self.spec.endpoint, self.spec.base_url),
-                ),
-                ("workspace".into(), workspace),
-                ("harness".into(), self.harness_name.clone()),
-                ("approvals".into(), self.mode().label().into()),
-            ],
+            self.scene_tick = None;
+        }
+        self.scene_time
+    }
+
+    pub fn toggle_guide(&mut self) {
+        if self.guide.is_some() {
+            self.guide = None;
+        } else if !self.running
+            && self.improve.is_none()
+            && self.swarms.iter().all(|job| job.finished.is_some())
+            && self.editor.is_empty()
+        {
+            self.guide = Some(0);
+            self.selection = None;
+        } else {
+            self.flash("Quick start is available when idle with an empty prompt");
         }
     }
 
@@ -690,11 +767,19 @@ impl App {
     }
 
     pub fn push(&mut self, block: Block) {
+        if let Some(find) = &mut self.find {
+            find.invalidate();
+        }
+        self.home_focus = None;
+        self.guide = None;
         self.blocks.push(block);
         self.cache.push(None);
     }
 
     fn invalidate(&mut self, index: usize) {
+        if let Some(find) = &mut self.find {
+            find.invalidate();
+        }
         if let Some(slot) = self.cache.get_mut(index) {
             *slot = None;
         }
@@ -718,6 +803,13 @@ impl App {
         height: usize,
         spinner: &'static str,
     ) -> (Vec<Line<'static>>, usize) {
+        if let Some(mut find) = self.find.take() {
+            if self.cache_key != (width, self.expanded, self.tool_display) {
+                find.invalidate();
+            }
+            find.update(self, width);
+            self.find = Some(find);
+        }
         let (lines, total, start) = self.transcript_rows(width, spinner, Rows::Tail(height));
         self.view_start = start;
         (lines, total)
@@ -791,6 +883,13 @@ impl App {
         let (start, end) = match rows {
             Rows::Tail(height) => {
                 let max_scroll = total.saturating_sub(height);
+                if let Some(hit) = self.find.as_ref().and_then(|find| find.selected()) {
+                    self.scroll = max_scroll.saturating_sub(hit.saturating_sub(height / 2));
+                } else if self.scroll > 0 && max_scroll != self.scroll_range {
+                    let top = self.scroll_range.saturating_sub(self.scroll);
+                    self.scroll = max_scroll.saturating_sub(top);
+                }
+                self.scroll_range = max_scroll;
                 self.scroll = self.scroll.min(max_scroll);
                 let end = total - self.scroll;
                 (end.saturating_sub(height), end)
@@ -958,18 +1057,15 @@ impl App {
                         ));
                     }
                 },
-                Misc::Window(model, window) => {
+                Misc::Window(revision, window) => {
                     // Trust the server over a generic profile's guess.
-                    if model == self.spec.model
+                    if revision == self.provider_revision
                         && window > 0
                         && self.profile.context_window != window
                         && self.profile.id == "generic-autoregressive"
                     {
                         self.profile.context_window = window;
-                        let _ = self.handles.cmds.send(Cmd::Configure(
-                            Box::new(self.spec.clone()),
-                            Box::new(self.profile.clone()),
-                        ));
+                        let _ = self.handles.cmds.send(Cmd::Window(window));
                     }
                 }
                 Misc::Login(result) => self.finish_login(result),
@@ -987,7 +1083,10 @@ impl App {
                     ));
                     self.flash("output added · the agent sees it with your next message");
                 }
-                Misc::Models(result) => {
+                Misc::Models(revision, result) => {
+                    if revision != self.models_revision {
+                        continue;
+                    }
                     if let Some(picker) = self.picker.as_mut()
                         && picker.kind == PickerKind::Model
                     {
@@ -998,11 +1097,12 @@ impl App {
                                 let current =
                                     config::harness_key(&self.spec.endpoint, &self.spec.model);
                                 if let Some(picker) = self.picker.as_mut() {
-                                    picker.selected = items
+                                    picker.items = items;
+                                    picker.selected = picker
+                                        .visible()
                                         .iter()
                                         .position(|item| item.value == current)
                                         .unwrap_or(0);
-                                    picker.items = items;
                                     picker.current = Some(current);
                                 }
                             }
@@ -1013,11 +1113,12 @@ impl App {
                                 let key =
                                     config::harness_key(&self.spec.endpoint, &self.spec.model);
                                 if let Some(picker) = self.picker.as_mut() {
-                                    picker.selected = items
+                                    picker.items = items;
+                                    picker.selected = picker
+                                        .visible()
                                         .iter()
                                         .position(|item| item.value == key)
                                         .unwrap_or(0);
-                                    picker.items = items;
                                     picker.error = Some(error);
                                 }
                             }
@@ -1038,6 +1139,9 @@ impl App {
     fn on_out(&mut self, out: Out) {
         match out {
             Out::Delta(text) => {
+                if let Some(find) = &mut self.find {
+                    find.invalidate();
+                }
                 self.streamed_chars += text.chars().count();
                 self.stream_buf.push_str(&text);
                 if !self.smooth {
@@ -1073,13 +1177,7 @@ impl App {
                     self.queue.push_front((String::new(), task));
                 }
             }
-            Out::Harness(name) => {
-                self.harness_name = name;
-                if matches!(self.blocks.first(), Some(Block::Welcome { .. })) {
-                    self.blocks[0] = self.welcome();
-                    self.invalidate(0);
-                }
-            }
+            Out::Harness(name) => self.harness_name = name,
         }
     }
 
@@ -1460,6 +1558,15 @@ impl App {
     // ── input ────────────────────────────────────────────────────────
 
     pub fn on_paste(&mut self, text: &str) {
+        if !self.approvals.is_empty() {
+            return;
+        }
+        if let Some(find) = &mut self.find {
+            find.insert(text);
+            return;
+        }
+        self.guide = None;
+        self.home_focus = None;
         if self.picker.is_some() {
             if let Some(picker) = self.picker.as_mut() {
                 picker
@@ -1486,6 +1593,10 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+        if self.find.is_some() && self.approvals.is_empty() {
+            self.find_key(key);
+            return;
+        }
         if ctrl && key.code == KeyCode::Char('c') {
             self.ctrl_c();
             return;
@@ -1520,6 +1631,17 @@ impl App {
 
         // An approval prompt owns the keyboard until answered.
         if !self.approvals.is_empty() {
+            match key.code {
+                KeyCode::Up | KeyCode::PageUp => {
+                    self.approval_scroll = self.approval_scroll.saturating_sub(3);
+                    return;
+                }
+                KeyCode::Down | KeyCode::PageDown => {
+                    self.approval_scroll = self.approval_scroll.saturating_add(3);
+                    return;
+                }
+                _ => {}
+            }
             let decision = match key.code {
                 KeyCode::Char('y') | KeyCode::Char('1') | KeyCode::Enter => Some(Decision::Once),
                 KeyCode::Char('a') | KeyCode::Char('2') => Some(Decision::Always),
@@ -1529,6 +1651,7 @@ impl App {
             if let Some(decision) = decision
                 && let Some((call, reply, _)) = self.approvals.pop_front()
             {
+                self.approval_scroll = 0;
                 let _ = reply.send(decision);
                 if decision == Decision::Deny {
                     self.flash(format!("denied {}", call.name));
@@ -1545,6 +1668,45 @@ impl App {
             return;
         }
 
+        if ctrl && key.code == KeyCode::Char('f') {
+            self.open_find("");
+            return;
+        }
+        if key.code == KeyCode::F(1) {
+            self.home_focus = None;
+            self.toggle_guide();
+            return;
+        }
+        if let Some(index) = self.guide {
+            use super::home::STEPS;
+            match key.code {
+                KeyCode::Tab | KeyCode::Right => {
+                    self.guide = Some((index + 1) % STEPS.len());
+                    return;
+                }
+                KeyCode::BackTab | KeyCode::Left => {
+                    self.guide = Some((index + STEPS.len() - 1) % STEPS.len());
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.guide = None;
+                    return;
+                }
+                KeyCode::Enter if !shift && !alt && self.editor.is_empty() => {
+                    self.editor.set(super::home::example(
+                        index,
+                        self.spec.protocol == Protocol::Demo,
+                    ));
+                    self.guide = None;
+                    return;
+                }
+                _ => self.guide = None,
+            }
+        }
+
+        if self.home() && self.completion.is_none() && super::home::navigate(self, key.code) {
+            return;
+        }
         if let Some(completion) = self.completion.as_mut()
             && !completion.items.is_empty()
         {
@@ -1602,8 +1764,12 @@ impl App {
             }
             KeyCode::Up if shift => self.on_scroll(true, 3),
             KeyCode::Down if shift => self.on_scroll(false, 3),
-            KeyCode::PageUp => self.on_scroll(true, 15),
-            KeyCode::PageDown => self.on_scroll(false, 15),
+            KeyCode::PageUp | KeyCode::PageDown => self.on_scroll(
+                key.code == KeyCode::PageUp,
+                self.view_rect.height.saturating_sub(2).max(1) as usize,
+            ),
+            KeyCode::Home if ctrl => self.scroll = usize::MAX,
+            KeyCode::End if ctrl => self.scroll = 0,
             KeyCode::Up => {
                 if self.editor.on_first_line() {
                     self.editor.history_prev();
@@ -1685,7 +1851,9 @@ impl App {
         if trimmed.is_empty() {
             return;
         }
-        self.editor.remember(trimmed);
+        if !self.editor.entering_key() {
+            self.editor.remember(trimmed);
+        }
         self.editor.clear();
         self.completion = None;
         self.scroll = 0;
@@ -1767,13 +1935,84 @@ impl App {
         let rect = self.view_rect;
         let y = row.clamp(rect.y, rect.bottom().saturating_sub(1)) - rect.y;
         let x = column.clamp(rect.x, rect.right().saturating_sub(1)) - rect.x;
-        let content_row = (y as usize).saturating_sub(self.view_pad) + self.view_start;
+        let content_row = y as usize + self.view_start;
         (content_row, x as usize)
     }
 
     pub fn on_mouse(&mut self, event: crossterm::event::MouseEvent) {
         use crossterm::event::{MouseButton, MouseEventKind};
+        if !self.approvals.is_empty() {
+            match event.kind {
+                MouseEventKind::ScrollUp => {
+                    self.approval_scroll = self.approval_scroll.saturating_sub(3)
+                }
+                MouseEventKind::ScrollDown => {
+                    self.approval_scroll = self.approval_scroll.saturating_add(3)
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.find.is_some() {
+            match event.kind {
+                MouseEventKind::ScrollUp => self.find_key(KeyCode::Up.into()),
+                MouseEventKind::ScrollDown => self.find_key(KeyCode::Down.into()),
+                _ => {}
+            }
+            return;
+        }
+        if self.home()
+            && self.picker.is_none()
+            && self.completion.is_none()
+            && event.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some(index) = self
+                .home_rows
+                .iter()
+                .position(|item| item.area.contains((event.column, event.row).into()))
+        {
+            super::home::activate(self, index);
+            return;
+        }
+        if self.picker.is_some() || self.completion.is_some() {
+            match event.kind {
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    let up = event.kind == MouseEventKind::ScrollUp;
+                    let (index, len) = if let Some(picker) = self.picker.as_mut() {
+                        let len = picker.visible().len();
+                        (&mut picker.selected, len)
+                    } else if let Some(completion) = self.completion.as_mut() {
+                        (&mut completion.selected, completion.items.len())
+                    } else {
+                        return;
+                    };
+                    *index = if up {
+                        index.saturating_sub(1)
+                    } else {
+                        (*index + 1).min(len.saturating_sub(1))
+                    };
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some((_, i)) = self
+                        .menu_rows
+                        .iter()
+                        .find(|(rect, _)| rect.contains((event.column, event.row).into()))
+                    {
+                        if let Some(picker) = self.picker.as_mut() {
+                            picker.selected = *i;
+                        } else if let Some(completion) = self.completion.as_mut() {
+                            completion.selected = *i;
+                            self.accept_completion(false);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         let rect = self.view_rect;
+        if rect.is_empty() {
+            return;
+        }
         let inside = event.row >= rect.y
             && event.row < rect.bottom()
             && event.column >= rect.x
@@ -1852,6 +2091,10 @@ impl App {
     // ── completion ───────────────────────────────────────────────────
 
     fn refresh_completion(&mut self) {
+        if self.editor.entering_key() {
+            self.completion = None;
+            return;
+        }
         let (start, token) = self.editor.current_token();
         if self.dismissed_token.as_deref() == Some(token.as_str()) {
             return;
@@ -1924,6 +2167,16 @@ impl App {
             .map_or((line, ""), |(n, a)| (n, a.trim()));
         match name {
             "help" | "?" => self.push(Block::Output(help_text())),
+            "license" => self.push(Block::Output(format!(
+                "## Research Harness\n\n{}\n\n{}\n\n{}",
+                include_str!("../../../../NOTICE"),
+                include_str!("../../../../LICENSE"),
+                include_str!("../../../../THIRD_PARTY_NOTICES.md")
+            ))),
+            "find" => self.open_find(arg),
+            "welcome" => self.toggle_guide(),
+            "theme" if arg.is_empty() => self.open_themes(),
+            "theme" => self.switch_theme(arg),
             "exit" | "quit" | "q" => self.quit = true,
             "swarm" | "team" => match arg {
                 "" | "status" => self.swarm_status(),
@@ -2256,17 +2509,18 @@ impl App {
         self.usage = Usage::default();
         self.context = None;
         self.scroll = 0;
-        self.push(self.welcome());
+        self.selection = None;
+        self.shell_context.clear();
+        self.goal = None;
     }
 
     fn reconfigure(&mut self, spec: EndpointSpec) {
         let profile = spec.profile(None).unwrap_or_else(|_| self.profile.clone());
+        self.provider_revision += 1;
+        self.models_revision += 1;
         self.spec = spec;
         self.profile = profile;
-        let _ = self.handles.cmds.send(Cmd::Configure(
-            Box::new(self.spec.clone()),
-            Box::new(self.profile.clone()),
-        ));
+        self.context = None;
         let mut saved = config::load();
         if saved.endpoint.as_deref() != Some(self.spec.endpoint.as_str()) {
             saved.base_url = None;
@@ -2280,8 +2534,19 @@ impl App {
             .map(|preset| preset.base_url.to_string());
         if preset_url.as_deref() != Some(self.spec.base_url.as_str()) {
             saved.base_url = Some(self.spec.base_url.clone());
+        } else {
+            saved.base_url = None;
         }
-        let _ = config::save(&saved);
+        if let Err(error) = config::save(&saved) {
+            self.notice(
+                Notice::Warn,
+                format!("Could not save provider settings. {error}"),
+            );
+        }
+        let _ = self.handles.cmds.send(Cmd::Configure(
+            Box::new(self.spec.clone()),
+            Box::new(self.profile.clone()),
+        ));
     }
 
     /// Switch to `endpoint/model` (or a bare model id on the current endpoint).
@@ -2350,8 +2615,6 @@ impl App {
         let mut spec = self.spec.clone();
         spec.api_key = Some(key.to_string());
         self.reconfigure(spec);
-        // Keep the key out of history and the transcript.
-        self.editor.forget_last();
         self.notice(
             Notice::Info,
             format!("key stored for {} (redacted)", self.spec.endpoint),
@@ -2392,7 +2655,7 @@ impl App {
             format!(
                 "harness for {}: {}",
                 self.spec.model,
-                choice.as_deref().unwrap_or("default (guided)")
+                choice.as_deref().unwrap_or("default")
             ),
         );
     }
@@ -3094,8 +3357,45 @@ impl App {
         self.flash(format!("tool calls: {}", mode.label()));
     }
 
+    fn open_themes(&mut self) {
+        let items = Scene::ALL
+            .into_iter()
+            .map(|scene| Item {
+                value: scene.name().into(),
+                label: scene.name().into(),
+                detail: scene.description().into(),
+                ..Default::default()
+            })
+            .collect();
+        self.picker = Some(Picker {
+            kind: PickerKind::Themes,
+            title: "Theme".into(),
+            items,
+            selected: Scene::ALL
+                .iter()
+                .position(|&s| s == self.theme.scene)
+                .unwrap_or(0),
+            current: Some(self.theme.name().into()),
+            loading: false,
+            error: None,
+            filter: String::new(),
+        });
+    }
+
+    fn switch_theme(&mut self, value: &str) {
+        let Some(scene) = Scene::parse(value) else {
+            self.flash("Unknown theme · /theme to browse");
+            return;
+        };
+        self.theme = scene.theme();
+        self.cache.fill(None);
+        self.save_ui();
+        self.flash(format!("Theme · {}", scene.name()));
+    }
+
     fn save_ui(&self) {
         let mut saved = config::load();
+        saved.ui.theme = Some(self.theme.name().into());
         saved.ui.tools = Some(self.tool_display.label().into());
         saved.ui.animations = Some(self.animations);
         saved.ui.smooth_streaming = Some(self.smooth);
@@ -3107,6 +3407,12 @@ impl App {
         let on = |flag: bool| if flag { "on" } else { "off" };
         let items = vec![
             Item {
+                label: format!("Theme: {}", self.theme.name()),
+                detail: "Browse colours and preview landscapes".into(),
+                value: "theme".into(),
+                ..Default::default()
+            },
+            Item {
                 label: format!("Tool calls: {}", self.tool_display.label()),
                 detail: "full cards · one line each · collapsed (ctrl+t)".into(),
                 value: "tools".into(),
@@ -3114,7 +3420,7 @@ impl App {
             },
             Item {
                 label: format!("Animations: {}", on(self.animations)),
-                detail: "spinners, shimmer, completion flash".into(),
+                detail: "Landscape, spinners and tool highlights".into(),
                 value: "animations".into(),
                 ..Default::default()
             },
@@ -3162,7 +3468,7 @@ impl App {
         ];
         self.picker = Some(Picker {
             kind: PickerKind::Settings,
-            title: "Settings · enter to change".into(),
+            title: "Settings".into(),
             items,
             filter: String::new(),
             selected: 0,
@@ -3238,6 +3544,8 @@ impl App {
     }
 
     fn open_model_picker(&mut self) {
+        self.models_revision += 1;
+        let revision = self.models_revision;
         self.picker = Some(Picker {
             kind: PickerKind::Model,
             title: format!("Models · {}", self.spec.endpoint),
@@ -3251,7 +3559,7 @@ impl App {
         let spec = self.spec.clone();
         let tx = self.misc_tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Misc::Models(list_models(&spec)));
+            let _ = tx.send(Misc::Models(revision, list_models(&spec)));
         });
     }
 
@@ -3364,6 +3672,12 @@ impl App {
                 }
             }
             KeyCode::Tab if picker.kind == PickerKind::Endpoint => self.open_model_picker(),
+            KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(8),
+            KeyCode::PageDown => {
+                picker.selected = (picker.selected + 8).min(count.saturating_sub(1))
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = count.saturating_sub(1),
             KeyCode::Up => {
                 picker.selected = picker
                     .selected
@@ -3394,9 +3708,13 @@ impl App {
                         (kind == PickerKind::Model && !picker.filter.trim().is_empty())
                             .then(|| picker.filter.trim().to_string())
                     });
-                self.picker = None;
+                if choice.is_some() {
+                    self.picker = None;
+                }
                 if let Some(value) = choice {
                     match kind {
+                        PickerKind::Themes => self.switch_theme(&value),
+                        PickerKind::Settings if value == "theme" => self.open_themes(),
                         PickerKind::Model => self.choose_model(&value),
                         PickerKind::Endpoint => self.set_endpoint(&value),
                         PickerKind::Resume => self.resume(Path::new(&value)),
@@ -3436,7 +3754,9 @@ impl App {
         self.checkpoints.clear();
         self.blocks.clear();
         self.cache.clear();
-        self.push(self.welcome());
+        self.selection = None;
+        self.shell_context.clear();
+        self.goal = None;
         self.replaying = true;
         for event in &session.events {
             self.apply_event(event);

@@ -1,32 +1,28 @@
-# Research Harness (`arh`)
+# Research Harness · arh
 
-A measurement-first research harness with a model-agnostic agent layer: one loop that can drive
-ordinary autoregressive models, diffusion language models, and very-long-context models such as
-SubQ Savant 1.4 (4M-token window).
+Run a coding agent in your terminal, review its tool calls, and measure how well different
+prompts, models and tools solve the same tasks. Use the desktop app to track experiment
+history, compare results with a baseline and inspect the evidence behind each decision.
 
-- `harness-core`: experiment engine, ledger, metrics, memory/RSI, plus the model-facing
-  foundation (capability profiles, cache-aware context planning, generation protocol, session
-  log, tools/sandbox, provider adapters, cost accounting, benchmarks).
-- `harness-cli` (`arh`): the command-line interface.
-- `harness-app` (`research-harness`): the native desktop UI.
-- `harness-tui`: flokr-style terminal dashboard components (agent sidebar with live status,
-  approval cards, braille graphs) used by `arh swarm` and `arh watch`.
-
-## Requirements
-
-Rust 1.88+ (`cargo`). Optional: `git` (campaign mutation tracking), `python3` (starter
-campaign evaluators), `curl` (HTTP transports and source ingestion), `pdftotext` (PDF ingestion).
+![The arh terminal with the Dusk + Dither landscape, prompt and project shortcuts](docs/images/arh.png)
 
 ## Quick start
 
+Install with Rust and Cargo (1.88 or later). Run the offline demo in any project.
+
 ```bash
-cargo install --path crates/harness-cli     # installs `arh`
-cd your-project
-arh                                         # that's it
+git clone https://github.com/soulcloude00/harness.git
+cd harness
+cargo install --locked --path crates/harness-cli
+arh --endpoint demo
 ```
 
-`arh` is the whole interface: an interactive coding agent in the terminal. Everything else
-lives inside it behind `/`. For scripts there is one headless form, `arh -p`.
+Press **F1** or type `/welcome`. Browse the guide with **←** and **→**. The first **Enter**
+puts an example in the editor. Review it and press **Enter** again to send. The scripted
+demo can list local files without a provider account or API key.
+
+For a live model, open `/endpoint`, choose a provider, then use `/model`.
+The CLI remembers your preferences. For scripts, use `arh -p`.
 
 ```bash
 arh                                   # open the UI in this directory
@@ -36,10 +32,36 @@ arh -p "make the tests pass"          # headless: run to completion, print, exit
 cat build.log | arh -p --no-tools "list the distinct errors"   # one bounded model call
 ```
 
+## Make the terminal yours
+
+Open `/theme` and move with **↑** and **↓** to preview. **Enter** saves your choice and
+**Esc** cancels. You can also switch directly with `/theme grove`.
+
+| Theme | Appearance |
+| --- | --- |
+| `dusk+dither` | Violet lake at sunset with ordered dithering and a pixel wordmark |
+| `dusk` | Smooth plum and apricot gradients |
+| `dither` | Four-tone moonlight in silver and charcoal |
+| `aurora` | Moving northern lights and a cold blue horizon |
+| `grove` | Evergreen hills and morning mist |
+| `sakura` | Light paper, pink petals and a snow-capped mountain |
+| `terminal` | Your terminal's own palette and background |
+
+![Interactive theme picker with live color swatches](docs/images/themes.png)
+
+Use a true-color terminal with Unicode block characters for the illustrated themes.
+The landscape pauses while you type. Turn off animations in `/settings` for a still scene.
+Wide windows also show quick actions and files. Press **Tab** to focus them and **Esc**
+to return to your draft.
+
 ## Inside the UI
 
 | Command | What it does |
 |---|---|
+| `/welcome` · `F1` | Open or close the guide |
+| `/theme [NAME]` | Preview or select a theme |
+| `/find [TEXT]` · `Ctrl+F` | Search the conversation, navigate matches and jump to a result with Tab |
+| `/license` | Read the license and project credits |
 | `/model` | pick a model (live list with context window, price, owner; `tab` → endpoints) |
 | `/endpoint NAME [URL]` | switch provider: `local`, `chatgpt`, `anthropic`, `openai`, `gemini`, `openrouter`, `ollama`, `opencode-free`, `subq`, `demo`, … |
 | `/key KEY` | store an API key for the current endpoint (per endpoint, file mode 0600, never shown) |
@@ -62,12 +84,14 @@ cat build.log | arh -p --no-tools "list the distinct errors"   # one bounded mod
 | `/copy` | copy the last reply · or drag across any text to select it, which copies on release |
 | `/cost`, `/diff`, `/tools`, `/approve`, `/view`, `/expand`, `/help` | the rest |
 
-Keys:
-- `esc` interrupts the agent mid-stream; anything you type while it works is queued.
+### Keyboard controls
+
+- `esc` interrupts the agent mid-stream. Send a message while it works to steer the next step.
 - `@` attaches a file (fuzzy completion).
 - `ctrl+t` cycles tool display: full / compact / hidden. `ctrl+o` expands tool output.
 - `shift+enter` adds a new line.
-- Approval cards: `y` once, `a` always (per tool, or per program for shell), `n` deny.
+- In an approval prompt, scroll through the request with **↑** and **↓**. Press `y` once,
+  `n` to deny, or `a` to remember the displayed scope for this session.
 
 **ChatGPT plan.** `/login` uses OpenAI's documented *Sign in with ChatGPT* flow for open-source, locally run apps: arh registers its own OAuth client (PKCE, a `127.0.0.1` callback), asks for permission to use your plan, and switches to the `chatgpt` endpoint (OpenAI Responses API). Tokens live in `chatgpt.json` (mode 0600), refresh automatically, and are unreadable from the sandbox like `keys.json`. arh never reads other apps' credentials, such as the Codex CLI's `auth.json`. Plus shares a 5-hour usage limit across every app on the plan; see chatgpt.com/settings/usage.
 
@@ -261,6 +285,13 @@ These are hidden from `--help` but stay available for automation:
 
 ## Research campaigns
 
+Open the native campaign workspace with `cargo run -p harness-app`. Choose the evaluation
+command, primary metric and direction. Run the baseline, then compare measured results and
+select an experiment to see its decision, output and artifacts. Use **⌘N** for a new
+campaign, **⌘Enter** to create or step, **⌘R** to toggle the loop and **⌘I** for details.
+
+![Campaign workspace showing a measured score curve, experiment history and inspector](docs/images/campaign.png)
+
 ```bash
 arh init /tmp/demo --mode benchmark      # create a campaign workspace
 arh doctor /tmp/demo                    # validate config and workspace
@@ -304,3 +335,17 @@ cargo fmt --all
   and the JSON line protocol a host (such as a chat assistant) uses to drive it.
 - `reports/Best LLM harness methods.md` - the research synthesis behind the design.
 - `AGENTS.md` - contributor notes for agents working in this repository.
+
+## License and attribution
+
+Research Harness is licensed under [Apache 2.0](LICENSE). Copyright 2026 HARESH-SC
+([soulcloude00](https://github.com/soulcloude00)) and Research Harness contributors.
+
+If you distribute the project or a derivative, include the license and keep the applicable
+credits in [NOTICE](NOTICE). Mark files you change. See section 4 of the license for the
+full redistribution terms. The UI code adapted from flokr and herdr-icon-agent-ui retains
+its [MIT notices](THIRD_PARTY_NOTICES.md).
+
+For a project page or credits screen, you can use this line.
+
+> Built with [Research Harness (arh)](https://github.com/soulcloude00/harness) by HARESH-SC and contributors.

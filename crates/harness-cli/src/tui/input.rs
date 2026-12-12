@@ -22,6 +22,16 @@ impl Editor {
         self.chars.is_empty()
     }
 
+    /// Recognise the command the same way as submit, before wrapping the display.
+    pub fn entering_key(&self) -> bool {
+        let mut chars = self.chars.iter().copied().skip_while(|c| c.is_whitespace());
+        chars.next() == Some('/')
+            && chars
+                .skip_while(|c| c.is_whitespace())
+                .take_while(|c| !c.is_whitespace())
+                .eq("key".chars())
+    }
+
     #[cfg(test)]
     pub fn cursor(&self) -> usize {
         self.cursor
@@ -181,11 +191,6 @@ impl Editor {
         self.cursor = next_start + column.min(next_end - next_start);
     }
 
-    /// Drop the most recent history entry (used for secrets such as `/key`).
-    pub fn forget_last(&mut self) {
-        self.history.pop();
-    }
-
     /// Record a submitted entry (deduplicating consecutive repeats).
     pub fn remember(&mut self, entry: &str) {
         if !entry.trim().is_empty() && self.history.last().map(String::as_str) != Some(entry) {
@@ -251,10 +256,10 @@ impl Editor {
         let mut used = 0usize;
         let mut cursor = (0, 0);
         for (index, ch) in self.chars.iter().enumerate() {
-            if index == self.cursor {
-                cursor = (lines.len() - 1, used);
-            }
             if *ch == '\n' {
+                if index == self.cursor {
+                    cursor = (lines.len() - 1, used);
+                }
                 lines.push(String::new());
                 used = 0;
                 continue;
@@ -263,6 +268,9 @@ impl Editor {
             if used + w > width {
                 lines.push(String::new());
                 used = 0;
+            }
+            if index == self.cursor {
+                cursor = (lines.len() - 1, used);
             }
             lines.last_mut().expect("at least one line").push(*ch);
             used += w;

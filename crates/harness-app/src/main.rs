@@ -24,36 +24,27 @@ fn poll(s: &mut AppState, t: f64, _: &mut Tx) -> bool {
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
     match &ev.key {
-        Key::Command('r') => {
-            if s.auto_loop {
-                s.auto_loop = false;
-            } else if s.selected_root.is_some() {
-                s.auto_loop = true;
-                worker::step_campaign(s);
-            }
-            true
+        Key::Command('r') if s.active() || s.auto_loop => worker::toggle_loop(s),
+        Key::Command('n') => s.toggle_composer(),
+        Key::Command('d') if s.active() => worker::doctor_campaign(s),
+        Key::Command('i') if s.active() => s.toggle_inspector(),
+        Key::Enter if ev.mods.cmd && s.active() => worker::step_campaign(s),
+        Key::Enter if ev.mods.cmd && s.composer_open && !s.browser_open => {
+            worker::create_campaign(s)
         }
-        Key::Command('n') => {
-            s.composer_open = !s.composer_open;
-            true
-        }
-        Key::Command('d') => {
-            worker::doctor_campaign(s);
-            true
-        }
-        Key::Enter if ev.mods.cmd => {
-            worker::step_campaign(s);
-            true
-        }
-        _ => false,
+        Key::Escape if s.browser_open => s.toggle_browser(),
+        Key::Escape if s.activity_open => s.activity_open = false,
+        Key::Escape if s.composer_open && s.ledger.is_some() => s.toggle_composer(),
+        _ => return false,
     }
+    true
 }
 
 /// Snapshot scene: a ledger with every status the UI distinguishes, plus a running job.
 fn sample_campaign(s: &mut AppState) {
     use harness_core::{CampaignLedger, ExperimentRecord, ExperimentStatus, default_config};
     use std::path::PathBuf;
-    let root = PathBuf::from("/tmp/arh-demo");
+    let root = PathBuf::from("~/research-campaigns/tokenizer-speedups");
     let config = default_config(
         harness_core::ResearchMode::Benchmark,
         root.clone(),
@@ -85,7 +76,7 @@ fn sample_campaign(s: &mut AppState) {
         (
             ExperimentStatus::WaitingForHuman,
             None,
-            "Agent prompt written; waiting for edits",
+            "Precompute common token boundaries",
         ),
         (
             ExperimentStatus::Running,
@@ -112,16 +103,28 @@ fn sample_campaign(s: &mut AppState) {
             artifact_dir: root.join(format!("artifacts/exp-{index}")),
             prompt_file: root.join("prompt.md"),
             log_file: root.join("run.log"),
-            decision_reason: format!("{} decision", status.label()),
+            decision_reason: match status {
+                ExperimentStatus::Keep if index == 0 => "Recorded the baseline.",
+                ExperimentStatus::Keep => "Improved the score without increasing peak memory.",
+                ExperimentStatus::Discard => "The score fell below the previous best.",
+                ExperimentStatus::Crash => "The process exited before reporting a score.",
+                ExperimentStatus::Running => {
+                    "Evaluating the new tokenizer against the same benchmark."
+                }
+                _ => "Waiting for edits to the proposed implementation.",
+            }
+            .into(),
             log_tail: String::new(),
             tags: Vec::new(),
         });
     }
-    s.campaigns = vec![root.clone()];
-    s.selected_root = Some(root);
-    s.ledger = Some(ledger);
-    s.select_latest_experiment();
-    s.composer_open = false;
+    s.campaigns = vec![
+        root.clone(),
+        PathBuf::from("~/research-campaigns/context-recall"),
+        PathBuf::from("~/research-campaigns/attention-budget"),
+    ];
+    s.show_ledger(root, ledger);
+    s.push_activity("Experiment 7 started. Running the benchmark.");
     s.auto_loop = true;
     s.busy_jobs = 1;
     s.spin_frame = 2;
@@ -130,12 +133,13 @@ fn sample_campaign(s: &mut AppState) {
 fn main() {
     #[cfg(target_os = "macos")]
     rune::prewarm_gpu();
+    let snapshot = cfg!(debug_assertions) && std::env::args_os().any(|a| a == "--snap");
     rune::run(AppSpec::<AppState> {
         scenes: &[("default", |_| {}), ("campaign", sample_campaign)],
-        setup: Some(setup),
+        setup: if snapshot { None } else { Some(setup) },
         poll: Some(poll),
         on_key: Some(on_key),
-        min_size: Some((1120.0, 700.0)),
+        min_size: Some((820.0, 560.0)),
         ..AppSpec::new(
             "Autoresearch Harness",
             (1440.0, 900.0),
@@ -150,25 +154,54 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
 
+    fn click(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 60.);
+    }
+
     #[test]
-    fn shell_renders_and_exposes_primary_controls() {
+    fn setup_has_only_actions_that_apply_and_validates_inline() {
         let mut rt = Runtime::new(
             AppState::default(),
             view::view,
-            (1440.0, 900.0),
-            Env::new(true, 1.0),
+            (1120., 720.),
+            Env::new(true, 1.),
         );
-        rt.frame(0.0);
-        assert!(rt.find("start-loop").is_some());
+        rt.state.workspace_input = rune::TextEdit::new("");
+        rt.frame(0.);
         assert!(rt.find("composer").is_some());
-        assert!(rt.find("sidebar").is_some());
-        assert!(rt.find("inspector").is_some());
+        assert!(rt.find("start-loop").is_none());
+        assert!(rt.find("inspector").is_none());
+        click(&mut rt, "create-campaign");
+        assert!(rt.state.form_error.is_some());
+        assert!(!rt.state.busy());
+    }
 
-        let (x, y) = rt.find("toggle-composer").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        assert!(!rt.state.composer_open);
-        assert!(rt.find("composer").is_none());
+    #[test]
+    fn compact_and_wide_windows_keep_navigation_and_detail_accessible() {
+        for width in [820., 1120., 1440.] {
+            let mut s = AppState::default();
+            sample_campaign(&mut s);
+            let mut rt = Runtime::new(s, view::view, (width, 900.), Env::new(width > 900., 1.));
+            rt.frame(0.);
+            assert_eq!(rt.find("sidebar").is_some(), width >= 1240.);
+            assert_eq!(rt.find("campaign-picker").is_some(), width < 1240.);
+            click(&mut rt, "start-loop");
+            assert!(!rt.state.auto_loop);
+            click(&mut rt, "toggle-inspector");
+            assert!(!rt.state.inspector_open);
+            click(&mut rt, "experiment/exp-4");
+            assert!(rt.state.inspector_open);
+            assert_eq!(rt.state.selected_experiment.as_deref(), Some("exp-4"));
+            // Simulate a completion through Rune so it rebuilds disabled controls.
+            rt.update(|s, _| s.busy_jobs = 0);
+            rt.frame(0.1);
+            click(&mut rt, "toggle-composer");
+            assert!(rt.state.composer_open);
+            click(&mut rt, "toggle-composer");
+            assert!(rt.state.active());
+        }
     }
 }

@@ -25,6 +25,8 @@ pub enum Decision {
 pub enum Cmd {
     Prompt(String),
     Configure(Box<EndpointSpec>, Box<ModelProfile>),
+    /// A metadata-only update from the background window probe.
+    Window(usize),
     /// Replace the session (new chat or resume).
     Reset(Box<SessionLog>, PathBuf),
     /// Switch harness: `Some(preset or file)`, or `None` for this model's saved default.
@@ -187,19 +189,41 @@ impl harness_core::ToolExecutor for SwarmTool {
     }
 }
 
-/// The key "always allow" remembers: the tool, or the program for shell commands.
+/// An approval for one executable must not automatically apply to a different
+/// program in a pipeline, a compound command, or a job-control request.
 pub fn always_key(call: &ToolCall) -> String {
-    if call.name == "shell" {
-        let program = call
-            .arguments
-            .get("command")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|command| command.split_whitespace().next())
-            .unwrap_or_default();
-        format!("shell:{program}")
-    } else {
-        call.name.clone()
+    if !matches!(call.name.as_str(), "shell" | "bash") {
+        return call.name.clone();
     }
+    if let Some(command) = call
+        .arguments
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        && call.arguments.get("job").is_none()
+        && !command.contains([
+            '|', '&', ';', '\n', '\r', '<', '>', '`', '$', '(', ')', '\\',
+        ])
+        && let Some(program) = command.split_whitespace().next()
+        && program
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./+".contains(c))
+    {
+        return format!("{}:{program}", call.name);
+    }
+    format!("exact:{}:{}", call.name, call.arguments)
+}
+
+pub fn approval_scope(call: &ToolCall) -> String {
+    let key = always_key(call);
+    if key.starts_with("exact:") {
+        return "this exact request".into();
+    }
+    if matches!(call.name.as_str(), "shell" | "bash")
+        && let Some((_, program)) = key.split_once(':')
+    {
+        return format!("{program} commands");
+    }
+    call.name.clone()
 }
 
 struct UiApprover {
@@ -331,20 +355,24 @@ fn serve(
     let mut session = session;
     // Opened on the first prompt; `Err` (no git, huge workspace) turns `/revert` off quietly.
     let mut checkpoints: Option<Result<crate::checkpoint::Checkpoints, String>> = None;
+    let mut configuration_error = None;
     while let Ok(cmd) = cmds.recv() {
+        // A provider change affects the harness preset, tool permissions, sub-call
+        // environment and generation settings. Refresh them together before the next turn.
         match cmd {
-            Cmd::Configure(new_spec, new_profile) => {
-                spec = *new_spec;
-                profile = *new_profile;
-                client = spec.client_with_cancel(Some(cancel.clone()));
-            }
-            Cmd::Harness(choice) => {
-                // Rebuild tools, prompt, and loop settings for a different harness. The
-                // conversation is kept; only how the next turns run changes.
+            Cmd::Window(tokens) => profile.context_window = tokens,
+            Cmd::Configure(..) | Cmd::Harness(_) => {
                 let mut next = agent.clone();
-                next.harness = choice;
+                if let Cmd::Configure(new_spec, new_profile) = cmd {
+                    spec = *new_spec;
+                    profile = *new_profile;
+                    client = spec.client_with_cancel(Some(cancel.clone()));
+                } else if let Cmd::Harness(choice) = cmd {
+                    next.harness = choice;
+                }
                 match next.prepare(&root, &spec) {
                     Ok(prepared) => {
+                        configuration_error = None;
                         agent = next;
                         tools = prepared.tools;
                         executor = with_swarm_tool(&mut tools, prepared.executor, tx.clone());
@@ -357,8 +385,17 @@ fn serve(
                         let _ = tx.send(Out::Harness(prepared.harness.name));
                     }
                     Err(error) => {
-                        let _ = tx.send(Out::Fatal(format!("switch harness: {error}")));
+                        let message =
+                            format!("Could not prepare the harness for {}. {error}", spec.model);
+                        configuration_error = Some(message.clone());
+                        let _ = tx.send(Out::Fatal(message));
                     }
+                }
+            }
+            Cmd::Context | Cmd::Prompt(_) | Cmd::Aside(_) if configuration_error.is_some() => {
+                // Never send a turn with the previous provider's tools or credentials.
+                if let Some(error) = &configuration_error {
+                    let _ = tx.send(Out::Fatal(error.clone()));
                 }
             }
             Cmd::Context => {
@@ -539,6 +576,17 @@ mod tests {
                 serde_json::json!({"command": "cargo test -p x"})
             )),
             "shell:cargo"
+        );
+        let bash = |command: &str| call("bash", serde_json::json!({"command":command}));
+        assert_eq!(always_key(&bash("cargo test")), "bash:cargo");
+        assert_ne!(always_key(&bash("cargo test")), always_key(&bash("make")));
+        assert_ne!(
+            always_key(&bash("cargo test")),
+            always_key(&bash("cargo test && make"))
+        );
+        assert_eq!(
+            approval_scope(&bash("cargo test | head")),
+            "this exact request"
         );
         assert_eq!(
             always_key(&call("edit_file", serde_json::json!({"path": "a"}))),
