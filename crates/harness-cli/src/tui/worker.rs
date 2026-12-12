@@ -58,7 +58,8 @@ pub enum Out {
     Swarm(String),
     /// The workspace was checkpointed before a prompt: the commit, and how many session
     /// events there were before it (for `/revert`).
-    Checkpoint(String, usize),
+    Checkpoint(String, usize, crate::checkpoint::Checkpoints),
+    CheckpointUnavailable(String),
     /// Text to show as a reply block (reports, side answers).
     Note(String),
     /// Messages sent mid-run that arrived too late for it; they run next.
@@ -470,11 +471,15 @@ fn serve(
                         &crate::config::data_dir().join("checkpoints"),
                     )
                 });
-                if let Ok(store) = store
-                    && let Ok(commit) = store.snapshot(&crate::agent_cli::clip(&task, 72))
-                {
-                    let _ = tx.send(Out::Checkpoint(commit, session.events.len()));
-                }
+                let snapshot = store.as_ref().map_err(Clone::clone).and_then(|store| {
+                    store
+                        .snapshot(&crate::agent_cli::clip(&task, 72))
+                        .map(|commit| (commit, store.clone()))
+                });
+                let _ = tx.send(match snapshot {
+                    Ok((commit, store)) => Out::Checkpoint(commit, session.events.len(), store),
+                    Err(error) => Out::CheckpointUnavailable(error),
+                });
                 let run = {
                     let delta_tx = tx.clone();
                     let mut sink = move |event: &StreamEvent| match event {

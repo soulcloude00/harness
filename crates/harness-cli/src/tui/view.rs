@@ -44,6 +44,39 @@ pub fn line_with_end(
     Line::from(start)
 }
 
+/// The transcript, welcome page, picker anchor and editor share these column edges.
+/// Keep at least 84 columns for the composer when opening either side.
+#[derive(Clone, Copy)]
+pub(super) struct Columns {
+    pub main: Rect,
+    pub left: Option<Rect>,
+    pub right: Option<Rect>,
+}
+
+impl Columns {
+    pub fn new(area: Rect, enabled: bool) -> Self {
+        let mut main = area;
+        let mut left = None;
+        let mut right = None;
+        if enabled && area.width >= 116 && area.height >= 20 {
+            let both = area.width >= 146 && area.height >= 24;
+            let width = if both {
+                ((u32::from(area.width) * 18 / 100) as u16).clamp(26, 54)
+            } else {
+                (area.width / 4).clamp(28, 40).min(area.width - 88)
+            };
+            right = Some(Rect::new(area.right() - width, area.y, width, area.height));
+            main.width -= width + 4;
+            if both {
+                left = Some(Rect::new(area.x, area.y, width, area.height));
+                main.x += width + 4;
+                main.width -= width + 4;
+            }
+        }
+        Self { main, left, right }
+    }
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App, now_ms: u128) {
     let screen = frame.area();
     let preview = app.theme_preview().filter(|_| app.approvals.is_empty());
@@ -52,6 +85,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, now_ms: u128) {
     app.menu_rows.clear();
     app.home_rows.clear();
     app.view_rect = Rect::default();
+    app.side_rows.clear();
     frame
         .buffer_mut()
         .set_style(screen, Style::default().fg(t.text).bg(t.canvas));
@@ -66,10 +100,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, now_ms: u128) {
     };
     let width = screen.width - margin * 2;
     let home = app.home();
-    // Keep a small proportional gutter on wide panes. A fixed 96-column
-    // home used to leave half of a large terminal unused.
-    let content = width - width.saturating_sub(92) / 8;
-    let area = centered(screen, content, screen.height);
+    let area = centered(screen, width, screen.height);
     let spinner = if app.animations {
         glyphs::spin_frame(now_ms)
     } else {
@@ -78,14 +109,23 @@ pub fn draw(frame: &mut Frame, app: &mut App, now_ms: u128) {
 
     // The same thing owns the display and the keyboard. An approval that interrupts
     // a picker must be visible before a key can answer it.
+    if app.approvals.is_empty()
+        && let Some(review) = &mut app.review
+    {
+        review.draw(frame, area, t);
+        return;
+    }
     if let Some(theme) = preview {
         menu::themes(frame, app, area, theme, scene_ms);
         return;
     }
+    let columns = Columns::new(area, app.sidebar);
     let input = if home {
-        home::draw(frame, app, area, scene_ms)
+        home::draw(frame, app, area, columns, scene_ms)
     } else {
-        chat(frame, app, area, spinner, now_ms)
+        let input = chat(frame, app, columns.main, spinner, now_ms);
+        super::sidebar::draw(frame, app, columns);
+        input
     };
     if app.approvals.is_empty() && app.picker.is_some() {
         menu::picker(frame, app, screen, spinner);

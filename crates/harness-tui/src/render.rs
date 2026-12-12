@@ -56,6 +56,30 @@ pub fn render(frame: &mut Frame, state: &DashboardState, now_ms: u128) {
 // ── agents view ──────────────────────────────────────────────────────
 
 fn render_agents(frame: &mut Frame, area: Rect, s: &DashboardState, p: &Palette, now: u128) {
+    // Never leave the decision keys active with only an agent list on screen.
+    // On a split pane the request takes precedence over charts and log history.
+    if (area.width < 56 || area.height < 16)
+        && let Some(agent) = s.selected_agent()
+        && let Some(pending) = &agent.pending
+    {
+        let card_h = (area.height - 1).min(11);
+        let [top, request] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(card_h)]).areas(area);
+        if top.height >= 5 {
+            render_sidebar(frame, top, s, p, now);
+        } else {
+            let caption = format!("{}  ·  {}", agent.name, agent.task);
+            frame.render_widget(
+                Line::styled(
+                    fit(&caption, top.width as usize),
+                    Style::default().fg(p.text),
+                ),
+                top,
+            );
+        }
+        render_approval(frame, request, pending, p, now);
+        return;
+    }
     let header_h = if area.height >= 18 { 4 } else { 3 };
     let [header, main] =
         Layout::vertical([Constraint::Length(header_h), Constraint::Min(0)]).areas(area);
@@ -370,11 +394,12 @@ fn render_detail(frame: &mut Frame, area: Rect, s: &DashboardState, p: &Palette,
     }
     let head_h = (head.len() as u16).min(inner.height);
     let rule_h = u16::from(inner.height > head_h);
-    let card_h = if agent.pending.is_some() && inner.height >= head_h + rule_h + 6 {
-        5
-    } else {
-        0
-    };
+    let card_h = agent.pending.as_ref().map_or(0, |request| {
+        let detail = wrap(&request.summary, width.saturating_sub(2))
+            .len()
+            .clamp(1, 7) as u16;
+        (4 + detail).min(inner.height.saturating_sub(head_h + rule_h))
+    });
     let [head_area, rule_area, log_area, card_area] = Layout::vertical([
         Constraint::Length(head_h),
         Constraint::Length(rule_h),
@@ -510,33 +535,21 @@ fn render_approval(
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
     let width = inner.width as usize;
-    let summary = wrap(&pending.summary, width.saturating_sub(2).max(1));
-    let mut lines = vec![Line::from(vec![
-        Span::styled(
-            fit(&pending.tool, width),
-            Style::default().fg(p.tool).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            summary
-                .first()
-                .map(|s| {
-                    fit(
-                        &format!("  {s}"),
-                        width.saturating_sub(pending.tool.width()),
-                    )
-                })
-                .unwrap_or_default(),
-            Style::default().fg(p.text),
-        ),
-    ])];
-    if summary.len() > 1 {
-        lines.push(Line::from(Span::styled(
-            fit(&summary[1..].join(" "), width),
-            Style::default().fg(p.text),
-        )));
-    } else {
-        lines.push(Line::default());
+    let room = inner.height.saturating_sub(1) as usize;
+    let mut lines = vec![Line::styled(
+        fit(&pending.tool, width),
+        Style::default().fg(p.tool).add_modifier(Modifier::BOLD),
+    )];
+    let summary = wrap(&pending.summary, width.max(1));
+    for (n, part) in summary.iter().take(room.saturating_sub(1)).enumerate() {
+        let value = if n + 2 == room && summary.len() > n + 1 {
+            format!("{}…", fit(part, width.saturating_sub(1)))
+        } else {
+            part.clone()
+        };
+        lines.push(Line::styled(value, Style::default().fg(p.text)));
     }
+    lines.resize_with(room, Line::default);
     lines.push(Line::from(vec![
         Span::styled(
             "y",
@@ -1257,6 +1270,38 @@ mod tests {
         // At t=0 the beam's head is on the top-left corner and its heavy tail runs up the
         // left wall just behind it.
         assert!(out.contains('┃'));
+    }
+
+    #[test]
+    fn approval_details_and_decisions_fit_in_a_split_terminal() {
+        let mut state = sample();
+        state.selected = 1;
+        for (w, h) in [(24, 8), (48, 18), (56, 9), (96, 14), (120, 17)] {
+            let out = draw(&state, w, h, 0);
+            for text in [
+                "approval needed",
+                "shell",
+                "rm -rf target",
+                "y approve · n deny",
+            ] {
+                assert!(out.contains(text), "{w}×{h} missing {text}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_approvals_use_spare_rows_before_the_log() {
+        let mut state = sample();
+        state.selected = 1;
+        state.agents[1].pending.as_mut().unwrap().summary =
+            "first line\nsecond line\nlast line".into();
+        for (width, height) in [(44, 16), (80, 24), (180, 60)] {
+            let out = draw(&state, width, height, 0);
+            assert!(
+                out.contains("last line") && out.contains("y approve · n deny"),
+                "{out}"
+            );
+        }
     }
 
     #[test]

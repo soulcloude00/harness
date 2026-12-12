@@ -112,6 +112,9 @@ pub struct UiConfig {
     /// Capture the mouse for wheel scrolling and in-app selection (false: the terminal's own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse: Option<bool>,
+    /// Show context and navigation in wide terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panels: Option<bool>,
 }
 
 impl UiConfig {

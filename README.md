@@ -54,6 +54,44 @@ The landscape pauses while you type. Turn off animations in `/settings` for a st
 Wide windows also show quick actions and files. Press **Tab** to focus them and **Esc**
 to return to your draft.
 
+## Fullscreen workspace
+
+The prompt stays at the bottom as you go from the welcome screen into a conversation.
+It expands upward when you add lines. **Ctrl+B** hides or shows the side panels for this
+session. Change **Side panels** in `/settings` to remember your preference.
+
+| Terminal size | Layout |
+| --- | --- |
+| At least 150 columns and 24 rows | Prompt history and file shortcuts on the left, chat in the middle, session and changes on the right |
+| At least 120 columns and 20 rows, below the larger layout | Chat with one panel on the right |
+| Smaller panes | One column with the same commands and shortcuts |
+
+Jump between prompts with **Alt+↑** and **Alt+↓**, or click a prompt in the left panel.
+Use **Ctrl+F** to find a line. Clicking a project file adds an `@path` to your draft.
+The right panel shows context usage, the current plan when available, recent commands
+and a file summary when a checkpointed turn finishes.
+
+![Example conversation with navigation, tool output and a file summary](docs/images/arh-chat.png)
+
+### Review changes
+
+Press **Ctrl+R** or click a changed file to compare the workspace with the checkpoint
+from before the last prompt. `/review 3` compares against the start of the last three
+prompts. This includes your own edits made since the checkpoint. Inspect the comparison
+before using `/revert`, which also restores those files. For the project's Git status and
+diff summary use `/diff`.
+
+- **←** and **→** switch files. **↑** and **↓** scroll. **[** and **]** jump between hunks.
+- Wide panels show edits side by side. **S** switches to a unified diff and back.
+- **R** refreshes from disk. **Esc** returns to the draft.
+- A review uses a temporary index inside the private checkpoint store. The project staging area
+  stays intact. Previews are limited to 2 MiB overall and 12,000 rendered rows per file.
+
+![Checkpoint comparison with old and new lines and the next file below](docs/images/arh-review.png)
+
+The screenshots show the terminal renderer with sample projects and conversations.
+The offline demo runs a scripted survey.
+
 ## Inside the UI
 
 | Command | What it does |
@@ -61,6 +99,8 @@ to return to your draft.
 | `/welcome` · `F1` | Open or close the guide |
 | `/theme [NAME]` | Preview or select a theme |
 | `/find [TEXT]` · `Ctrl+F` | Search the conversation, navigate matches and jump to a result with Tab |
+| `/sidebar` · `Ctrl+B` | Toggle the side panels for this session |
+| `/review [N]` · `Ctrl+R` | Review changes since the last N prompts |
 | `/license` | Read the license and project credits |
 | `/model` | pick a model (live list with context window, price, owner; `tab` → endpoints) |
 | `/endpoint NAME [URL]` | switch provider: `local`, `chatgpt`, `anthropic`, `openai`, `gemini`, `openrouter`, `ollama`, `opencode-free`, `subq`, `demo`, … |
@@ -70,7 +110,7 @@ to return to your draft.
 | `/improve [N]` | let the harness improve itself (below); `status` · `show ID` · `history` · `stop` |
 | `/memory` | what this project remembers; `search QUERY` · `forget SESSION` · `clear` |
 | `/swarm GOAL` | hand a multi-file build to a background team (below); `/swarm` status · `stop` · `report` · `demo` |
-| `/settings` | tool display, animations, smooth streaming, mouse, approvals |
+| `/settings` | Theme, side panels, tool display, animations, smooth streaming, mouse and approvals |
 | `/resume`, `/clear` | saved sessions (per project) / new session |
 | `/revert` | undo the last prompt: its file changes and its turn (the prompt goes back in the input) |
 | `/fork` | continue in a copy of the conversation; the original stays in `/resume` |

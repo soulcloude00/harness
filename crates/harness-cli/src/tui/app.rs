@@ -87,6 +87,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/tools", "Tools the agent can call"),
     ("/diff", "Workspace changes (git)"),
     (
+        "/review",
+        "Inspect the changes since the last N prompts (ctrl+r)",
+    ),
+    ("/sidebar", "Show or hide the side panels (ctrl+b)"),
+    (
         "/memory",
         "Project memory: what's archived · search <query> · forget <session> · clear",
     ),
@@ -290,7 +295,7 @@ pub enum Misc {
         /// Ok(true): accepted. Ok(false): could not check (server unreachable). Err: rejected.
         result: Result<bool, String>,
     },
-    Files(Vec<String>),
+    Files(u64, Vec<String>, Option<String>),
     /// The serving window the endpoint advertises for a model.
     Window(u64, usize),
     /// A `!command` the user ran finished: the command and its output (with exit status).
@@ -327,6 +332,17 @@ pub struct App {
     pub theme: Theme,
     pub guide: Option<usize>,
     pub find: Option<super::find::Find>,
+    pub review: Option<super::review::Review>,
+    pub change_summary: Option<super::review::Summary>,
+    pub checkpoint_store: Option<crate::checkpoint::Checkpoints>,
+    pub sidebar: bool,
+    pub side_rows: Vec<(ratatui::layout::Rect, super::sidebar::Action)>,
+    /// Resolve prompt jumps against the current wrapping on the next frame.
+    pub jump_to: Option<usize>,
+    pub active_prompt: Option<usize>,
+    /// Top block, row within it and scroll position before reflow.
+    anchor: Option<(usize, usize, usize)>,
+    pub checkpoint_error: Option<String>,
     pub approval_scroll: usize,
     /// Click targets for rows in the visible menu. Rebuilt on each draw.
     pub menu_rows: Vec<(ratatui::layout::Rect, usize)>,
@@ -381,6 +397,8 @@ pub struct App {
     pub usage: Usage,
     pub context: Option<(usize, usize)>,
     pub files: Vec<String>,
+    pub git_branch: Option<String>,
+    index_revision: u64,
     pub hint: Option<(String, Instant)>,
     pub quit: bool,
     /// Background swarms (running and finished this session).
@@ -419,6 +437,15 @@ impl App {
             theme: Theme::default(),
             guide: None,
             find: None,
+            review: None,
+            change_summary: None,
+            checkpoint_store: None,
+            sidebar: true,
+            side_rows: Vec::new(),
+            jump_to: None,
+            active_prompt: None,
+            anchor: None,
+            checkpoint_error: None,
             approval_scroll: 0,
             menu_rows: Vec::new(),
             home_rows: Vec::new(),
@@ -460,6 +487,8 @@ impl App {
             usage: Usage::default(),
             context: None,
             files: Vec::new(),
+            git_branch: None,
+            index_revision: 0,
             hint: None,
             quit: false,
             swarms: Vec::new(),
@@ -495,6 +524,7 @@ impl App {
         self.animations = ui.animations.unwrap_or(true);
         self.smooth = ui.smooth_streaming.unwrap_or(true);
         self.mouse_capture = ui.mouse.unwrap_or(true);
+        self.sidebar = ui.panels.unwrap_or(true);
         self.skills = harness_core::skills::discover(&self.root, config::user_home().as_deref());
         self.index_files();
         self.probe_window();
@@ -885,6 +915,18 @@ impl App {
                 let max_scroll = total.saturating_sub(height);
                 if let Some(hit) = self.find.as_ref().and_then(|find| find.selected()) {
                     self.scroll = max_scroll.saturating_sub(hit.saturating_sub(height / 2));
+                } else if let Some(index) = self.jump_to.take() {
+                    let top: usize = heights.iter().take(index).sum();
+                    self.scroll = max_scroll.saturating_sub(top);
+                } else if let Some((index, offset, scroll)) = self.anchor
+                    && self.scroll > 0
+                    && self.scroll == scroll
+                    && index < heights.len()
+                {
+                    // Keep the same message in view when side panels appear or text rewraps.
+                    let top = heights[..index].iter().sum::<usize>()
+                        + offset.min(heights[index].saturating_sub(1));
+                    self.scroll = max_scroll.saturating_sub(top);
                 } else if self.scroll > 0 && max_scroll != self.scroll_range {
                     let top = self.scroll_range.saturating_sub(self.scroll);
                     self.scroll = max_scroll.saturating_sub(top);
@@ -892,7 +934,28 @@ impl App {
                 self.scroll_range = max_scroll;
                 self.scroll = self.scroll.min(max_scroll);
                 let end = total - self.scroll;
-                (end.saturating_sub(height), end)
+                let start = end.saturating_sub(height);
+                self.anchor = None;
+                let mut top = 0;
+                let mut first = heights.len();
+                if self.scroll > 0 {
+                    for (i, &rows) in heights.iter().enumerate() {
+                        if top + rows > start {
+                            self.anchor = Some((i, start - top, self.scroll));
+                            first = i;
+                            break;
+                        }
+                        top += rows;
+                    }
+                }
+                self.active_prompt = self
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(i, block)| *i <= first && matches!(block, Block::User(_)))
+                    .map(|(i, _)| i);
+                (start, end)
             }
             Rows::Range(from, to) => (from.min(total), to.min(total)),
         };
@@ -990,7 +1053,6 @@ impl App {
             || self.improve.is_some()
             || self.swarms.iter().any(|job| job.finished.is_none())
             || !self.approvals.is_empty()
-            || self.hint.is_some()
             || self
                 .blocks
                 .iter()
@@ -1010,7 +1072,7 @@ impl App {
 
     /// Drain worker and background messages. Returns true when anything changed.
     pub fn drain(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_review();
         while let Ok(out) = self.handles.out.try_recv() {
             changed = true;
             self.on_out(out);
@@ -1018,7 +1080,12 @@ impl App {
         while let Ok(misc) = self.misc_rx.try_recv() {
             changed = true;
             match misc {
-                Misc::Files(files) => self.files = files,
+                Misc::Files(revision, files, branch) => {
+                    if revision == self.index_revision {
+                        self.files = files;
+                        self.git_branch = branch;
+                    }
+                }
                 Misc::Swarm { id, update } => self.on_swarm(&id, update),
                 Misc::Improve(line) => {
                     if let Some(job) = self.improve.as_mut()
@@ -1070,6 +1137,9 @@ impl App {
                 }
                 Misc::Login(result) => self.finish_login(result),
                 Misc::Shell(command, output) => {
+                    if self.index_revision > 0 {
+                        self.index_files();
+                    }
                     let shown = harness_core::truncate_middle(&output, SHELL_CONTEXT_CHARS);
                     self.push(Block::Output(format!(
                         "```\n$ {command}\n{}\n```",
@@ -1133,6 +1203,15 @@ impl App {
             self.hint = None;
             changed = true;
         }
+        if !self.running
+            && self.sidebar
+            && !self.side_rows.is_empty()
+            && self.review.is_none()
+            && self.tool_display != ToolDisplay::Hidden
+            && let Some(summary) = &mut self.change_summary
+        {
+            changed |= summary.poll();
+        }
         changed
     }
 
@@ -1169,7 +1248,18 @@ impl App {
                 self.notice(Notice::Error, error);
             }
             Out::Swarm(goal) => self.start_swarm(goal, false),
-            Out::Checkpoint(commit, events) => self.checkpoints.push((commit, events)),
+            Out::Checkpoint(commit, events, store) => {
+                self.checkpoint_store = Some(store.clone());
+                self.change_summary = Some(super::review::Summary::Queued(store, commit.clone()));
+                self.checkpoint_error = None;
+                self.checkpoints.push((commit, events));
+            }
+            Out::CheckpointUnavailable(error) => {
+                // An earlier snapshot cannot stand in for the missing prompt.
+                self.checkpoints.clear();
+                self.change_summary = None;
+                self.checkpoint_error = Some(error);
+            }
             Out::Note(text) => self.push(Block::Output(text)),
             Out::Late(messages) => {
                 // Already shown when sent; they run next, before anything queued after them.
@@ -1227,6 +1317,9 @@ impl App {
             return;
         }
         self.continue_goal(end);
+        if !self.running && self.index_revision > 0 {
+            self.index_files();
+        }
     }
 
     fn list_hooks(&mut self) {
@@ -1558,7 +1651,7 @@ impl App {
     // ── input ────────────────────────────────────────────────────────
 
     pub fn on_paste(&mut self, text: &str) {
-        if !self.approvals.is_empty() {
+        if self.review.is_some() || !self.approvals.is_empty() {
             return;
         }
         if let Some(find) = &mut self.find {
@@ -1593,6 +1686,14 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+        if self.review.is_some() && self.approvals.is_empty() {
+            if ctrl && matches!(key.code, KeyCode::Char('c' | 'r')) {
+                self.review = None;
+            } else {
+                self.review_key(key.code);
+            }
+            return;
+        }
         if self.find.is_some() && self.approvals.is_empty() {
             self.find_key(key);
             return;
@@ -1668,6 +1769,14 @@ impl App {
             return;
         }
 
+        if ctrl && key.code == KeyCode::Char('r') {
+            self.open_review("");
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('b') {
+            self.toggle_sidebar();
+            return;
+        }
         if ctrl && key.code == KeyCode::Char('f') {
             self.open_find("");
             return;
@@ -1762,6 +1871,7 @@ impl App {
                     self.submit();
                 }
             }
+            KeyCode::Up | KeyCode::Down if alt => self.jump_prompt(key.code == KeyCode::Down),
             KeyCode::Up if shift => self.on_scroll(true, 3),
             KeyCode::Down if shift => self.on_scroll(false, 3),
             KeyCode::PageUp | KeyCode::PageDown => self.on_scroll(
@@ -1915,6 +2025,7 @@ impl App {
     }
 
     fn start_run(&mut self, display: String, task: String, show: bool) {
+        self.change_summary = None;
         if show {
             self.push(Block::User(display));
         }
@@ -1953,12 +2064,27 @@ impl App {
             }
             return;
         }
+        if let Some(review) = &mut self.review {
+            review.mouse(event);
+            return;
+        }
         if self.find.is_some() {
             match event.kind {
                 MouseEventKind::ScrollUp => self.find_key(KeyCode::Up.into()),
                 MouseEventKind::ScrollDown => self.find_key(KeyCode::Down.into()),
                 _ => {}
             }
+            return;
+        }
+        if self.picker.is_none()
+            && self.completion.is_none()
+            && event.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some((_, action)) = self
+                .side_rows
+                .iter()
+                .find(|(rect, _)| rect.contains((event.column, event.row).into()))
+        {
+            action.clone().activate(self);
             return;
         }
         if self.home()
@@ -2276,6 +2402,8 @@ impl App {
                 self.push(Block::Output(format!("```\n{}\n```", text.trim_end())));
             }
             "memory" | "memories" => self.memory_command(arg),
+            "review" => self.open_review(arg),
+            "sidebar" => self.toggle_sidebar(),
             "diff" => {
                 let run = |args: &[&str]| {
                     std::process::Command::new("git")
@@ -2493,6 +2621,40 @@ impl App {
         );
     }
 
+    fn toggle_sidebar(&mut self) {
+        self.sidebar = !self.sidebar;
+        self.home_focus = None;
+        self.selection = None;
+        self.flash(if self.sidebar {
+            "Side panels on · shown from 120 columns"
+        } else {
+            "Side panels off · ctrl+b to show"
+        });
+    }
+
+    fn jump_prompt(&mut self, forward: bool) {
+        let current = self.jump_to.or(self.active_prompt);
+        let prompts = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, block)| matches!(block, Block::User(_)).then_some(i));
+        let target = if forward {
+            prompts
+                .into_iter()
+                .find(|&index| current.is_none_or(|i| index > i))
+        } else {
+            prompts
+                .rev()
+                .find(|&index| current.is_none_or(|i| index < i))
+        };
+        self.selection = None;
+        self.jump_to = target;
+        if target.is_none() {
+            self.scroll = if forward { 0 } else { usize::MAX };
+        }
+    }
+
     fn new_session(&mut self) {
         if self.running {
             self.flash("interrupt the agent first (esc)");
@@ -2500,12 +2662,18 @@ impl App {
         }
         self.session_file = new_session_file(&self.root);
         self.checkpoints.clear();
+        self.change_summary = None;
+        self.checkpoint_error = None;
+        self.review = None;
         let _ = self.handles.cmds.send(Cmd::Reset(
             Box::new(SessionLog::new()),
             self.session_file.clone(),
         ));
         self.blocks.clear();
         self.cache.clear();
+        self.jump_to = None;
+        self.active_prompt = None;
+        self.anchor = None;
         self.usage = Usage::default();
         self.context = None;
         self.scroll = 0;
@@ -3419,6 +3587,13 @@ impl App {
                 ..Default::default()
             },
             Item {
+                label: format!("Side panels · {}", on(self.sidebar)),
+                detail: "Remember this layout for wide terminals (ctrl+b toggles for this session)"
+                    .into(),
+                value: "panels".into(),
+                ..Default::default()
+            },
+            Item {
                 label: format!("Animations: {}", on(self.animations)),
                 detail: "Landscape, spinners and tool highlights".into(),
                 value: "animations".into(),
@@ -3481,6 +3656,12 @@ impl App {
     fn toggle_setting(&mut self, key: &str) {
         match key {
             "tools" => self.tool_display = self.tool_display.next(),
+            "panels" => {
+                self.toggle_sidebar();
+                let mut saved = config::load();
+                saved.ui.panels = Some(self.sidebar);
+                let _ = config::save(&saved);
+            }
             "animations" => self.animations = !self.animations,
             "smooth" => {
                 self.smooth = !self.smooth;
@@ -3752,8 +3933,14 @@ impl App {
         };
         // Checkpoints index this session's events; another session's don't line up.
         self.checkpoints.clear();
+        self.change_summary = None;
+        self.checkpoint_error = None;
+        self.review = None;
         self.blocks.clear();
         self.cache.clear();
+        self.jump_to = None;
+        self.active_prompt = None;
+        self.anchor = None;
         self.selection = None;
         self.shell_context.clear();
         self.goal = None;
@@ -3786,14 +3973,25 @@ impl App {
             .send(Cmd::Reset(Box::new(session), path.to_path_buf()));
     }
 
-    fn index_files(&self) {
+    fn index_files(&mut self) {
+        self.index_revision += 1;
+        let revision = self.index_revision;
         let root = self.root.clone();
         let tx = self.misc_tx.clone();
         std::thread::spawn(move || {
             let mut files = Vec::new();
             walk_files(&root, &root, &mut files);
             files.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-            let _ = tx.send(Misc::Files(files));
+            let branch = std::process::Command::new("git")
+                .current_dir(root)
+                .args(["symbolic-ref", "--short", "--quiet", "HEAD"])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty() && !name.chars().any(char::is_control));
+            let _ = tx.send(Misc::Files(revision, files, branch));
         });
     }
 }
@@ -3839,6 +4037,7 @@ fn help_text() -> String {
          - `enter` send · `shift+enter`/`alt+enter`/`ctrl+j` or a trailing `\\` for a new line\n\
          - `esc` interrupt the agent · a message sent while it works reaches it at its next step\n\
          - `↑`/`↓` history · `pgup`/`pgdn` or `shift+↑/↓` scroll · mouse wheel scrolls\n\
+         - `alt+↑/↓` jump between prompts · `ctrl+b` toggle panels · `ctrl+f` find · `ctrl+r` review\n\
          - `@` attach a file · `/` commands · `ctrl+o` expand tool output\n\
          - `!command` runs it yourself; its output goes to the agent with your next message\n\
          - approvals: `y` once · `a` always (this tool or program) · `n` deny\n\

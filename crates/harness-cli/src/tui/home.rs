@@ -25,7 +25,7 @@ pub fn example(page: usize, demo: bool) -> &'static str {
         (0, false) => "/plan Show me how to run this project's tests",
         (1, true) => "/endpoint",
         (1, false) => "/endpoint demo",
-        _ => "/diff",
+        _ => "/review",
     }
 }
 
@@ -42,7 +42,7 @@ fn tips(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
         (0, false) => "Describe a task, or start with /plan to review an approach before edits.",
         (1, true) => "Pick a provider with /endpoint, then choose a model with /model.",
         (1, false) => "Try the offline demo, or use /model to choose another model.",
-        _ => "Check the Git diff with /diff. Use /revert to undo the last turn.",
+        _ => "Use /review to inspect a turn. Use /revert to undo the last turn.",
     };
     let keys = if width >= 42 {
         "← → browse    enter insert    esc skip"
@@ -121,20 +121,14 @@ enum Action {
 
 pub fn activate(app: &mut App, index: usize) {
     app.home_focus = None;
-    if app.editor.entering_key() || app.guide.is_some() || app.picker.is_some() {
+    if app.editor.entering_key() || app.picker.is_some() {
         return;
     }
     if let Some(item) = app.home_rows.get(index) {
+        app.guide = None;
         match item.action.clone() {
             Action::Open(command) => app.command(command),
-            Action::Draft(draft) => {
-                let mut text = app.editor.text();
-                if !text.is_empty() && !text.ends_with(char::is_whitespace) {
-                    text.push(' ');
-                }
-                text.push_str(&draft);
-                app.editor.set(&text);
-            }
+            Action::Draft(draft) => append_draft(app, &draft),
         }
     }
 }
@@ -155,8 +149,17 @@ pub fn navigate(app: &mut App, key: crossterm::event::KeyCode) -> bool {
             let target = app.home_rows[i].area;
             app.home_rows
                 .iter()
-                .position(|a| a.area.x != target.x && a.area.y == target.y)
-                .or_else(|| app.home_rows.iter().rposition(|a| a.area.x != target.x))
+                .enumerate()
+                .filter(|(_, a)| {
+                    if key == Left {
+                        a.area.x < target.x
+                    } else {
+                        a.area.x > target.x
+                    }
+                })
+                .min_by_key(|(_, a)| (a.area.x.abs_diff(target.x), a.area.y.abs_diff(target.y)))
+                .map(|(index, _)| index)
+                .or(Some(i))
         }
         (Enter, Some(i)) => {
             activate(app, i);
@@ -205,55 +208,18 @@ fn shortcut(
     app.home_rows.push(Shortcut { area, action });
 }
 
-fn launchers(frame: &mut Frame, app: &mut App, area: Rect, spacing: u16) {
-    let t = app.theme;
-    let gap = (area.width / 14).clamp(4, 14);
-    let left_width = ((area.width - gap) as u32 * 2 / 5) as u16;
-    let left = Rect::new(area.x + 1, area.y, left_width, 1);
-    let right = Rect::new(
-        left.right() + gap,
-        area.y,
-        area.width - left_width - gap - 2,
-        1,
-    );
-    let section = |frame: &mut Frame, rect: Rect, title: &str| {
-        frame.render_widget(
-            Line::from(vec![
-                Span::styled(
-                    format!("{title}  "),
-                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "─".repeat((rect.width as usize).saturating_sub(title.len() + 2)),
-                    Style::default().fg(t.border),
-                ),
-            ]),
-            rect,
-        );
-    };
-    section(frame, left, "Quick actions");
-    let offset = |i: usize| area.y + 2 + (i as u16) * spacing;
-    for (i, (name, detail)) in [
-        ("resume", "Continue a session"),
-        ("model", "Choose a model"),
-        ("theme", "Preview themes"),
-        ("settings", "Preferences"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        shortcut(
-            frame,
-            app,
-            row(left, offset(i)),
-            &format!("/{name}"),
-            detail,
-            Action::Open(name),
-        );
+pub fn append_draft(app: &mut App, draft: &str) {
+    let mut text = app.editor.text();
+    if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+        text.push(' ');
     }
+    text.push_str(draft);
+    app.editor.set(&text);
+}
+
+pub fn project_files(paths: &[String], limit: usize) -> Vec<String> {
     // Use only paths the existing @mention parser can consume as a single token.
-    let mut files: Vec<_> = app
-        .files
+    let mut files: Vec<_> = paths
         .iter()
         .take(80)
         .filter(|path| !path.chars().any(|c| c.is_whitespace() || c.is_control()))
@@ -273,35 +239,125 @@ fn launchers(frame: &mut Frame, app: &mut App, area: Rect, spacing: u16) {
         "Cargo.toml" | "package.json" | "pyproject.toml" | "go.mod" | "Makefile" => 2,
         _ => 3,
     });
-    let files: Vec<_> = files.into_iter().take(4).cloned().collect();
-    if files.is_empty() {
-        section(frame, right, "Draft a prompt");
-        for (i, prompt) in [
+    files.into_iter().take(limit).cloned().collect()
+}
+
+pub fn path_label(path: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    if path.width() <= width {
+        return path.into();
+    }
+    let mut parts = path.rsplit('/');
+    let mut tail = parts.next().unwrap_or(path);
+    if tail.width() + 2 > width {
+        return clip_width(tail, width);
+    }
+    for parent in parts {
+        let next = &path[path.len() - tail.len() - parent.len() - 1..];
+        if next.width() + 2 > width {
+            break;
+        }
+        tail = next;
+    }
+    format!("…/{tail}")
+}
+
+fn section(frame: &mut Frame, t: Theme, rect: Rect, title: &str) {
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled(
+                format!("{title}  "),
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "─".repeat((rect.width as usize).saturating_sub(title.len() + 2)),
+                Style::default().fg(t.border),
+            ),
+        ]),
+        rect,
+    );
+}
+
+fn quick_actions(frame: &mut Frame, app: &mut App, area: Rect, step: u16) {
+    section(frame, app.theme, area, "Quick actions");
+    for (i, (name, detail, short)) in [
+        ("resume", "Continue a session", "Resume chat"),
+        ("model", "Choose a model", "Model"),
+        ("theme", "Preview themes", "Appearance"),
+        ("settings", "Preferences", "Preferences"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shortcut(
+            frame,
+            app,
+            row(area, area.y + 2 + (i as u16) * step),
+            &format!("/{name}"),
+            if area.width >= 34 { detail } else { short },
+            Action::Open(name),
+        );
+    }
+}
+
+fn examples(frame: &mut Frame, app: &mut App, area: Rect, step: u16) {
+    section(frame, app.theme, area, "Draft a prompt");
+    let tasks = if app.spec.protocol == Protocol::Demo {
+        [
             "Survey the repo",
-            "Explain how this project is organized",
-            "Find the test commands",
-            "Review the current changes",
+            "/plan Show me how to run the tests",
+            "/swarm demo",
         ]
-        .iter()
+    } else {
+        [
+            "Explain how this project is organized",
+            "/plan Find the tests for the main workflow",
+            "Review the latest changes and flag any risks",
+        ]
+    };
+    for (i, prompt) in tasks.iter().enumerate() {
+        shortcut(
+            frame,
+            app,
+            row(area, area.y + 2 + (i as u16) * step),
+            "›",
+            prompt,
+            Action::Draft((*prompt).into()),
+        );
+    }
+}
+
+fn attachments(frame: &mut Frame, app: &mut App, area: Rect, step: u16) {
+    let files = project_files(&app.files, 4);
+    if files.is_empty() {
+        section(frame, app.theme, area, "Explore");
+        for (i, (name, detail)) in [
+            ("help", "All commands"),
+            ("skills", "Skills"),
+            ("endpoint", "Providers"),
+            ("harness", "Harness"),
+        ]
+        .into_iter()
         .enumerate()
         {
             shortcut(
                 frame,
                 app,
-                row(right, offset(i)),
-                "›",
-                prompt,
-                Action::Draft((*prompt).to_string()),
+                row(area, area.y + 2 + (i as u16) * step),
+                &format!("/{name}"),
+                detail,
+                Action::Open(name),
             );
         }
     } else {
-        section(frame, right, "Attach a file");
+        section(frame, app.theme, area, "Attach a file");
         for (i, file) in files.into_iter().enumerate() {
+            let name = path_label(&file, area.width.saturating_sub(4) as usize);
             shortcut(
                 frame,
                 app,
-                row(right, offset(i)),
-                &format!("@{file}"),
+                row(area, area.y + 2 + (i as u16) * step),
+                &format!("@{name}"),
                 "",
                 Action::Draft(format!("@{file} ")),
             );
@@ -309,81 +365,194 @@ fn launchers(frame: &mut Frame, app: &mut App, area: Rect, spacing: u16) {
     }
 }
 
-pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, ms: u128) -> Rect {
+fn guide(frame: &mut Frame, app: &App, area: Rect) {
+    let height = area.height.min(5);
+    let y = area.y + (area.height - height) / 2;
+    frame.render_widget(
+        Paragraph::new(tips(app, area.width as usize, height as usize)),
+        Rect::new(area.x, y, area.width, height),
+    );
+}
+
+// The plain terminal theme keeps a useful key reference in the row space
+// occupied by the illustrated themes. It also works without colour.
+fn key_reference(frame: &mut Frame, t: Theme, area: Rect) {
+    let keys = [
+        ("Shift+Enter", "Add a line to your prompt"),
+        ("@path", "Include a project file"),
+        ("Ctrl+F", "Search this conversation"),
+        ("Alt+↑↓", "Move between prompts"),
+        ("Ctrl+R", "Review workspace changes"),
+        ("Ctrl+B", "Show or hide side panels"),
+    ];
+    let width = area.width.min(50);
+    let x = area.x + (area.width - width) / 2;
+    let step = if area.height >= 15 { 2 } else { 1 };
+    let y = area.y + (area.height - (3 + 5 * step)) / 2;
+    section(frame, t, Rect::new(x, y, width, 1), "Keyboard shortcuts");
+    for (i, (key, detail)) in keys.iter().enumerate() {
+        let line = Line::from(vec![
+            Span::styled(format!("{key:<15}"), Style::default().fg(t.heading)),
+            Span::styled(*detail, Style::default().fg(t.text)),
+        ]);
+        frame.render_widget(line, Rect::new(x, y + 2 + step * i as u16, width, 1));
+    }
+}
+
+/// The prompt occupies exactly the same cells as in chat. Illustration and
+/// shortcuts give way to larger drafts, completions, and very short terminals.
+pub(super) fn draw(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    columns: super::view::Columns,
+    ms: u128,
+) -> Rect {
     let t = app.theme;
-    let h = area.height;
-    let (lines, cursor) = app.editor.layout(area.width as usize - 6);
-    let rows = lines.len().clamp(
-        1,
-        super::view::MAX_INPUT_ROWS.min(h.saturating_sub(7).max(1) as usize),
-    ) as u16;
-    let input_height = rows + 2;
-    let gap = u16::from(h >= 17);
-    let footer_gap = u16::from(h >= 10) + u16::from(h >= 24);
-    let deck = area.width >= 86 && h >= 32;
-    let spacing = if h >= 42 { 2 } else { 1 };
-    let deck_height = if deck { 6 + 3 * spacing } else { 0 };
-    let help = if h >= 22 && area.width >= 72 {
+    let main = columns.main;
+    let (lines, cursor) = app.editor.layout(main.width as usize - 6);
+    let max_rows = super::view::MAX_INPUT_ROWS.min((main.height / 3).max(1) as usize);
+    let input_height = lines.len().clamp(1, max_rows) as u16 + 2;
+    let input = Rect::new(
+        main.x,
+        main.bottom() - input_height - 1,
+        main.width,
+        input_height,
+    );
+    let top = if area.height >= 12 { 2 } else { 0 };
+    let room = input.y - area.y - top;
+    let single = columns.right.is_some() && columns.left.is_none();
+    let hero = if single { main } else { area };
+    let available = app.completion.is_none() && !app.editor.entering_key();
+    let tour = app.guide.is_some();
+    let deck = app.sidebar
+        && room >= 14
+        && (columns.right.is_some() || (area.width >= 86 && area.height >= 32));
+    let step = if room >= 28 { 2 } else { 1 };
+    let help = if tour && room >= 11 {
         5
-    } else if h >= 10 {
+    } else if tour && room >= 8 {
         3
     } else {
         1
     };
-    let controls =
-        1 + gap + input_height + 1 + footer_gap + if deck { deck_height + 1 } else { help };
-    let room = h.saturating_sub(controls);
-    let art = if t.illustrated() && room >= 5 && area.width >= 28 {
-        room.saturating_sub((room / 9).min(5))
-            .min((area.width / 5).max(5))
+    let reserve = if deck {
+        7 + 3 * step
+    } else {
+        help + u16::from(room >= 8)
+    };
+    let art_height = if t.illustrated() && hero.width >= 28 && room >= reserve + 5 {
+        (room - reserve).min((hero.width / 4).max(5))
     } else {
         0
     };
-    let mut y = area.y + h.saturating_sub(controls + art) * 2 / 5;
-    if art > 0 {
-        let scene = Rect::new(area.x, y, area.width, art);
-        dusk::draw(frame, scene, ms, t);
-        y += art;
+
+    if top > 0 {
+        header(frame, app, row(hero, hero.y));
     }
-    header(frame, app, row(area, y));
-    y += 1 + gap;
-    let input = Rect::new(area.x, y, area.width, input_height);
-    draw_input(frame, app, input, &lines, cursor);
-    y = input.bottom();
-    draw_status(frame, app, row(area, y));
-    y += 1 + footer_gap;
-    let show_deck =
-        deck && app.guide.is_none() && app.completion.is_none() && !app.editor.entering_key();
-    if show_deck {
-        launchers(frame, app, row(area, y), spacing);
-        y += deck_height;
-    } else {
+    let gap = room.saturating_sub(reserve + art_height);
+    if art_height > 0 {
+        dusk::draw(
+            frame,
+            Rect::new(hero.x, hero.y + top + gap / 3, hero.width, art_height),
+            ms,
+            t,
+        );
+    }
+    if !t.illustrated() && gap >= 14 && main.width >= 46 && available {
+        key_reference(
+            frame,
+            t,
+            Rect::new(main.x, main.y + top, main.width, gap - gap / 3),
+        );
+    }
+    if !available || (!deck && !single) || tour {
         app.home_focus = None;
     }
-    if deck && app.guide.is_some() {
-        y += deck_height.saturating_sub(help) / 2;
+    if available || columns.right.is_some() {
+        // Medium windows spend one side on actions and files. Full-width windows
+        // put those groups on opposite sides, leaving suggestions above the editor.
+        if let Some(right) = columns.right
+            && single
+        {
+            let side_step = if right.height >= 26 { 2 } else { 1 };
+            let files_y = right.y + 6 + 3 * side_step;
+            quick_actions(frame, app, row(right, right.y), side_step);
+            attachments(frame, app, row(right, files_y), side_step);
+            frame.render_widget(
+                Line::styled("ctrl+b hide panels", Style::default().fg(t.dim)),
+                row(right, right.bottom() - 1),
+            );
+            for y in right.y..right.bottom() {
+                frame.render_widget(
+                    Span::styled("│", Style::default().fg(t.border)),
+                    Rect::new(right.x - 2, y, 1, 1),
+                );
+            }
+        }
+        if deck {
+            let y = input.y - reserve - gap / 3;
+            let middle = Rect::new(main.x + 1, y, main.width - 2, 3 + 3 * step);
+            if let (Some(left), Some(right)) = (columns.left, columns.right) {
+                quick_actions(frame, app, row(left, y), step);
+                if available && !tour {
+                    examples(frame, app, row(middle, y), step);
+                }
+                attachments(frame, app, row(right, y), step);
+            } else if single {
+                if available && !tour {
+                    examples(frame, app, row(middle, y), step);
+                }
+            } else if !tour {
+                let half = (middle.width - 6) / 2;
+                let left = Rect::new(middle.x, y, half, 1);
+                let right = Rect::new(middle.x + half + 6, y, middle.width - half - 6, 1);
+                quick_actions(frame, app, left, step);
+                if app.files.is_empty() {
+                    examples(frame, app, right, step);
+                } else {
+                    attachments(frame, app, right, step);
+                }
+            }
+            if tour {
+                guide(frame, app, middle);
+            }
+        } else if tour {
+            guide(
+                frame,
+                app,
+                Rect::new(main.x, input.y - reserve, main.width, help),
+            );
+        }
+        if available && !tour && room >= 1 {
+            let hint = if app.home_focus.is_some() {
+                "↑ ↓ ← → move   ↵ select   esc return"
+            } else {
+                "tab select"
+            };
+            let line = shortcuts(t, main.width.saturating_sub(2) as usize);
+            let line = if app.home_rows.is_empty() {
+                line.centered()
+            } else {
+                line_with_end(
+                    line.spans,
+                    vec![Span::styled(hint, Style::default().fg(t.dim))],
+                    main.width as usize - 2,
+                )
+            };
+            frame.render_widget(
+                line,
+                Rect::new(
+                    main.x + 1,
+                    input.y - 1 - u16::from(room >= 8),
+                    main.width - 2,
+                    1,
+                ),
+            );
+        }
     }
-    let space = area.bottom().saturating_sub(y).min(help);
-    let area = Rect::new(area.x, y.min(area.bottom()), area.width, space);
-    if show_deck {
-        let hint = if app.home_focus.is_some() {
-            "↑ ↓ ← → move    ↵ select    esc return"
-        } else {
-            "tab select"
-        };
-        let left = shortcuts(t, area.width as usize);
-        let line = line_with_end(
-            left.spans,
-            vec![Span::styled(hint, Style::default().fg(t.dim))],
-            area.width as usize - 2,
-        );
-        frame.render_widget(line, Rect::new(area.x + 1, area.y, area.width - 2, space));
-    } else if app.completion.is_none() {
-        frame.render_widget(
-            Paragraph::new(tips(app, area.width as usize, space as usize)),
-            area,
-        );
-    }
+    draw_input(frame, app, input, &lines, cursor);
+    draw_status(frame, app, row(main, main.bottom() - 1));
     input
 }
 
@@ -408,16 +577,22 @@ pub fn identity(app: &App, width: usize, path: &str) -> Line<'static> {
     } else {
         path
     };
-    line_with_end(
-        vec![
-            Span::styled(
-                "◈ arh",
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("   ", Style::default()),
-            Span::styled(clip_width(name, room), Style::default().fg(t.text)),
-        ],
-        tag,
-        width,
-    )
+    let mut start = vec![
+        Span::styled(
+            "◈ arh",
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("   ", Style::default()),
+        Span::styled(clip_width(name, room), Style::default().fg(t.text)),
+    ];
+    if let Some(branch) = &app.git_branch {
+        let available = room.saturating_sub(unicode_width::UnicodeWidthStr::width(name));
+        if available >= 9 {
+            start.push(Span::styled(
+                format!("  ·  {}", clip_width(branch, (available - 5).min(36))),
+                Style::default().fg(t.dim),
+            ));
+        }
+    }
+    line_with_end(start, tag, width)
 }

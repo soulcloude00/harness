@@ -8,6 +8,8 @@ mod home;
 mod input;
 mod markdown;
 mod menu;
+mod review;
+mod sidebar;
 mod swarm;
 mod theme;
 mod transcript;
@@ -194,6 +196,10 @@ fn event_loop(app: &mut App, mouse: bool) -> io::Result<()> {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => app.on_key(key),
                 Event::Paste(text) => app.on_paste(&text),
+                Event::Resize(..) => {
+                    app.home_focus = None;
+                    app.selection = None;
+                }
                 Event::Mouse(m) => {
                     // Motion without a button changes nothing; skip the redraw.
                     if matches!(m.kind, MouseEventKind::Moved) {
@@ -404,11 +410,14 @@ mod tests {
             .position(|line| line.contains("Ask anything"))
             .unwrap();
         let border = home.lines().nth(input - 1).unwrap();
-        assert!(border.trim().chars().count() >= 160);
+        assert_eq!(input, 57);
+        assert_eq!(border.trim().chars().count(), 106);
+        assert!(home.contains("Draft a prompt"));
         assert!(home.contains("Quick actions") && home.contains("@README.md"));
         assert!(!home.contains("@Cargo.lock") && !home.contains("@work notes"));
         assert!(home.lines().position(|line| line.contains("▀")).unwrap() < 6);
         app.on_key(KeyCode::Tab.into());
+        app.on_key(KeyCode::Right.into());
         app.on_key(KeyCode::Right.into());
         app.on_key(KeyCode::Enter.into());
         assert_eq!(app.editor.text(), "@README.md ");
@@ -426,6 +435,202 @@ mod tests {
         app.editor.clear();
         let small = at_size(&mut app, 64, 20);
         assert!(app.home_rows.is_empty() && !small.contains("Quick actions"));
+    }
+
+    #[test]
+    fn responsive_panels_keep_the_same_prompt_through_the_first_reply() {
+        for (w, h, left, right, columns) in [
+            (48, 12, false, false, 46),
+            (80, 24, false, false, 76),
+            (119, 30, false, false, 115),
+            (120, 24, false, true, 84),
+            (149, 26, false, true, 105),
+            (150, 24, true, true, 86),
+            (180, 60, true, true, 106),
+            (180, 19, false, false, 176),
+        ] {
+            let (mut a, _tx) = app();
+            a.files = vec!["README.md".into()];
+            let home = at_size(&mut a, w, h);
+            a.push(super::transcript::Block::User(
+                "Inspect the workspace".into(),
+            ));
+            let chat = at_size(&mut a, w, h);
+            let anchor = |text: &str| {
+                let line = text.lines().nth(h as usize - 3).unwrap();
+                let offset = line.chars().position(|c| c == '›').unwrap();
+                let border = text.lines().nth(h as usize - 4).unwrap();
+                assert_eq!(
+                    border.chars().filter(|&c| c == '─').count() + 2,
+                    columns,
+                    "{w}×{h}"
+                );
+                offset
+            };
+            assert_eq!(anchor(&home), anchor(&chat), "{w}×{h}");
+            assert_eq!(chat.contains("Workspace"), left);
+            assert_eq!(chat.contains("Session"), right);
+            assert_eq!(a.view_rect.width as usize + 2, columns);
+            a.on_paste("first\nlast");
+            let multiline = at_size(&mut a, w, h);
+            assert!(
+                multiline
+                    .lines()
+                    .nth(h as usize - 3)
+                    .unwrap()
+                    .contains("last")
+            );
+            a.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+            let focused = at_size(&mut a, w, h);
+            assert!(!focused.contains("Workspace") && !focused.contains("Session"));
+            assert!(a.side_rows.is_empty());
+            assert_eq!(a.editor.text(), "first\nlast");
+        }
+    }
+
+    #[test]
+    fn wide_navigation_jumps_between_prompts_without_touching_the_draft() {
+        use super::{sidebar::Action, transcript::Block};
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let (mut a, _tx) = app();
+        a.files = vec!["src/outer/long/nested/module/example.rs".into()];
+        for i in 0..15 {
+            a.push(Block::User(format!("Request {i}")));
+            a.push(Block::Assistant(
+                "Explanation with wrapped text. ".repeat(50),
+            ));
+        }
+        a.editor.set("untouched");
+        at_size(&mut a, 180, 40);
+        assert_eq!(a.active_prompt, Some(28));
+        a.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        let earlier = at_size(&mut a, 180, 40);
+        assert!(earlier.lines().nth(3).unwrap().contains("Request 13"));
+        assert_eq!(a.active_prompt, Some(26));
+        let resized = at_size(&mut a, 80, 24);
+        assert!(resized.lines().nth(3).unwrap().contains("Request 13"));
+        a.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+        at_size(&mut a, 180, 40);
+        assert_eq!(a.active_prompt, Some(28));
+        let target = a
+            .side_rows
+            .iter()
+            .find(|(_, action)| matches!(action, Action::Prompt(_)))
+            .unwrap();
+        let Action::Prompt(index) = target.1 else {
+            unreachable!()
+        };
+        let click = |rect: ratatui::layout::Rect| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 1,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        a.on_mouse(click(target.0));
+        at_size(&mut a, 180, 40);
+        assert_eq!(a.active_prompt, Some(index));
+        assert_eq!(a.editor.text(), "untouched");
+        let target = a
+            .side_rows
+            .iter()
+            .find(|(_, action)| matches!(action, Action::File(_)))
+            .unwrap()
+            .0;
+        a.on_mouse(click(target));
+        assert_eq!(
+            a.editor.text(),
+            "untouched @src/outer/long/nested/module/example.rs "
+        );
+        a.command("sidebar");
+        at_size(&mut a, 180, 40);
+        assert!(a.side_rows.is_empty());
+        assert_eq!(a.active_prompt, Some(index));
+    }
+
+    #[test]
+    fn side_panel_and_review_follow_real_workspace_edits_without_losing_the_prompt() {
+        use super::{sidebar::Action, transcript::Block};
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let (mut a, tx) = app();
+        let base = std::env::temp_dir().join(harness_core::new_id("arh-tui-review"));
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        a.root = root.clone();
+        let store = crate::checkpoint::Checkpoints::open(&root, &base.join("private")).unwrap();
+        std::fs::write(root.join("a.rs"), "before\n").unwrap();
+        let commit = store.snapshot("before prompt").unwrap();
+        a.push(Block::User("Change the greeting".into()));
+        tx.send(Out::Checkpoint(commit, 0, store)).unwrap();
+        std::fs::write(root.join("a.rs"), "hello\n").unwrap();
+        std::fs::write(root.join("b.rs"), "second\n").unwrap();
+        let wait = |app: &mut App, needle: &str| {
+            let start = std::time::Instant::now();
+            loop {
+                app.drain();
+                let text = at_size(app, 160, 38);
+                if text.contains(needle) {
+                    return text;
+                }
+                assert!(
+                    start.elapsed().as_secs() < 10,
+                    "Waiting for {needle} in {text}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        a.editor.set("draft prompt");
+        let text = wait(&mut a, "Since prompt");
+        assert!(text.contains("2 files") && text.contains("+1 −1"));
+        let file = a
+            .side_rows
+            .iter()
+            .find(|(_, action)| matches!(action,Action::Review(name) if name=="b.rs"))
+            .unwrap()
+            .0;
+        a.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: file.x,
+            row: file.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(wait(&mut a, "+second").contains("2 / 2"));
+        a.on_key(KeyCode::Tab.into());
+        let patch = at_size(&mut a, 80, 16);
+        assert!(
+            patch.contains("-before") && patch.contains("+hello"),
+            "{patch}"
+        );
+        a.on_key(KeyCode::Right.into());
+        std::fs::write(root.join("b.rs"), "refreshed\n").unwrap();
+        a.on_key(KeyCode::Char('r').into());
+        assert!(wait(&mut a, "+refreshed").contains("2 / 2"));
+        for (w, h) in [(20, 8), (32, 11), (80, 20), (150, 40)] {
+            assert!(at_size(&mut a, w, h).contains("esc"));
+        }
+        a.on_key(KeyCode::Esc.into());
+        assert_eq!(a.editor.text(), "draft prompt");
+        assert!(a.review.is_none());
+        a.tool_display = super::transcript::ToolDisplay::Hidden;
+        let hidden = at_size(&mut a, 180, 40);
+        assert!(!hidden.contains("Since prompt") && !hidden.contains("b.rs"));
+        assert!(hidden.contains("Review changes"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn review_rejects_invalid_or_unavailable_checkpoints() {
+        let (mut a, tx) = app();
+        a.command("review 0");
+        assert!(a.review.is_none() && a.hint.as_ref().unwrap().0.contains("/review N"));
+        a.checkpoints.push(("unavailable".into(), 0));
+        tx.send(Out::CheckpointUnavailable(
+            "disabled in this project".into(),
+        ))
+        .unwrap();
+        a.drain();
+        a.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(a.review.is_none() && a.checkpoints.is_empty());
+        assert!(a.hint.unwrap().0.contains("disabled in this project"));
     }
 
     #[test]

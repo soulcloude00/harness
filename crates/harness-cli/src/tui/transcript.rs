@@ -70,7 +70,7 @@ impl ToolBlock {
         }
     }
 
-    fn display_state(&self) -> ToolState {
+    pub(super) fn display_state(&self) -> ToolState {
         if self.state == ToolState::Ok && self.command_status().is_some_and(|code| code != "0") {
             ToolState::Failed
         } else {
@@ -692,8 +692,8 @@ fn change_preview(tool: &ToolBlock, ctx: &Ctx, limit: usize) -> Vec<Line<'static
         let old = text("old_string");
         let new = text("new_string");
         let summary = format!(
-            "{} line(s) removed, {} added",
-            old.lines().count(),
+            "{} removed, {} added",
+            plural(old.lines().count(), "line"),
             new.lines().count()
         );
         if tool.state == ToolState::Ok {
@@ -711,7 +711,7 @@ fn change_preview(tool: &ToolBlock, ctx: &Ctx, limit: usize) -> Vec<Line<'static
     } else {
         let content = text("content");
         lines.push(Line::from(Span::styled(
-            format!("{} lines", content.lines().count()),
+            plural(content.lines().count(), "line"),
             Style::default().fg(t.dim),
         )));
         for line in content.lines() {
@@ -829,7 +829,7 @@ mod tests {
         );
         let lines = texts(&block, &theme);
         assert_eq!(lines[0], "✓ Edit(src/a.rs)");
-        assert_eq!(lines[1], "  ⎿  1 line(s) removed, 2 added");
+        assert_eq!(lines[1], "  ⎿  1 line removed, 2 added");
         assert_eq!(lines[2], "     - let x = 1;");
         assert_eq!(lines[3], "     + let x = 2;");
         assert_eq!(lines[4], "     + let y = 3;");
