@@ -129,6 +129,137 @@ The stripped-down shell configuration (`terminal`) spent 107,939 tokens on
 the noisy test task alone. These failures motivated the log folding and
 offline guidance in subsequent runs.
 
+### Selecting a repair configuration
+
+**The extra search solves did not carry over.** In this small comparison
+`guided` and `mapped` each solved three of eight held-out HumanEval tasks and
+none of six held-out repository tasks. `mapped` used more reported tokens on
+both held-out splits. We kept the defaults.
+
+We used the same development binary for selection and the two fresh
+comparisons, 95 attempts in total. Each configuration had one attempt per
+task in each study. First we compared [three configurations](IMPROVEMENT.md#comparing-small-tool-sets)
+on the seven search tasks from `hard`. `ranges` uses numbered line edits.
+`mapped` adds an initial file and definition index to `ranges`.
+We required at least one solve and no run errors, then chose the most solves,
+breaking ties by fewer reported tokens and then the listed order. We froze the
+winner before the other studies.
+
+| Configuration | Search solves | Reported tokens |
+|---|---:|---:|
+| `repair-small` | 1/7 | 126,081 |
+| `ranges` | 1/7 | 141,183 |
+| `mapped` | 3/7 | 158,338+ |
+
+All three solved `surgical-edit`. Only `mapped` solved `buried-failure`
+and `cross-module-bug` in this selection run. The last task passed its
+independent check at the turn limit.
+
+### Fresh comparisons
+
+We compared against `guided` on the 16-task [HumanEval sample](#humaneval-with-repository-tools)
+and a fresh run of `hard`, with no model proposals or automatic switches.
+HumanEval used file and shell tools. These numbers describe this particular
+sample and budget. One attempt per task cannot establish reliability.
+
+| Suite | Configuration | Search solves | Search tokens | Held-out solves | Held-out tokens |
+|---|---|---:|---:|---:|---:|
+| HumanEval | `guided` | 1/8 | 114,024+ | 3/8 | 95,722 |
+| HumanEval | `mapped` | 2/8 | 127,984 | 3/8 | 109,521 |
+| HumanEval | `flow` | 0/8 | 97,109 | 0/8 | 98,775 |
+| hard | `guided` | 2/7 | 127,605 | 0/6 | 106,824 |
+| hard | `mapped` | 3/7 | 129,798 | 0/6 | 137,583 |
+
+- On held-out HumanEval, both solved 34. Only `guided` solved 61 and 85.
+  Only `mapped` solved 114 and 151. Equal totals hide two regressions.
+- On the fresh `hard` search split, `mapped` added `cross-module-bug`
+  and `surgical-edit` but lost `perf-rewrite`. This fails the
+  [per-task promotion rule](IMPROVEMENT.md#what-counts-as-a-win).
+
+A `+` marks a lower bound. Three model calls timed out after the laptop
+slept. Their retries completed and all three tasks failed their checks.
+We kept the outcomes and summed all reported input, cache and output buckets.
+The missing replies may have used additional tokens. The CLI now flags these
+gaps and excludes incomplete measurements from efficiency wins.
+
+An earlier selection run was interrupted by a machine restart. We discarded
+that partial grid and started the full comparison afresh. The local inference
+server was also restarted with the same settings during the completed study.
+We make no timing comparison.
+
+### Testing the revised tool feedback
+
+We ran `mapped` again on all seven `hard` search tasks using the original
+binary and [the revised build](https://github.com/soulcloude00/harness/commit/0835bbdf61198e32fbe94b818ae7e264cf46851d).
+We alternated which build went first on each task. Both used the same
+configuration, map script and turn budget. Each got a fresh directory and
+one attempt. There were no transport errors in these 14 attempts.
+
+| Build | Search solves | Reported tokens |
+|---|---:|---:|
+| Original | 2/7 | 154,868 |
+| Revised | 1/7 | 159,652 |
+
+Both solved `surgical-edit`. Only the original solved `buried-failure`.
+In both traces the first edit introduced a syntax error. The original
+run eventually reread the file and edited it. The revised run spent its
+last five turns searching. On a miss in a named file, the revised tool suggested
+searching the entire workspace. Several tool messages changed
+between builds, and the model can sample different actions. This comparison
+does not isolate the effect of that hint.
+
+The original was a development build from before the revision. Its binary
+SHA-256 was `c336644dbb1220aad95e7b229111a6aa796e4cfba9c7fe9dc434bd14803e4183`.
+
+### Recovering from a repeated cutoff
+
+In a `guided` search run on `surgical-edit`, Qwen3-4B repeated a 3,041-character
+fragment until the harness treated the run as complete. We replayed just
+the first four responses on a fresh copy of the task. The first two called
+`list_dir` and `read_file` on the source file. The next two each used 1,024
+tokens and returned the same text. Both builds received the same first four
+requests after normalizing the random workspace suffix for each seed.
+
+For the fifth turn we made **one live call per build and seed**. We used
+seeds 7, 42, 101 and 2026, alternating build order. At this point
+[0835bbd](https://github.com/soulcloude00/harness/commit/0835bbdf61198e32fbe94b818ae7e264cf46851d)
+included the duplicate text and asked the model to continue.
+[423c288](https://github.com/soulcloude00/harness/commit/423c288a2b2c3543bc9de125ccae6510e40e04bc)
+kept one copy and asked for a focused restart. Each call still had a
+1,024-token output limit. Tools and the normal evaluator ran on the real
+task files.
+
+| Build | Live calls | Input tokens | Output tokens | Exact repeats | Checks passed |
+|---|---:|---:|---:|---:|---:|
+| `0835bbd` | 4 | 22,562 | 4,096 | 4 | 0 |
+| `423c288` | 4 | 18,358 | 4,096 | 4 | 0 |
+
+Both builds repeated the same fragment on every seed. Neither called a
+tool on the live turn. The restart saved 1,051 input tokens per request
+and classified the result as incomplete at the turn limit. The older
+build recorded four completions. A better stop reason did not fix the file.
+This replay isolates the next response to one failure. It is separate from
+the full task results.
+
+### Check these results
+
+Run `python3 -I -B docs/benchmarks/check_repair.py` from this checkout.
+The [checker](benchmarks/check_repair.py) uses the Python standard library.
+It checks task and seed coverage, replays the selection rule and recomputes
+the totals. Verifying a solve itself requires the original submission and
+the evaluator.
+
+- The [109 repair attempts](benchmarks/qwen3-4b-repair.csv) cover selection
+  (`linecheck`), HumanEval (`human`), the fresh repository comparison
+  (`retest`) and the two builds (`pair-original` and `pair-revised`). Each
+  row records the independent check (`passed`), how the agent stopped
+  (`end`), turns, reported tokens and any transport timeouts. Candidate IDs
+  are local to a study.
+- The [eight cutoff calls](benchmarks/qwen3-4b-cutoff.csv) are a separate
+  diagnostic. Their token counts cover the live turn only. `duplicate_text`
+  means an exact repeat. `executed_tools` counts dispatched calls, including
+  any that failed. All rows omit prompts, source code and model output.
+
 ## Local Qwen3-4B pilot
 
 On `coding.jsonl` the search nominated a change to `guided` that enabled `finish_check`.

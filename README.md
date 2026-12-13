@@ -67,6 +67,9 @@ Open `/theme` and move with **↑** and **↓** to preview. **Enter** saves your
 | `sakura` | Light paper, pink petals and a snow-capped mountain |
 | `terminal` | Your terminal's own palette and background |
 
+[Compare all six illustrated themes](docs/images/arh-scenes.png). The gallery shows
+the colors captured from `arh --endpoint demo` in a 180 × 46 terminal.
+
 ![Interactive theme picker with live color swatches](docs/images/themes.png)
 
 Use a true-color terminal with Unicode block characters for the illustrated themes.
@@ -270,7 +273,9 @@ keep chatting. `/improve stop` cancels the search. For an offline walkthrough wi
   `/improve compare` to test the available presets and your current harness.
   For a smaller paired run, try `/improve plan compare guided` and `/improve compare guided`.
   For the larger repository suite, `/improve plan compare hard guided` shows the cost in
-  task runs before you start. Every harness gets fresh attempts on all tasks. `/improve insights` shows where their results differ.
+  task runs before you start. Every harness gets fresh attempts on all tasks.
+  `/improve insights` shows where their results differ. See [the Qwen3-4B runs](docs/BENCHMARKS.md#selecting-a-repair-configuration)
+  for a case where a search lead disappeared on fresh tasks.
 - **Learn from failures.** The search compares `flow`, `guided` and your current harness. A proposer
   can inspect search traces, suggest a setting, or submit tools and hooks as scripts. Each round
   updates which strategies to try next. The model weights stay fixed.

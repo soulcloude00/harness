@@ -1,0 +1,9 @@
+seed,build,end,passed,prompt_tokens,completion_tokens,duplicate_text,executed_tools
+7,before,completed,0,5637,1024,1,0
+7,after,turn limit,0,4586,1024,1,0
+42,after,turn limit,0,4590,1024,1,0
+42,before,completed,0,5641,1024,1,0
+101,before,completed,0,5643,1024,1,0
+101,after,turn limit,0,4592,1024,1,0
+2026,after,turn limit,0,4590,1024,1,0
+2026,before,completed,0,5641,1024,1,0
