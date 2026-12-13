@@ -13,6 +13,9 @@ pub(super) const NAME: &str = "submit_change";
 const SETTINGS: &[&str] = &[
     "prompt_appendix",
     "finish_check",
+    "plan_first",
+    "edit_guidance",
+    "relative_workspace",
     "max_repeated_calls",
     "meter",
     "bootstrap",
@@ -127,6 +130,26 @@ mod tests {
     use crate::evolve::{Scratch, add_candidate};
 
     #[test]
+    fn optional_settings_can_be_submitted_without_rewriting_the_configuration() {
+        let root = Scratch::new("optional-settings").unwrap();
+        std::fs::create_dir(root.0.join("proposals")).unwrap();
+        add_candidate(&root.0, &HarnessConfig::guided(), None).unwrap();
+        let handler = Submission::new(&root.0, "c000", 3);
+        for setting in ["plan_first", "edit_guidance", "relative_workspace"] {
+            let change = |value: &str| Change {
+                setting: setting.into(),
+                value: value.into(),
+                notes: "test".into(),
+            };
+            assert!(handler.submit(change("1")).is_err());
+            assert!(handler.submit(change("false")).is_err());
+            handler.submit(change("true")).unwrap();
+        }
+        assert_eq!(proposal_files(&root.0).len(), 3);
+        assert_eq!(candidates(&root.0).len(), 1);
+    }
+
+    #[test]
     fn typed_changes_are_validated_before_drawing_a_slot_and_confined_to_proposals() {
         let root = Scratch::new("submission-test").unwrap();
         std::fs::create_dir(root.0.join("proposals")).unwrap();
@@ -145,6 +168,7 @@ mod tests {
             ("compact_to", "1.2"),
             ("compact_at", "0.01"),
             ("meter", "true"),
+            ("edit_guidance", "true"), // Requires guided tools.
             ("finish_check", "on"),
             ("max_repeated_calls", "false"),
         ] {

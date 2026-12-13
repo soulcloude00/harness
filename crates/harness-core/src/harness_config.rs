@@ -52,6 +52,10 @@ pub struct HarnessConfig {
     pub prompt_appendix: String,
     /// Inject a snapshot of the workspace and toolchain into the system prompt.
     pub bootstrap: bool,
+    /// Show `.` in the workspace header and snapshot to keep the prompt stable
+    /// across fresh task directories. File tools still use the real root.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub relative_workspace: bool,
     /// Facts-only status line after each turn.
     pub meter: bool,
     /// Ask for evidence once before a tool-using task finishes. Unattended
@@ -175,6 +179,7 @@ impl HarnessConfig {
             system_prompt: None,
             prompt_appendix: String::new(),
             bootstrap: true,
+            relative_workspace: false,
             meter: false,
             finish_check: false,
             edit_guidance: false,
@@ -207,6 +212,7 @@ impl HarnessConfig {
             system_prompt: None,
             prompt_appendix: String::new(),
             bootstrap: true,
+            relative_workspace: false,
             meter: true,
             finish_check: false,
             edit_guidance: false,
@@ -469,13 +475,21 @@ impl HarnessConfig {
             prompt.push_str("\n\n");
             prompt.push_str(self.prompt_appendix.trim());
         }
+        let shown = if self.relative_workspace {
+            Path::new(".")
+        } else {
+            root
+        };
         prompt.push_str(&format!(
             "\n\n# This workspace\n\nWorkspace root: {}",
-            root.display()
+            shown.display()
         ));
+        if self.relative_workspace {
+            prompt.push_str(" (use relative paths)");
+        }
         if self.bootstrap {
             prompt.push_str("\n\n");
-            prompt.push_str(&environment_snapshot(root));
+            prompt.push_str(&workspace_snapshot(root, shown));
         }
         if self.project_notes
             && let Some(notes) = project_notes(root)
@@ -757,6 +771,12 @@ impl HarnessConfig {
             "workspace snapshot in the prompt",
             base.bootstrap,
             self.bootstrap,
+            &mut out,
+        );
+        flag(
+            "show the workspace as . in the prompt",
+            base.relative_workspace,
+            self.relative_workspace,
             &mut out,
         );
         flag(
@@ -1150,11 +1170,15 @@ fn memory_limit() -> Option<(u64, bool)> {
 }
 
 pub fn environment_snapshot(root: &Path) -> String {
+    workspace_snapshot(root, root)
+}
+
+fn workspace_snapshot(root: &Path, shown: &Path) -> String {
     let mut lines = vec![format!(
         "Environment (collected at start): {} {}, workspace {}",
         std::env::consts::OS,
         std::env::consts::ARCH,
-        root.display()
+        shown.display()
     )];
     if let Ok(entries) = std::fs::read_dir(root) {
         let mut names: Vec<String> = entries
@@ -1949,6 +1973,47 @@ mod tests {
             .execute(&bash("echo a; sleep 5", json!({"timeout_s": 1})))
             .unwrap();
         assert_eq!(out, "a\n[timed out after 1s]");
+    }
+
+    #[test]
+    fn relative_workspace_keeps_the_prompt_stable_across_checkouts() {
+        let roots = [temp_root(), temp_root()];
+        for root in &roots {
+            std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+            std::fs::write(root.join("AGENTS.md"), "Run the local checks.").unwrap();
+        }
+        for mut config in [HarnessConfig::guided(), HarnessConfig::flow()] {
+            let original = config.clone();
+            assert!(
+                serde_json::to_value(&config)
+                    .unwrap()
+                    .get("relative_workspace")
+                    .is_none()
+            );
+            for bootstrap in [true, false] {
+                config.bootstrap = bootstrap;
+                config.relative_workspace = false;
+                let path = roots[0].to_string_lossy();
+                assert!(config.system_prompt(&roots[0]).contains(path.as_ref()));
+                config.relative_workspace = true;
+                let prompt = config.system_prompt(&roots[0]);
+                assert_eq!(prompt, config.system_prompt(&roots[1]));
+                assert!(prompt.contains("Workspace root: . (use relative paths)"));
+                assert!(!prompt.contains(path.as_ref()));
+                assert_eq!(prompt.contains("Project: Rust (cargo)"), bootstrap);
+                assert!(prompt.contains("Run the local checks."));
+            }
+            config.bootstrap = original.bootstrap;
+            assert_eq!(config.changes_from(&original).len(), 1);
+            let json = serde_json::to_string(&config).unwrap();
+            assert_eq!(
+                serde_json::from_str::<HarnessConfig>(&json).unwrap(),
+                config
+            );
+        }
+        for root in roots {
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

@@ -60,9 +60,9 @@ pub(super) fn study_key(
     comparison: Option<&str>,
 ) -> String {
     let values = serde_json::json!({
-        // Earlier scores used a different cutoff recovery policy or
-        // counted partial usage after a lost model response as complete.
-        "protocol": 7,
+        // Keep studies with older search feedback, proposer settings or
+        // response recovery policies separate from fresh measurements.
+        "protocol": 8,
         // A direct comparison measures all seeds afresh. Its held-out results
         // and search traces must never become inputs to another optimization.
         "comparison": comparison,

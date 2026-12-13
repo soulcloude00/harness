@@ -86,7 +86,7 @@ impl EditGuidance {
             }
             "read_file" if matches!(self.progress, Progress::Start | Progress::Exploring) => {
                 self.progress = Progress::Read;
-                if output.contains("pass offset/limit to read more]") {
+                if crate::workspace::is_partial_read(output) {
                     return Some("Partial read. Search for the relevant lines and make a targeted edit. For large data files process the whole file with a script.".into());
                 }
                 Some("For a requested fix, follow the specification. Make a targeted edit or use write_file for a complete replacement. Code in chat will not be saved.".into())

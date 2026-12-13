@@ -47,6 +47,7 @@ fn settings(config: &HarnessConfig) -> Result<Value, String> {
     let mut value = serde_json::to_value(config).map_err(|e| e.to_string())?;
     value["edit_guidance"] = json!(config.edit_guidance);
     value["plan_first"] = json!(config.plan_first);
+    value["relative_workspace"] = json!(config.relative_workspace);
     Ok(value)
 }
 
@@ -219,6 +220,13 @@ fn probe(
                 "The trace needed context recovery or repeated a large read. Test smaller observations.",
             );
         }
+        if signal.absolute_paths >= 2 {
+            change(
+                "relative_workspace",
+                json!(true),
+                "The agent used absolute paths in several file calls. Test whether a relative workspace header reduces copying and path errors.",
+            );
+        }
     }
     match plan.policy.tactic {
         Tactic::Repair => {
@@ -292,6 +300,11 @@ fn probe(
         }
         Tactic::Ablate => {
             change(
+                "relative_workspace",
+                json!(false),
+                "Measure whether showing the full workspace path helps.",
+            );
+            change(
                 "plan_first",
                 json!(false),
                 "Measure the effect of skipping the initial tool-free draft.",
@@ -332,6 +345,7 @@ fn probe(
                 "prompt_appendix",
                 "edit_guidance",
                 "plan_first",
+                "relative_workspace",
                 "finish_check",
                 "bootstrap",
                 "meter",
@@ -374,6 +388,7 @@ fn probe(
 struct TraceSignal {
     completed: bool,
     unchanged_streak: usize,
+    absolute_paths: usize,
     failed_tool: Option<String>,
     no_edit: bool,
     unchecked_edit: bool,
@@ -457,6 +472,23 @@ fn inspect_tools(session: &SessionLog) -> TraceSignal {
                 tool,
                 arguments,
             } => {
+                // A path in source text or a command is not a file tool argument.
+                if matches!(
+                    tool.as_str(),
+                    "read_file"
+                        | "write_file"
+                        | "edit_file"
+                        | "replace_lines"
+                        | "list_dir"
+                        | "glob"
+                        | "grep"
+                ) && arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|path| Path::new(path).is_absolute())
+                {
+                    signal.absolute_paths += 1;
+                }
                 calls.insert((tool, arguments.to_string()));
                 if pending.replace((call_id, tool, arguments)).is_some() {
                     previous = None;
@@ -531,6 +563,12 @@ fn inspect_tools(session: &SessionLog) -> TraceSignal {
     signal.plan_without_action = planned && signal.completed && calls.is_empty();
     if signal.plan_without_action {
         signal.summary.push_str(" · draft without tool use");
+    }
+    if signal.absolute_paths >= 2 {
+        signal.summary.push_str(&format!(
+            " · {} file calls with absolute paths",
+            signal.absolute_paths
+        ));
     }
     if signal.duplicate_reads > 0 {
         signal.summary.push_str(&format!(
@@ -844,6 +882,69 @@ mod tests {
         assert!(config.edit_guidance);
         assert_eq!(changed, ["edit_guidance"]);
         assert_eq!(fields(&config, &parent.config).unwrap(), changed);
+    }
+
+    #[test]
+    fn repeated_absolute_file_arguments_can_trigger_a_relative_workspace_probe() {
+        let (root, _) = setup();
+        add_candidate(&root.0, &HarnessConfig::guided(), None).unwrap();
+        let parent = candidates(&root.0).pop().unwrap();
+        let plan = Plan {
+            policy: Policy {
+                tactic: Tactic::Economize,
+                field: None,
+            },
+            parent: parent.id.clone(),
+            donor: None,
+            learned_from: None,
+            task: "case".into(),
+            run: 0,
+            evidence: "file paths".into(),
+        };
+        let mut log = SessionLog::new();
+        let absolute = root.0.canonicalize().unwrap().join("long-name.rs");
+        for (id, tool, args) in [
+            ("1", "read_file", json!({"path": "long-name.rs"})),
+            (
+                "2",
+                "write_file",
+                json!({"path":"note", "content": absolute}),
+            ),
+            ("3", "custom_tool", json!({"path": absolute})),
+            ("4", "read_file", json!({"path": absolute})),
+            ("5", "grep", json!({"path": absolute, "pattern": "main"})),
+        ] {
+            log.record(EventKind::ToolCall {
+                call_id: id.into(),
+                tool: tool.into(),
+                arguments: args,
+            });
+            log.record(EventKind::ToolResult {
+                call_id: id.into(),
+                tool: tool.into(),
+                ok: true,
+                output: String::new(),
+                truncated: false,
+            });
+            if id == "4" {
+                let signal = inspect_tools(&log);
+                assert_eq!(signal.absolute_paths, 1);
+                let edit = probe(&plan, &parent, &[], &signal).unwrap();
+                assert!(edit["changes"].get("relative_workspace").is_none());
+            }
+        }
+        let signal = inspect_tools(&log);
+        assert!(signal.summary.contains("2 file calls with absolute paths"));
+        assert!(!signal.summary.contains("long-name.rs"));
+        let edit = probe(&plan, &parent, &[], &signal).unwrap();
+        assert_eq!(edit["changes"], json!({"relative_workspace": true}));
+        let path = root.0.join("proposals/relative.json");
+        fs::write(&path, edit.to_string()).unwrap();
+        let (_, config, fields) = register(&root.0, &path, &parent, &Default::default()).unwrap();
+        assert!(config.relative_workspace);
+        assert_eq!(fields, ["relative_workspace"]);
+        let next = probe(&plan, &parent, &candidates(&root.0), &signal).unwrap();
+        assert!(next["changes"].get("relative_workspace").is_none());
     }
 
     #[test]

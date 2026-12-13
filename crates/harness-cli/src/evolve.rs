@@ -1223,6 +1223,7 @@ const SCHEMA: &str = r#"- name: string
 - system_prompt: string or null (replaces the mode's prompt)
 - prompt_appendix: string (added after the prompt; best place for targeted guidance, <= 8000 chars)
 - bootstrap, meter, self_managed_context: bool
+- relative_workspace: bool (show . and suggest relative paths in place of the full workspace path in the prompt)
 - plan_first: bool (use one of the available turns to draft a solution before enabling tools)
 - finish_check: bool (ask the model to verify its work once before finishing a tool-using task)
 - edit_guidance: bool (guided with read_file, write_file and shell. Give feedback after edits and ask about missing checks.)

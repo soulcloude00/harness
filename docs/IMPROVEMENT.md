@@ -61,10 +61,13 @@ An empty reasoning reply can retry within the configured output budget. When a
 text response uses at least 98% of that budget, the harness can ask the model
 to continue. If the next response hits that threshold and exactly repeats the
 last fragment (at least 256 bytes), the harness keeps one copy and counts both
-responses. It asks once for a shorter answer or one focused action. A repeated
-cutoff after that restart ends the run as incomplete. Recovery uses the same
-turn and spend limits. The optimizer can test shorter response instructions
-when a search trace shows a restart.
+responses. It asks once for a shorter answer or one focused action. If the
+last observation was a partial file read and search is available, it suggests
+a short `grep` pattern to locate the next lines to read. The model chooses
+the action. All permission and approval checks still apply.
+A repeated cutoff after that restart ends the run as incomplete.
+Recovery uses the same turn and spend limits. The optimizer can test
+shorter response instructions when a search trace shows a restart.
 
 Stopping cancels active model requests. A running tool or check may take until its
 own timeout to finish.
@@ -162,7 +165,20 @@ for that field. It gets no inherited reward. Each new experiment must earn its o
 The proposer gets a temporary, search-only view with raw traces, check logs, configs, scripts
 and scores. The evaluator records changes to declared solution files before running the check.
 The proposer has no shell. It can call `submit_change` with a setting, value and hypothesis,
-or use `write_file` under `proposals/`. A small edit can inherit the named parent.
+or use `write_file` under `proposals/`. The tool accepts each of the
+[experimental settings](#experimental-repair-settings) individually and checks
+compatibility with the parent's tools before saving. A call to `submit_change`
+uses a string for the value.
+
+```json
+{
+  "setting": "relative_workspace",
+  "value": "true",
+  "notes": "Several file calls copied the entire workspace path."
+}
+```
+
+A small edit on disk can inherit the named parent.
 
 ```json
 {
@@ -178,6 +194,9 @@ If a completed proposal round supplies nothing, the evaluator may spend one unus
 one setting. For example, three consecutive calls with identical arguments and complete,
 unchanged results can trigger a test of a two-call limit. This leaves room for one recheck.
 Reruns separated by an edit, changing poll results and truncated output do not qualify.
+Two or more built-in file calls with absolute path arguments can trigger a test
+of `relative_workspace`. The search counts path arguments directly, ignoring
+strings inside commands and source code.
 The probe is recorded separately. The empty model round still earns zero.
 
 This design draws on [Meta-Harness](https://arxiv.org/abs/2603.28052) for trace access and
@@ -258,6 +277,12 @@ The demo is a smoke test. Choose a coding model to measure solves.
 The following booleans default to `false`. Enable one at a time to isolate its
 effect. Run the same tasks with the same model, sampling settings and budget.
 
+- `relative_workspace` displays `.` as the root in the built-in prompt and
+  environment snapshot. It asks the model to use relative paths. Copies of
+  the same task can have identical starting prompts even when each one gets a
+  different temporary directory. Tools keep their real working directory,
+  file access checks and sandbox. Project notes, commands, hooks and tool
+  output can still contain absolute paths.
 - `edit_guidance` requires guided mode with `read_file`, `write_file` and `shell`.
   It can flag an unverified edit, a missing Python or Node dependency, an assertion
   failure or a test run that discovered zero tests. It offers at most one extra reminder

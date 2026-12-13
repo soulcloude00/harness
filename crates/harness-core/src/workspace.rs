@@ -48,10 +48,19 @@ const MAX_WALK_FILES: usize = 50_000;
 const MAX_GREP_BYTES: u64 = 2 * 1024 * 1024;
 /// Default line window for `read_file`.
 const DEFAULT_READ_LINES: usize = 400;
+const PAGE_SUFFIX: &str = "; pass offset/limit to read more]";
 /// Largest folder notes file attached to a read (the rest is a read away).
 const FOLDER_NOTES_MAX_CHARS: usize = 16_000;
 /// Lines longer than this are clipped in tool output.
 const MAX_LINE_CHARS: usize = 400;
+
+/// Detect the page footer, including when followed by folder notes or a meter.
+/// Source lines start with a number and cannot impersonate this footer.
+pub(crate) fn is_partial_read(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.starts_with("[lines ") && line.ends_with(PAGE_SUFFIX))
+}
 
 /// Status of one plan item.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -227,9 +236,7 @@ impl WorkspaceTools {
             self.pages.insert(path.clone(), offset..=end);
         }
         if offset > 1 || end < total {
-            out.push_str(&format!(
-                "[lines {offset}-{end} of {total}; pass offset/limit to read more]\n"
-            ));
+            out.push_str(&format!("[lines {offset}-{end} of {total}{PAGE_SUFFIX}\n"));
         }
         if let Some(notes) = self.folder_notes(&path) {
             out.push_str(&notes);
@@ -790,7 +797,8 @@ impl WorkspaceTools {
             }
             if files.is_empty() && filter.is_some() {
                 out.push_str(". No files passed the glob filter.");
-            } else if base != self.root {
+            } else if files.is_empty() && base != self.root {
+                // A real content miss is not evidence of a wrong directory.
                 out.push_str(". Omit `path` to search from the workspace root.");
             }
         } else {
@@ -1406,6 +1414,10 @@ mod tests {
         assert!(out.contains("     4\tline 4"));
         assert!(!out.contains("line 5"));
         assert!(out.contains("[lines 3-4 of 10"));
+        assert!(is_partial_read(&out));
+        assert!(!is_partial_read(
+            "     1\t[lines 3-4 of 10; pass offset/limit to read more]\n"
+        ));
     }
 
     #[test]
@@ -1709,6 +1721,10 @@ mod tests {
             .set_len(MAX_GREP_BYTES + 1)
             .unwrap();
         let ws = tools(&root);
+        let named = ws
+            .grep(&json!({"path": "code", "pattern": "none"}))
+            .unwrap();
+        assert_eq!(named, "no matches for `none` in 1 file under code");
         let miss = ws.grep(&json!({"pattern": "none"})).unwrap();
         assert!(
             miss.contains("1 file under .") && miss.contains("2 skipped"),

@@ -1027,7 +1027,7 @@ impl<'a> Agent<'a> {
                 continuation.attempts += 1;
                 continuation.restarting = repeated;
                 let (reason, prompt) = if repeated {
-                    ("repeated_cutoff", RESTART_NUDGE)
+                    ("repeated_cutoff", restart_nudge(&transcript, offered))
                 } else {
                     ("output_truncated", TRUNCATED_NUDGE)
                 };
@@ -1919,6 +1919,36 @@ impl Continuation {
         self.last_bytes = text.len();
         false
     }
+}
+
+const SEARCH_RESTART_NUDGE: &str = "[harness] The continuation repeated a cut-off answer after a \
+partial file read. For a file change, call grep now with a short pattern to locate the target. \
+Read only the relevant lines. Keep code out of chat. Otherwise give a brief answer from scratch.";
+
+/// Only redirect a stalled continuation immediately following a paged read.
+/// Later user instructions, intervening calls and disabled tools take precedence.
+fn restart_nudge(transcript: &Transcript, tools: &ToolRegistry) -> &'static str {
+    if let [
+        ..,
+        TranscriptItem::ToolResult {
+            tool,
+            ok: true,
+            output,
+            ..
+        },
+        TranscriptItem::Assistant { tool_calls, .. },
+        TranscriptItem::User { text },
+    ] = transcript.items.as_slice()
+        && text == TRUNCATED_NUDGE
+        && tool_calls.is_empty()
+        && tool == "read_file"
+        && tools.decide("grep") != Permission::Deny
+        && tools.decide("read_file") != Permission::Deny
+        && crate::workspace::is_partial_read(output)
+    {
+        return SEARCH_RESTART_NUDGE;
+    }
+    RESTART_NUDGE
 }
 
 const RESTART_NUDGE: &str = "[harness] The continuation repeated the same cut-off text. \
@@ -3184,6 +3214,46 @@ mod tests {
                 .all(|r| r.generation.stop.max_tokens == 1024)
         );
         assert_eq!(run.usage.output_tokens, 2049);
+    }
+
+    #[test]
+    fn only_a_stalled_page_read_with_search_available_suggests_a_targeted_lookup() {
+        let mut history = Transcript::new();
+        history.push(TranscriptItem::Assistant {
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![call("a", "read_file")],
+        });
+        history.push(TranscriptItem::ToolResult {
+            call_id: "a".into(),
+            tool: "read_file".into(),
+            ok: true,
+            truncated: false,
+            output: "     1\ta\n[lines 1-1 of 20; pass offset/limit to read more]\n[meter]".into(),
+        });
+        history.push(TranscriptItem::Assistant {
+            text: "unfinished".repeat(40),
+            reasoning: String::new(),
+            tool_calls: vec![],
+        });
+        history.push_nudge("output_truncated", TRUNCATED_NUDGE);
+        let mut tools = registry();
+        assert_eq!(restart_nudge(&history, &tools), RESTART_NUDGE);
+        let grep = ToolSpec::new("grep", "Find text", serde_json::json!({}));
+        tools.register(grep.clone().with_permission(Permission::Deny));
+        assert_eq!(restart_nudge(&history, &tools), RESTART_NUDGE);
+        tools.register(grep.with_permission(Permission::Allow));
+        assert_eq!(restart_nudge(&history, &tools), SEARCH_RESTART_NUDGE);
+
+        let mut new_turn = history.clone();
+        new_turn.push(TranscriptItem::User {
+            text: "new task".into(),
+        });
+        assert_eq!(restart_nudge(&new_turn, &tools), RESTART_NUDGE);
+        if let TranscriptItem::ToolResult { output, .. } = &mut history.items[1] {
+            *output = "     1\ta\n".into();
+        }
+        assert_eq!(restart_nudge(&history, &tools), RESTART_NUDGE);
     }
 
     #[test]
