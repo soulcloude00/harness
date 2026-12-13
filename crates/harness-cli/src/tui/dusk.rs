@@ -66,6 +66,13 @@ fn ridge(x: f32, seed: i32) -> f32 {
     noise(i, seed) * (1.0 - f) + noise(i + 1, seed) * f
 }
 
+/// A one-channel RGB change resends the whole terminal cell. Round just the
+/// moving light, leaving the underlying gradients at full colour precision.
+/// Six steps between ramp stops keep the largest change to a few RGB levels.
+fn moving_light(value: f32) -> f32 {
+    (value * 6.).round() / 6.
+}
+
 pub(super) fn mix(a: Color, b: Color, t: f32) -> Color {
     let (Color::Rgb(r, g, b), Color::Rgb(x, y, z)) = (a, b) else {
         return a;
@@ -146,7 +153,7 @@ impl Landscape {
                 return self.ramp[15];
             }
             if letter(col.saturating_sub(1), row.saturating_sub(1)) {
-                return self.ramp[1];
+                return self.ramp[if self.scene == Scene::Dither { 0 } else { 1 }];
             }
         }
         self.ink(col, row, shade)
@@ -156,18 +163,19 @@ impl Landscape {
     fn aurora(&self, u: f32, v: f32) -> f32 {
         let x = u * self.width as f32;
         let y = v * self.height as f32;
-        let t = self.time * 0.23;
-        let mut shade = v * 5.;
+        let t = self.time * 0.055;
+        let mut glow = 0.;
         for (offset, phase, level) in [(0.15, 0., 5.), (0.34, 2., 8.)] {
             let center =
                 offset + (u * 8.0 + t + phase).sin() * 0.12 + (u * 17. - t + phase).cos() * 0.045;
             let wave = (v - center) * if v < center { 4.5 } else { 17. };
             let ray =
                 (0.7 + ridge(x * 0.42 + t, 22) * 0.3) * (0.75 + 0.25 * (u * 7. + phase).cos());
-            shade += (1. - wave.abs()).max(0.) * level * ray;
+            glow += (1. - wave.abs()).max(0.) * level * ray;
         }
+        let mut shade = v * 5. + moving_light(glow);
         if noise(x as i32, y as i32) > 0.985 {
-            shade += 6. + (x + t * 4.).sin();
+            shade += 6. + moving_light((x + self.time * 0.62).sin());
         }
         shade *= (v * 7.).min(1.);
         let ridge =
@@ -181,7 +189,9 @@ impl Landscape {
         }
         if v > 0.69 {
             let wave = (x * 0.29 + y * 4. + t * 2.).sin();
-            shade = (5.3 + (u * 12. + t).cos() * 2.3 + wave * 0.6) * (1. - (v - 0.69) * 2.8);
+            let fade = 1. - (v - 0.69) * 2.8;
+            let light = (u * 12. + t).cos() * 2.3 + wave * 0.6;
+            shade = 5.3 * fade + moving_light(light * fade);
         }
         let bank = (u - 0.53).abs();
         if v > 0.88 - bank * 0.65 + 0.04 * (u * 31.).sin() && bank > 0.17 + (v - 0.69) * 0.6 {
@@ -210,8 +220,11 @@ impl Landscape {
             let branch = (position.fract() - 0.5).abs();
             let spread = local * 0.78 * (0.7 + 0.3 * (local * 5.).fract());
             if v > base || (local > 0. && branch < spread) {
-                let mist = (u * 12. + self.time * 0.22 + i + v * 14.).sin() * 0.5;
-                shade = (5.5 - i * 2.4) + (v - base).max(0.) * 12. + (mist + sun) * (2. - i);
+                let mist = (u * 12. + self.time * 0.18 + i + v * 14.).sin() * 0.5;
+                shade = (5.5 - i * 2.4)
+                    + (v - base).max(0.) * 12.
+                    + sun * (2. - i)
+                    + moving_light(mist * (2. - i));
             }
         }
         shade
@@ -235,7 +248,8 @@ impl Landscape {
             };
         }
         if v > 0.7 {
-            shade = 1.2 + (v - 0.7) * 2. + (v * 210. + u * 5. + self.time * 0.46).sin() * 0.37;
+            let ripple = (v * 210. + u * 5. + self.time * 0.27).sin() * 0.37;
+            shade = 1.2 + (v - 0.7) * 2. + moving_light(ripple);
         }
         for (side, base) in [(u, 0.17), (1. - u, 0.34)] {
             let arch = base + side * 0.76 + (side * 13.).sin() * 0.06;
@@ -305,8 +319,15 @@ impl Landscape {
             let wave = (dx * 0.44 + self.time * 0.94 + y * 4.0).sin();
             let sparkle = ridge(x * 0.35 + wave * 0.38 + self.time * 0.24, row as i32);
             let beam = (1.0 - (dx + wave * 1.3).abs() / (h * (0.32 - depth * 0.14))).max(0.0);
-            shade = 3.0 + glow * 3.5 + sparkle * 1.1 + beam * (4.0 + sparkle * 7.4);
-            shade *= 1.0 - depth * 0.9;
+            let fade = 1.0 - depth * 0.9;
+            let light = (sparkle * 1.1 + beam * (4.0 + sparkle * 7.4)) * fade;
+            // The other lake scenes already quantize their light in ink().
+            shade = (3.0 + glow * 3.5) * fade
+                + if self.scene == Scene::Dusk {
+                    moving_light(light)
+                } else {
+                    light
+                };
         }
 
         // Leave the centre of the valley open for the reflection.
@@ -384,6 +405,47 @@ pub fn horizon(width: usize, time: Option<u128>, t: Theme) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_motion_preserves_the_palette_with_small_frame_diffs() {
+        // One changed half-block resends a whole terminal cell. Sample at the
+        // welcome screen's 125 ms cadence without relying on a wall clock.
+        let (width, rows) = (176, 41);
+        for scene in Scene::ALL {
+            if scene == Scene::Terminal {
+                continue;
+            }
+            let mut colors = std::collections::HashSet::new();
+            let mut changes = 0;
+            for time in [0, 1_500, 7_900, 17_340] {
+                let from = Landscape::new(scene, width, rows * 2, time);
+                let to = Landscape::new(scene, width, rows * 2, time + 125);
+                let mut changed = 0;
+                for y in 0..rows {
+                    for x in 0..width {
+                        let cell = |s: &Landscape| [s.pixel(x, y * 2), s.pixel(x, y * 2 + 1)];
+                        let before = cell(&from);
+                        if time == 0 {
+                            colors.extend(before);
+                        }
+                        changed += usize::from(before != cell(&to));
+                    }
+                }
+                let limit = if scene == Scene::Aurora { 12 } else { 6 };
+                assert!(
+                    changed * 100 < width * rows * limit,
+                    "{scene:?}: {changed} cells"
+                );
+                changes += changed;
+            }
+            assert!(changes > 0, "{scene:?} froze");
+            match scene {
+                Scene::Afterglow => assert_eq!(colors.len(), 16),
+                Scene::Dither => assert_eq!(colors.len(), 4),
+                _ => assert!(colors.len() > 350, "{scene:?} lost its smooth gradient"),
+            }
+        }
+    }
 
     #[test]
     fn animation_changes_highlights_without_redrawing_the_whole_sky() {
