@@ -60,9 +60,9 @@ pub(super) fn study_key(
     comparison: Option<&str>,
 ) -> String {
     let values = serde_json::json!({
-        // A cached score from before transport gaps were recorded could
-        // claim a token win after losing an entire model response.
-        "protocol": 6,
+        // Earlier scores used a different cutoff recovery policy or
+        // counted partial usage after a lost model response as complete.
+        "protocol": 7,
         // A direct comparison measures all seeds afresh. Its held-out results
         // and search traces must never become inputs to another optimization.
         "comparison": comparison,

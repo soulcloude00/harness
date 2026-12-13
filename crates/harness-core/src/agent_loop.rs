@@ -630,10 +630,8 @@ impl<'a> Agent<'a> {
         let mut verify_rounds = 0usize;
         let mut empty_retries = 0usize;
         let mut malformed_rounds = 0usize;
-        let mut truncations = 0usize;
+        let mut continuation = Continuation::default();
         let mut last_screen = None;
-        // Text of replies cut off at the output limit, waiting for their continuation.
-        let mut carried = String::new();
         // A new user task gets its own verification opportunity. Earlier tool
         // use in a resumed conversation must not trigger a check on a plain answer.
         let mut used_tools = false;
@@ -669,6 +667,7 @@ impl<'a> Agent<'a> {
                 .map(Steering::take)
                 .unwrap_or_default()
             {
+                continuation = Continuation::default();
                 session.record(EventKind::UserMessage { text: text.clone() });
                 transcript.push(TranscriptItem::User { text });
             }
@@ -881,20 +880,29 @@ impl<'a> Agent<'a> {
                 .iter()
                 .map(|call| self.tools.history_call(call))
                 .collect();
+            let cap = self.generation.stop.max_tokens;
+            let cutoff = !planning
+                && reply.tool_calls.is_empty()
+                && !reply.text.trim().is_empty()
+                && cap > 0
+                && reply.usage.output_tokens as usize >= cap.saturating_mul(98).div_ceil(100);
+            let repeated = continuation.append(&mut final_text, &reply.text, cutoff);
+            // The previous turn already holds this exact fragment. Account for
+            // every reply, but keep a duplicate out of chat, replay and context.
             session.record(EventKind::ModelReply {
                 request_id,
                 reasoning: reply.reasoning.clone(),
-                text: reply.text.clone(),
+                text: if repeated {
+                    String::new()
+                } else {
+                    reply.text.clone()
+                },
                 usage: reply.usage,
                 trace: reply.trace,
                 tool_calls: history_calls.clone(),
             });
             self.flush(&session);
-            if !reply.text.is_empty() {
-                // A reply continued after a cut-off is one answer, not just its last piece.
-                final_text = format!("{carried}{}", reply.text);
-            }
-            if !reply.text.is_empty() || !reply.tool_calls.is_empty() {
+            if !repeated && (!reply.text.is_empty() || !reply.tool_calls.is_empty()) {
                 transcript.push(TranscriptItem::Assistant {
                     text: reply.text.clone(),
                     tool_calls: history_calls,
@@ -949,17 +957,19 @@ impl<'a> Agent<'a> {
             {
                 empty_retries += 1;
                 let cap = self.generation.stop.max_tokens;
-                let hit_cap = cap > 0 && reply.usage.output_tokens as usize >= cap * 9 / 10;
-                // First ask for a smaller step at the same budget: doubling straight away let
-                // one task burn 16K and then 32K tokens of reasoning with nothing to show.
-                let grow = hit_cap && empty_retries > 1;
+                let hit_cap = cap > 0
+                    && reply.usage.output_tokens as usize >= cap.saturating_mul(9).div_ceil(10);
+                // Ask for a smaller step first. A retry may use spare reserved
+                // space, but cannot expand the harness's per-call output budget.
+                let ceiling = self
+                    .profile
+                    .max_output_tokens
+                    .unwrap_or(EMPTY_RETRY_MAX_TOKENS)
+                    .min(EMPTY_RETRY_MAX_TOKENS)
+                    .min(self.config.reserve_output);
+                let grow = hit_cap && empty_retries > 1 && cap < ceiling;
                 if grow {
-                    let ceiling = self
-                        .profile
-                        .max_output_tokens
-                        .unwrap_or(EMPTY_RETRY_MAX_TOKENS)
-                        .min(EMPTY_RETRY_MAX_TOKENS);
-                    self.generation.stop.max_tokens = (cap * 2).min(ceiling).max(cap);
+                    self.generation.stop.max_tokens = cap.saturating_mul(2).min(ceiling);
                 }
                 session.record(EventKind::Error {
                     message: if grow {
@@ -994,31 +1004,43 @@ impl<'a> Agent<'a> {
             if !reply.text.trim().is_empty() || !reply.tool_calls.is_empty() {
                 empty_retries = 0;
             }
-            // A text reply that stopped at the output limit was cut off, not finished: ending
-            // the run on it loses the rest of the answer (or the tool call it was leading to).
-            let cap = self.generation.stop.max_tokens;
-            if reply.tool_calls.is_empty()
-                && !reply.text.trim().is_empty()
-                && cap > 0
-                && reply.usage.output_tokens as usize >= cap * 98 / 100
-                && truncations < MAX_TRUNCATION_CONTINUES
-                && turn < last_turn
+            // Repeating the same request for a continuation can spend the rest
+            // of the run on copies of one unfinished answer.
+            if repeated
+                && (continuation.restarting
+                    || continuation.attempts >= MAX_TRUNCATION_CONTINUES
+                    || turn == last_turn)
             {
-                truncations += 1;
-                carried = final_text.clone();
+                session.record(EventKind::Error {
+                    message: "The model repeated a truncated reply. The answer is incomplete."
+                        .into(),
+                });
+                end = if turn == last_turn {
+                    EndReason::MaxTurns
+                } else {
+                    EndReason::Error
+                };
+                session.record(EventKind::TurnFinished { turn });
+                break;
+            }
+            if cutoff && continuation.attempts < MAX_TRUNCATION_CONTINUES && turn < last_turn {
+                continuation.attempts += 1;
+                continuation.restarting = repeated;
+                let (reason, prompt) = if repeated {
+                    ("repeated_cutoff", RESTART_NUDGE)
+                } else {
+                    ("output_truncated", TRUNCATED_NUDGE)
+                };
                 session.record(EventKind::Nudge {
-                    reason: "output_truncated".into(),
-                    text: TRUNCATED_NUDGE.into(),
+                    reason: reason.into(),
+                    text: prompt.into(),
                 });
-                transcript.push(TranscriptItem::User {
-                    text: TRUNCATED_NUDGE.into(),
-                });
+                transcript.push_nudge(reason, prompt);
                 session.record(EventKind::TurnFinished { turn });
                 self.flush(&session);
                 continue;
             }
-            truncations = 0;
-            carried.clear();
+            continuation = Continuation::default();
             // The user said something while this reply was being written: answer that before
             // ending the run.
             if reply.tool_calls.is_empty() && self.steering_pending() && turn < last_turn {
@@ -1244,7 +1266,7 @@ impl<'a> Agent<'a> {
             "[harness] turn {turn} | context {} tokens | total in {} (cached {}) out {} | {spend} | \
              {minutes}{limit} min elapsed",
             self.last_context,
-            usage.input_tokens + usage.cache_read_tokens,
+            usage.total_input(),
             usage.cache_read_tokens,
             usage.output_tokens,
         )
@@ -1868,9 +1890,44 @@ fn readable(reasoning: &str) -> bool {
     chars > 0 && spaces * 40 >= chars
 }
 
+/// Only treat an exact, substantial repeat of the last cut-off fragment as
+/// a stalled continuation. Shared introductions and short answers are common.
+#[derive(Default)]
+struct Continuation {
+    attempts: usize,
+    last_bytes: usize,
+    restarting: bool,
+}
+
+impl Continuation {
+    fn append(&mut self, answer: &mut String, text: &str, cutoff: bool) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if cutoff
+            && self.attempts > 0
+            && self.last_bytes == text.len()
+            && text.len() >= 256
+            && answer.ends_with(text)
+        {
+            return true;
+        }
+        if self.attempts == 0 || self.restarting {
+            answer.clear();
+        }
+        answer.push_str(text);
+        self.last_bytes = text.len();
+        false
+    }
+}
+
+const RESTART_NUDGE: &str = "[harness] The continuation repeated the same cut-off text. \
+Stop the repetition. If the task needs work in the repository, make one small tool call now. \
+Otherwise give a short, self-contained answer from scratch. Skip the analysis and examples.";
+
 /// How many cut-off replies in a row are continued.
 const MAX_TRUNCATION_CONTINUES: usize = 3;
-const TRUNCATED_NUDGE: &str = "[harness] Your reply was cut off at the output limit. Continue \
+pub(crate) const TRUNCATED_NUDGE: &str = "[harness] Your reply was cut off at the output limit. Continue \
 exactly where it stopped, without repeating what you already wrote (or make your next tool \
 call).";
 
@@ -3087,6 +3144,108 @@ mod tests {
         assert_eq!(run.end, EndReason::Completed);
         assert_eq!(run.final_text, "The answer is 42.");
         assert!(format!("{:?}", model.requests[1]).contains("cut off at the output limit"));
+    }
+
+    fn cutoff_run(replies: Vec<ModelReply>, max_turns: usize) -> (AgentRun, Vec<ModelRequest>) {
+        let tools = registry();
+        let mut model = ScriptedModel::new(replies);
+        let mut executor = RecordingExecutor::new("saved");
+        let mut approver = AutoApprove;
+        let mut generation = GenerationRequest::autoregressive();
+        generation.stop.max_tokens = 1024;
+        let run = Agent::new(
+            subq_savant_1_4(),
+            LoopConfig {
+                max_turns,
+                reserve_output: 1024,
+                finish_check: false,
+                ..LoopConfig::default()
+            },
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approver,
+        )
+        .with_generation(generation)
+        .run("write and verify", "sys");
+        (run, model.requests)
+    }
+
+    #[test]
+    fn reasoning_retries_cannot_expand_a_fixed_output_budget() {
+        let empty = ModelReply::default().with_usage(usage(1, 0, 1024));
+        let done = ModelReply::text("done").with_usage(usage(1, 0, 1));
+        let (run, requests) = cutoff_run(vec![empty.clone(), empty, done], 3);
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.generation.stop.max_tokens == 1024)
+        );
+        assert_eq!(run.usage.output_tokens, 2049);
+    }
+
+    #[test]
+    fn exact_repetition_at_the_output_limit_recovers_without_replaying_the_fragment() {
+        let text = "A long draft that ran out of room. ".repeat(90);
+        let cut = ModelReply::text(&text).with_usage(usage(100, 0, 1024));
+        let action = ModelReply::default()
+            .with_tool_call(call("c", "write_file"))
+            .with_usage(usage(100, 0, 10));
+        let done = ModelReply::text("saved").with_usage(usage(100, 0, 4));
+        let (run, requests) = cutoff_run(vec![cut.clone(), cut, action, done], 6);
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(run.final_text, "saved");
+        assert_eq!(run.usage.output_tokens, 2062);
+        assert_eq!(run.session.usage_totals(), run.usage);
+        assert_eq!(run.session.tool_call_count(), 1);
+        assert!(run.cost.is_some());
+        let recovery = &requests[2].transcript;
+        assert!(
+            matches!(recovery.items.last(), Some(TranscriptItem::User { text }) if text == RESTART_NUDGE)
+        );
+        for transcript in [recovery, &Transcript::from_session(&run.session)] {
+            assert!(!transcript.items.iter().any(|item| matches!(
+                item, TranscriptItem::User { text } if text == TRUNCATED_NUDGE
+            )));
+            let copies = transcript
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item, TranscriptItem::Assistant { text: piece, .. } if piece == &text
+                    )
+                })
+                .count();
+            assert_eq!(copies, 1);
+        }
+    }
+
+    #[test]
+    fn an_exact_repeat_gets_one_restart_within_the_original_turn_budget() {
+        let text = "重複した未完の断片".repeat(40);
+        let cut = ModelReply::text(&text).with_usage(usage(1, 0, 1024));
+        let short = ModelReply::text("brief answer").with_usage(usage(1, 0, 3));
+        let (run, _) = cutoff_run(vec![cut.clone(), cut.clone(), short], 3);
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(run.final_text, "brief answer");
+        for (turns, count, expected) in [(2, 2, EndReason::MaxTurns), (8, 3, EndReason::Error)] {
+            let (run, requests) = cutoff_run(vec![cut.clone(); 3], turns);
+            assert_eq!(run.end, expected);
+            assert_eq!(run.final_text, text);
+            assert_eq!(requests.len(), count);
+            assert_eq!(run.usage.output_tokens, count as u64 * 1024);
+        }
+    }
+
+    #[test]
+    fn overlapping_but_distinct_cutoffs_keep_their_text() {
+        let common = "same introduction ".repeat(60);
+        let first = ModelReply::text(format!("{common}A")).with_usage(usage(0, 0, 1024));
+        let second = ModelReply::text(format!("{common}B")).with_usage(usage(0, 0, 1024));
+        let (run, _) = cutoff_run(vec![first, second, ModelReply::text("!")], 3);
+        assert_eq!(run.final_text, format!("{common}A{common}B!"));
     }
 
     #[test]

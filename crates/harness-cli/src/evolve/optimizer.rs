@@ -201,6 +201,15 @@ fn probe(
                 "Three or more consecutive calls returned the same result. Allow one recheck before interrupting a loop.",
             );
         }
+        if signal.cutoff_restarts > 0 {
+            change(
+                "prompt_appendix",
+                guidance(
+                    "Keep each response small. Refer to existing code by file and line instead of copying it into chat. When editing, issue one focused tool call and check its result before moving on.",
+                ),
+                "The model restarted after repeating a cut-off reply. Test shorter responses without increasing the output budget.",
+            );
+        }
         if signal.overflow_retries > 0 || signal.duplicate_reads > 0 {
             change(
                 "prompt_appendix",
@@ -371,6 +380,7 @@ struct TraceSignal {
     empty_suites: usize,
     duplicate_reads: usize,
     overflow_retries: usize,
+    cutoff_restarts: usize,
     plan_without_action: bool,
     summary: String,
     excerpt: String,
@@ -425,6 +435,9 @@ fn inspect_tools(session: &SessionLog) -> TraceSignal {
     for event in &session.events {
         match &event.kind {
             EventKind::Nudge { reason, .. } if reason == "plan_first" => planned = true,
+            EventKind::Nudge { reason, .. } if reason == "repeated_cutoff" => {
+                signal.cutoff_restarts += 1;
+            }
             EventKind::Compaction {
                 action,
                 section_ids,
@@ -523,6 +536,12 @@ fn inspect_tools(session: &SessionLog) -> TraceSignal {
         signal.summary.push_str(&format!(
             " · {}",
             crate::plural(signal.duplicate_reads, "duplicate large read")
+        ));
+    }
+    if signal.cutoff_restarts > 0 {
+        signal.summary.push_str(&format!(
+            " · {} after a repeated cutoff",
+            crate::plural(signal.cutoff_restarts, "restart")
         ));
     }
     if signal.overflow_retries > 0 {
@@ -952,6 +971,26 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("relevant line ranges")
+        );
+
+        let mut log = SessionLog::new();
+        log.record(EventKind::Nudge {
+            reason: "output_truncated".into(),
+            text: "continue".into(),
+        });
+        assert_eq!(inspect_tools(&log).cutoff_restarts, 0);
+        log.record(EventKind::Nudge {
+            reason: "repeated_cutoff".into(),
+            text: "restart".into(),
+        });
+        let signal = inspect_tools(&log);
+        assert!(signal.summary.contains("1 restart after a repeated cutoff"));
+        let edit = probe(&plan, &parent, &[], &signal).unwrap();
+        assert!(
+            edit["changes"]["prompt_appendix"]
+                .as_str()
+                .unwrap()
+                .contains("one focused tool call")
         );
     }
 

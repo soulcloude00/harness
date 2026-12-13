@@ -94,6 +94,17 @@ impl Transcript {
         self.items.push(item);
     }
 
+    /// The model should see one next step. A restart supersedes the earlier
+    /// continuation prompt when the reply between them was an exact repeat.
+    pub(crate) fn push_nudge(&mut self, reason: &str, text: &str) {
+        if reason == "repeated_cutoff"
+            && matches!(self.items.last(), Some(TranscriptItem::User { text }) if text == crate::agent_loop::TRUNCATED_NUDGE)
+        {
+            self.items.pop();
+        }
+        self.push(TranscriptItem::User { text: text.into() });
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -255,9 +266,7 @@ impl Transcript {
                         text: crate::agent_loop::verification_feedback(output),
                     });
                 }
-                EventKind::Nudge { text, .. } => {
-                    transcript.push(TranscriptItem::User { text: text.clone() });
-                }
+                EventKind::Nudge { reason, text } => transcript.push_nudge(reason, text),
                 EventKind::Approval {
                     call_id,
                     tool,

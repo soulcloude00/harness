@@ -57,6 +57,15 @@ format. In the Rust benchmark API, `Attempt.cost` and `BenchmarkRun.cost` are
 now optional. An explicit zero is still a valid price. Use `known_cost()` for
 comparisons and `total_cost()` only for the reported subtotal.
 
+An empty reasoning reply can retry within the configured output budget. When a
+text response uses at least 98% of that budget, the harness can ask the model
+to continue. If the next response hits that threshold and exactly repeats the
+last fragment (at least 256 bytes), the harness keeps one copy and counts both
+responses. It asks once for a shorter answer or one focused action. A repeated
+cutoff after that restart ends the run as incomplete. Recovery uses the same
+turn and spend limits. The optimizer can test shorter response instructions
+when a search trace shows a restart.
+
 Stopping cancels active model requests. A running tool or check may take until its
 own timeout to finish.
 
