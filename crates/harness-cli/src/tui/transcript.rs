@@ -261,7 +261,14 @@ pub fn tool_title(name: &str, args: &Value) -> (String, String) {
     };
     match name {
         "shell" | "bash" => ("Bash".into(), field("command").replace('\n', " ⏎ ")),
-        "computer_screenshot" => ("Screenshot".into(), "Cua desktop".into()),
+        "computer_screenshot" => (
+            "Screenshot".into(),
+            match crate::cua::screenshot_delay(args) {
+                Ok(0) => "Cua desktop".into(),
+                Ok(ms) => format!("Cua desktop after {ms} ms"),
+                Err(_) => "Invalid arguments".into(),
+            },
+        ),
         "computer" => ("Desktop".into(), crate::cua::input_summary(args)),
         "read_file" => ("Read".into(), field("path")),
         "write_file" => ("Write".into(), field("path")),

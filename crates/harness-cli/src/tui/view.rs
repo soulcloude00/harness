@@ -262,10 +262,14 @@ fn approval(frame: &mut Frame, app: &mut App, area: Rect) -> u16 {
                 crate::cua::input_summary(&call.arguments)
             )
         } else {
-            format!("Share the screen of {}", target.name())
+            match crate::cua::screenshot_delay(&call.arguments) {
+                Ok(0) => format!("Share the screen of {}", target.name()),
+                Ok(ms) => format!("Wait {ms} ms, then share the screen of {}", target.name()),
+                Err(_) => format!("Invalid screenshot request for {}", target.name()),
+            }
         };
         let mut body = format!("{action} with {}/{}.", app.spec.endpoint, app.spec.model);
-        if call.name == "computer" || call.arguments != serde_json::json!({}) {
+        if call.name == "computer" || crate::cua::screenshot_delay(&call.arguments).is_err() {
             body.push('\n');
             body.push_str(&serde_json::to_string_pretty(&call.arguments).unwrap_or_default());
         }
@@ -616,29 +620,53 @@ pub fn draw_input(
     ));
 }
 
+/// Keep both permissions intact at every width, even with a long sandbox name.
+fn access_status(app: &App, width: usize) -> String {
+    let mode = app.mode().label();
+    let approval = format!("approve: {mode}");
+    let Some(target) = &app.agent.cua else {
+        return if width < 31 { mode.into() } else { approval };
+    };
+
+    let read_only = app.agent.read_only;
+    let access = if target.view_only(read_only) {
+        "view"
+    } else if target.desktop_only(read_only) {
+        "control"
+    } else {
+        "control+tools"
+    };
+    // Reserve enough space for a typical model name. Shorten the permission
+    // wording before shortening the desktop identity, which may distinguish
+    // two running sandboxes.
+    let budget = width.saturating_sub(app.spec.model.width().clamp(6, 12) + 3);
+    let full = format!("cua {} · {approval}", target.label(read_only));
+    if full.width() <= budget && target.name().width() <= 24 {
+        return full;
+    }
+    for permission in [approval.as_str(), mode] {
+        let suffix = format!(" · {access} · {permission}");
+        let room = budget.saturating_sub(4 + suffix.width()).min(24);
+        if room >= target.name().width().min(8) {
+            return format!("cua {}{suffix}", clip_width(target.name(), room));
+        }
+    }
+    let brief = format!("cua {access} · {mode}");
+    if brief.width() < width {
+        brief
+    } else if target.desktop_only(read_only) {
+        format!("cua {access} {mode}")
+    } else {
+        format!("cua+tools {mode}")
+    }
+}
+
 pub fn draw_status(frame: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
     let dim = Style::default().fg(t.dim);
     let area = Rect::new(area.x + 1, area.y, area.width - 2, 1);
     let width = area.width as usize;
-    let approval = if width < 31 {
-        app.mode().label().to_string()
-    } else {
-        format!("approve: {}", app.mode().label())
-    };
-    let approval = if let Some(target) = &app.agent.cua {
-        let label = target.label(app.agent.read_only);
-        let room = width.saturating_sub(approval.width() + 16);
-        if room >= 8 {
-            format!("cua {} · {approval}", clip_width(&label, room.min(32)))
-        } else if width >= approval.width() + 9 {
-            format!("cua · {approval}")
-        } else {
-            approval
-        }
-    } else {
-        approval
-    };
+    let approval = access_status(app, width);
     let approval_style = match app.mode() {
         crate::agent_cli::ApprovalMode::Auto => dim.fg(t.warn),
         _ => dim,
@@ -707,12 +735,18 @@ pub fn draw_status(frame: &mut Frame, app: &mut App, area: Rect) {
         };
         add(Span::styled(format!("{percent:.0}% ctx"), style));
     }
-    let tokens = app.usage.input_tokens + app.usage.cache_read_tokens + app.usage.output_tokens;
+    let tokens = app.usage.total();
     if tokens > 0 {
-        if app.profile.pricing.is_some() {
+        if app.profile.pricing.is_some() && !app.incomplete_usage {
             add(Span::styled(app.cost_text(), dim));
         }
-        add(Span::styled(format!("{} tok", glyphs::tokens(tokens)), dim));
+        let suffix = if app.incomplete_usage { "+" } else { "" };
+        add(Span::styled(
+            format!("{}{suffix} tok", glyphs::tokens(tokens)),
+            dim,
+        ));
+    } else if app.incomplete_usage {
+        add(Span::styled("partial usage", dim));
     }
     if app.expanded {
         add(Span::styled("expanded", dim.fg(t.accent)));

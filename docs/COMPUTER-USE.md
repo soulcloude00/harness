@@ -64,11 +64,14 @@ a cross-check run.
 ## What gets sent
 
 - Each approved `computer_screenshot` sends an image of the sandbox to the
-  selected model. `computer` accepts one click, double click, move, drag, scroll,
+  selected model. If a page is loading, the model can ask for a single delayed
+  screenshot with `{"wait_ms":750}`. The worker waits up to five seconds, checks
+  for cancellation and takes one frame. The approval shows the requested wait.
+- `computer` accepts one click, double click, move, drag, scroll,
   text entry, key or hotkey based on the latest image. Approval for input includes
   a follow-up screenshot. The model must inspect a new image before acting again.
-  Repeating an identical click, double click, text entry or Enter immediately
-  requires a separate `computer_screenshot`, even if the screen changed.
+  Repeating an identical click, double click, text entry, Enter key or shortcut
+  containing Enter requires a separate `computer_screenshot`, even if the screen changed.
   After a duplicate is blocked, the next screenshot pauses tools for one
   turn so the model can report the result. This guard cannot distinguish
   every accidental action. Review requests that could submit forms or change data.
@@ -78,8 +81,9 @@ a cross-check run.
   The approval preview labels these 0–1000 coordinates. The client translates
   them into pixels using that frame's width and height. It rejects out-of-bounds
   points and expires observations after two minutes.
-  If input may have succeeded before a timeout,
-  it asks for a fresh screenshot. It never replays the input automatically.
+  If the input receipt or follow-up image is lost, the CLI asks for a fresh
+  screenshot and pauses tools for the review turn. It never replays the input
+  automatically.
 - Images are attached to the next model request, including transport retries.
   The session stores a text receipt in place of the image. The CLI replaces
   the `text` argument of `computer` with `[redacted]` in saved calls, event
@@ -115,6 +119,9 @@ focus step, rejected the model's key spelling and repeated a click. Device
 control still depends on the model, interface, timing and screen size. The
 automated tests in `crates/harness-cli/tests/computer_use.rs` use a mock MCP
 process and a local model fixture so they run without a VM or credentials.
+The driver tests in `crates/harness-cli/src/cua.rs` also simulate a lost input
+receipt and a lost follow-up frame. Those failures are tested with a local
+fixture, separately from the guest checks above.
 
 ### Repeat the desktop checks
 

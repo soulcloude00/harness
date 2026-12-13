@@ -439,7 +439,7 @@ pub struct App {
     /// Skills the user can run as `/<name>`.
     pub skills: Vec<harness_core::skills::Skill>,
     pub usage: Usage,
-    incomplete_usage: bool,
+    pub(super) incomplete_usage: bool,
     pub context: Option<(usize, usize)>,
     pub files: Vec<String>,
     pub git_branch: Option<String>,
@@ -2495,13 +2495,16 @@ impl App {
             "clear" | "new" => self.new_session(),
             "cost" | "usage" => {
                 let (ctx_tokens, limit) = self.context.unwrap_or((0, 0));
+                let suffix = if self.incomplete_usage { "+" } else { "" };
                 self.push(Block::Output(format!(
-                    "**usage** · input {} · cached {} · output {} · cost {}\n\ncontext: last \
-                     request {} of {} tokens",
-                    self.usage.input_tokens,
-                    self.usage.cache_read_tokens,
-                    self.usage.output_tokens,
+                    "**usage** · {}{suffix} tokens · cost {}\n\ninput {} · output {}\n\n\
+                     cache read {} · cache write {}\n\nlast request {} of {} context tokens",
+                    self.usage.total(),
                     self.cost_text(),
+                    self.usage.total_input(),
+                    self.usage.output_tokens,
+                    self.usage.cache_read_tokens,
+                    self.usage.cache_write_tokens,
                     ctx_tokens,
                     limit
                 )));

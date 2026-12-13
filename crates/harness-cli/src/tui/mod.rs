@@ -313,6 +313,10 @@ mod tests {
     use crate::agent_cli::ApprovalMode;
 
     fn app() -> (App, std::sync::mpsc::Sender<Out>) {
+        with_mode(ApprovalMode::Ask)
+    }
+
+    fn with_mode(mode: ApprovalMode) -> (App, std::sync::mpsc::Sender<Out>) {
         let (cmds, _cmd_rx) = channel();
         let (out_tx, out) = channel();
         // Keep the command receiver alive for the test's duration.
@@ -321,7 +325,7 @@ mod tests {
             cmds,
             out,
             cancel: CancelToken::new(),
-            mode: Arc::new(Mutex::new(ApprovalMode::Ask)),
+            mode: Arc::new(Mutex::new(mode)),
             steering: harness_core::Steering::new(),
         };
         let spec = EndpointSpec::resolve("demo", None, None, None, true).unwrap();
@@ -413,6 +417,81 @@ mod tests {
         assert_eq!(app.editor.text(), "h");
         app.theme = super::theme::Theme::terminal();
         assert!(!screen(&mut app).contains("▀"));
+    }
+
+    #[test]
+    fn permission_labels_survive_long_sandbox_names_and_narrow_terminals() {
+        for mode in [ApprovalMode::Ask, ApprovalMode::Auto, ApprovalMode::Never] {
+            let (mut app, _) = with_mode(mode);
+            app.spec.model = "qwen3-vl-2b".into();
+            app.sidebar = true;
+            for (target, read_only, word) in [
+                ("mist", false, "control"),
+                ("view:mist", false, "view"),
+                (
+                    "with-tools:long-sandbox-name-for-screen-tests",
+                    false,
+                    "mixed",
+                ),
+                (
+                    "with-tools:long-sandbox-name-for-screen-tests",
+                    true,
+                    "view",
+                ),
+            ] {
+                app.agent.cua = Some(target.parse().unwrap());
+                app.agent.read_only = read_only;
+                for width in [20, 21, 23, 32, 39, 40, 52, 80, 120, 160] {
+                    let page = at_size(&mut app, width, 20);
+                    // At medium widths a separate panel shares this screen row.
+                    let row = page.lines().last().unwrap();
+                    let bar = row
+                        .split('│')
+                        .find(|part| part.contains("cua"))
+                        .unwrap_or(row)
+                        .trim();
+                    assert!(
+                        bar.contains("cua") && bar.ends_with(mode.label()),
+                        "{width} {bar}"
+                    );
+                    if word == "mixed" {
+                        assert!(
+                            bar.contains("+tools") || bar.contains("workspace"),
+                            "{width} {bar}"
+                        );
+                    } else {
+                        assert!(bar.contains(word), "{width} {bar}");
+                    }
+                    if read_only {
+                        assert!(!bar.contains("control") && !bar.contains("+tools"));
+                    }
+                    if target == "mist" && width == 52 {
+                        assert!(bar.contains("qwen3-vl-2b") && bar.contains("mist"), "{bar}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn usage_includes_cache_writes_in_the_bar_sidebar_and_cost_report() {
+        let (mut app, _) = app();
+        app.sidebar = true;
+        app.usage = Usage {
+            input_tokens: 30,
+            cache_read_tokens: 50,
+            cache_write_tokens: 20,
+            output_tokens: 15,
+        };
+        let screen = at_size(&mut app, 120, 36);
+        assert!(screen.lines().last().unwrap().contains("115 tok"));
+        app.incomplete_usage = true;
+        app.command("cost");
+        let screen = at_size(&mut app, 170, 40);
+        assert!(screen.contains("input 100 · output 15"));
+        assert!(screen.contains("cache read 50 · cache write 20"));
+        assert!(screen.contains("Cache write") && screen.contains("Partial usage"));
+        assert!(screen.lines().last().unwrap().contains("115+ tok"));
     }
 
     #[test]

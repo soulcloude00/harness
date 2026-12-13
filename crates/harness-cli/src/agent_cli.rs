@@ -637,7 +637,11 @@ pub fn describe_call(tool: &str, arguments: &serde_json::Value) -> String {
     let field = |name: &str| arguments.get(name).and_then(serde_json::Value::as_str);
     let text = match tool {
         "shell" | "bash" => field("command").map(str::to_string),
-        "computer_screenshot" => Some("share the sandbox screen with the model".into()),
+        "computer_screenshot" => Some(match crate::cua::screenshot_delay(arguments) {
+            Ok(0) => "share the sandbox screen with the model".into(),
+            Ok(ms) => format!("wait {ms} ms, then share the sandbox screen with the model"),
+            Err(_) => "invalid screenshot request".into(),
+        }),
         "computer" => Some(crate::cua::input_summary(arguments)),
         "read_file" => {
             field("path").map(
@@ -796,7 +800,7 @@ pub fn usage_line(profile: &ModelProfile, session: &SessionLog) -> String {
     };
     format!(
         "tokens in {} (cached {}) · out {} · tools {} · {cost}",
-        usage.input_tokens,
+        usage.total_input(),
         usage.cache_read_tokens,
         usage.output_tokens,
         session.tool_call_count()

@@ -18,6 +18,7 @@ const OBSERVE: &str = "computer_screenshot";
 const CONTROL: &str = "computer";
 const MAX_EDGE: u32 = 1200;
 const FRESH: Duration = Duration::from_secs(120);
+const MAX_WAIT_MS: u64 = 5_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
@@ -141,8 +142,10 @@ pub(crate) fn attach(
     registry.register(
         ToolSpec::new(
             OBSERVE,
-            "View the named Cua sandbox. Sends one desktop image to the model.",
-            json!({"type":"object","properties":{},"additionalProperties":false}),
+            "View the named Cua sandbox. Sends one image. For a loading screen, set wait_ms to wait briefly before capture instead of repeating input.",
+            json!({"type":"object","properties":{
+                "wait_ms":{"type":"integer","minimum":0,"maximum":MAX_WAIT_MS}
+            },"additionalProperties":false}),
         )
         .with_permission(Permission::Ask),
     );
@@ -240,6 +243,20 @@ enum Action {
         direction: String,
         amount: Option<u8>,
     },
+}
+
+/// Wait on the local worker only. No model arguments reach the screenshot driver.
+pub(crate) fn screenshot_delay(args: &Value) -> Result<u64, &'static str> {
+    const INVALID: &str = "Use {} or a single integer wait_ms from 0 to 5000.";
+    let fields = args.as_object().ok_or(INVALID)?;
+    if fields.is_empty() {
+        return Ok(0);
+    }
+    fields
+        .get("wait_ms")
+        .and_then(Value::as_u64)
+        .filter(|ms| fields.len() == 1 && *ms <= MAX_WAIT_MS)
+        .ok_or(INVALID)
 }
 
 /// Keep typed content out of compact activity lines. Ask mode shows the full
@@ -448,6 +465,23 @@ fn repeat_guard(method: &str, args: &Value) -> Option<u64> {
             if args["key"].as_str().is_some_and(|key| {
                 key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return")
             }) => {}
+        "computer_hotkey" => {
+            let keys = args["keys"].as_str()?.to_ascii_lowercase();
+            let mut chord = keys
+                .split('+')
+                .map(|key| match key {
+                    "return" => "enter",
+                    "control" => "ctrl",
+                    "command" => "cmd",
+                    _ => key,
+                })
+                .collect::<Vec<_>>();
+            if !chord.contains(&"enter") {
+                return None;
+            }
+            chord.sort_unstable();
+            chord.hash(&mut hash);
+        }
         _ => return None,
     }
     Some(hash.finish())
@@ -467,6 +501,20 @@ struct Desktop {
 }
 
 impl Desktop {
+    fn wait_for_screen(&self, ms: u64) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err("Cua request cancelled".into());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(40)));
+        }
+    }
+
     fn capture(&mut self, feedback: Option<&'static str>) -> Result<String, String> {
         if self.client.is_none() {
             self.client = Some(mcp::Client::connect(
@@ -485,13 +533,14 @@ impl Desktop {
         if !self.view_only {
             frame.image.caption = match feedback {
                 Some(caption) => caption,
+                None if self.review_next => {
+                    self.previous_input = None;
+                    self.review_next = false;
+                    frame.image.review_only = true;
+                    "Review the result of the previous input. Tools are paused. Answer the user from this screenshot and mention any unfinished steps."
+                }
                 None if self.previous_input.take().is_some() => {
-                    frame.image.review_only = std::mem::take(&mut self.review_next);
-                    if frame.image.review_only {
-                        "Review the result of the previous input. Tools are paused. Answer the user from this screenshot and mention any unfinished steps."
-                    } else {
-                        "New screenshot after the previous input. Check for the requested result. If visible, report it now."
-                    }
+                    "New screenshot after the previous input. Check for the requested result. If visible, report it now."
                 }
                 None => {
                     "Current desktop. If entering text, click the intended field or press Tab first. A placeholder alone does not indicate focus."
@@ -540,8 +589,9 @@ impl ToolExecutor for Desktop {
             );
         }
         let feedback = match call.name.as_str() {
-            OBSERVE if call.arguments == json!({}) => {
+            OBSERVE => {
                 self.observed = None;
+                self.wait_for_screen(screenshot_delay(&call.arguments)?)?;
                 None
             }
             CONTROL if !self.view_only => {
@@ -566,12 +616,13 @@ impl ToolExecutor for Desktop {
                     .ok_or("Cua disconnected. Request a new screenshot.")?;
                 if let Err(error) = client.call(name, args, &self.cancel) {
                     self.client = None;
+                    self.review_next = true;
                     return Err(format!(
-                        "{error} Input may have taken effect. Inspect a new screenshot before trying again."
+                        "{error} Input may have taken effect. Call computer_screenshot to review the result without repeating input."
                     ));
                 }
                 self.previous_input = guard;
-                std::thread::sleep(Duration::from_millis(150));
+                self.wait_for_screen(150)?;
                 Some(feedback)
             }
             _ => return Err("Unsupported Cua operation or arguments.".into()),
@@ -581,8 +632,9 @@ impl ToolExecutor for Desktop {
             Err(error) => {
                 self.client = None;
                 if feedback.is_some() {
+                    self.review_next = true;
                     Err(format!(
-                        "Input was sent but the screenshot failed. {error} Inspect the desktop before taking another action."
+                        "Input was sent but the screenshot failed. {error} Call computer_screenshot to review the result without repeating input."
                     ))
                 } else {
                     Err(error)
@@ -797,8 +849,32 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_wait_is_optional_bounded_and_cancellable() {
+        assert_eq!(screenshot_delay(&json!({})), Ok(0));
+        assert_eq!(screenshot_delay(&json!({"wait_ms":5000})), Ok(5000));
+        for bad in [
+            json!({"wait_ms":-1}),
+            json!({"wait_ms":5001}),
+            json!({"wait_ms":1.5}),
+            json!({"wait_ms":"20"}),
+            json!({"wait_ms":null}),
+            json!({"other":0}),
+            json!({"wait_ms":0,"sandbox":"other"}),
+            json!([]),
+        ] {
+            assert!(screenshot_delay(&bad).is_err(), "{bad}");
+        }
+        let desk = desktop();
+        desk.cancel.cancel();
+        assert!(
+            desk.wait_for_screen(5000)
+                .unwrap_err()
+                .contains("cancelled")
+        );
+    }
+
     #[cfg(unix)]
-    fn one_mcp_process_keeps_the_capture_coordinate_space_and_refreshes_after_input() {
+    fn fixture_desktop() -> (PathBuf, Desktop) {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(harness_core::new_id("cua-test"));
         std::fs::create_dir(&dir).unwrap();
@@ -807,6 +883,7 @@ mod tests {
 [ "$*" = 'mcp --permissions computer:screenshot,computer:click,computer:type,computer:key,computer:scroll,computer:drag,computer:hotkey --sandbox local:fixture' ] || exit 1
 while IFS= read -r line; do
     case "$line" in
+        *wait_ms*) exit 7 ;;
         *notifications/initialized*) continue ;;
         *initialize*) echo '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}}}}'; id=2 ;;
         *computer_screenshot*)
@@ -817,6 +894,10 @@ while IFS= read -r line; do
             [ "$id" = 3 ] || exit 3
             echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"ok"}]}}'
             id=4 ;;
+        *computer_key*) exit 5 ;;
+        *computer_scroll*)
+            echo '{"jsonrpc":"2.0","id":3,"result":{"content":[]}}'
+            exit 6 ;;
         *) exit 4 ;;
     esac
 done
@@ -825,12 +906,58 @@ done
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut desk = desktop();
         desk.binary = script;
-        let start = ToolCall {
-            id: "first".into(),
+        (dir, desk)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_lost_input_receipt_or_followup_frame_allows_review_without_more_input() {
+        let (dir, mut desk) = fixture_desktop();
+        let screenshot = ToolCall {
+            id: "observe".into(),
             name: OBSERVE.into(),
             arguments: json!({}),
         };
+        // The driver exits before acknowledging the key, or immediately after
+        // acknowledging the scroll but before the automatic screenshot.
+        for (args, message) in [
+            (
+                json!({"action":"key","key":"enter"}),
+                "may have taken effect",
+            ),
+            (
+                json!({"action":"scroll","direction":"down"}),
+                "Input was sent",
+            ),
+        ] {
+            desk.execute(&screenshot).unwrap();
+            assert!(!desk.begin_turn(false, None).unwrap().review_only);
+            let action = input(args);
+            let error = desk.execute(&action).unwrap_err();
+            assert!(error.contains(message), "{error}");
+            assert!(desk.client.is_none());
+            assert!(desk.execute(&action).unwrap_err().contains("fresh"));
+            desk.execute(&screenshot).unwrap();
+            assert!(desk.begin_turn(false, None).unwrap().review_only);
+            assert!(desk.observed.is_none());
+            assert!(desk.execute(&action).unwrap_err().contains("fresh"));
+            desk.end_task();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn one_mcp_process_keeps_the_capture_coordinate_space_and_refreshes_after_input() {
+        let (dir, mut desk) = fixture_desktop();
+        let start = ToolCall {
+            id: "first".into(),
+            name: OBSERVE.into(),
+            arguments: json!({"wait_ms":25}),
+        };
+        let before = Instant::now();
         let note = desk.execute(&start).unwrap();
+        assert!(before.elapsed() >= Duration::from_millis(25));
         assert!(note.contains("1×1 px") && !note.contains(PIXEL));
         assert!(desk.begin_turn(false, None).is_some());
         let click = input(json!({"action":"click","x":0,"y":0}));
@@ -867,6 +994,14 @@ done
         let enter = guard(json!({"action":"key","key":"Enter"}));
         assert!(enter.is_some());
         assert_eq!(enter, guard(json!({"action":"key","keys":"return"})));
+        let submit = guard(json!({"action":"hotkey","keys":"ctrl+shift+Enter"}));
+        assert!(submit.is_some());
+        assert_eq!(
+            submit,
+            guard(json!({"action":"hotkey","keys":"Shift+Control+Return"}))
+        );
+        assert_ne!(submit, guard(json!({"action":"hotkey","keys":"cmd+Enter"})));
+        assert!(guard(json!({"action":"hotkey","keys":"ctrl+tab"})).is_none());
         assert!(guard(json!({"action":"key","key":"down"})).is_none());
         assert!(guard(json!({"action":"scroll","direction":"down"})).is_none());
         assert_ne!(

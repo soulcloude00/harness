@@ -91,7 +91,11 @@ fn activity(app: &App, width: usize, t: Theme) -> Vec<Line<'static>> {
                 let label = if tool.name == "computer" {
                     crate::cua::input_summary(&tool.args)
                 } else {
-                    "Screenshot".into()
+                    match crate::cua::screenshot_delay(&tool.args) {
+                        Ok(0) => "Screenshot".into(),
+                        Ok(ms) => format!("Screenshot · {ms} ms"),
+                        Err(_) => "Invalid screenshot".into(),
+                    }
                 };
                 desktop_actions.push(item_line("✓", &label, state, width, t));
             }
@@ -526,7 +530,7 @@ fn session(frame: &mut Frame, app: &mut App, area: Rect, single: bool) {
             Span::styled("─".repeat(width - filled), Style::default().fg(t.border)),
         ]));
     }
-    lines.push(pair("Input", tokens(app.usage.input_tokens), width, t));
+    lines.push(pair("Input", tokens(app.usage.total_input()), width, t));
     if app.usage.cache_read_tokens > 0 {
         lines.push(pair(
             "Cached",
@@ -535,7 +539,18 @@ fn session(frame: &mut Frame, app: &mut App, area: Rect, single: bool) {
             t,
         ));
     }
+    if app.usage.cache_write_tokens > 0 {
+        lines.push(pair(
+            "Cache write",
+            tokens(app.usage.cache_write_tokens),
+            width,
+            t,
+        ));
+    }
     lines.push(pair("Output", tokens(app.usage.output_tokens), width, t));
+    if app.incomplete_usage {
+        lines.push(Line::styled("Partial usage", dim.fg(t.warn)));
+    }
     lines.push(Line::default());
     let limit = area.bottom() - 4;
     if app.tool_display != ToolDisplay::Hidden
