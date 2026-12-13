@@ -12,10 +12,12 @@ Open `arh` with the model you want to evaluate. Try these commands in the compos
 |---|---|
 | `/improve plan` | Preview the selected suite and workload without making model calls or writing results. |
 | `/improve plan challenge 2` | Preview two rounds on the bundled transfer suite. |
-| `/improve plan compare [challenge]` | Preview a comparison without calling the model. |
-| `/improve compare [challenge]` | Measure every available preset and your active harness. No proposals or automatic change. |
+| `/improve plan compare [suite] [preset]` | Preview how many tasks and attempts will run without making a model call. |
+| `/improve compare [suite] [preset]` | Compare your active harness with one named preset or all available presets. |
 | `/improve 1` | Start one background round on the project suite or the bundled coding suite. |
 | `/improve challenge` | Run one round on four search tasks and four held-out tasks. |
+| `/improve plan hard` | Preview a round on seven repository tasks with six held out. |
+| `/improve hard` | Run a search on the 13-task [hard suite](BENCHMARKS.md#suites). |
 | `/improve status` | Compare search, fresh confirmation and held-out results. |
 | `/improve insights` | Inspect wins, rejected experiments, strategy rewards and the next planned experiment. |
 | `/improve show c002` | Inspect one candidate's settings, individual attempts and failed check output. |
@@ -23,8 +25,9 @@ Open `arh` with the model you want to evaluate. Try these commands in the compos
 | `/improve history` | Review decisions across searches. |
 | `/improve rollback` | Undo the most recent automatic installation for the current model. |
 
-A search can make many billable requests. Normal runs default to two rounds. The transfer
-challenge defaults to one. Both request two proposals per round and two attempts per task.
+A search can make many billable requests. The default suite uses two rounds. Choose
+`challenge` or `hard` to override the project suite and start with one round. Each search
+requests two proposals per round and two attempts per task.
 The interface allows 1–20 rounds. A proposal or task run may use multiple model calls. A
 `--max-cost` setting is a limit per priced run. It does not cap the sum of the whole search.
 
@@ -52,6 +55,19 @@ your path. Run `/improve plan compare challenge`, then `/improve compare challen
 `/improve insights` when it finishes. With the default presets you should see 32 attempts and
 zero solves. The scripted demo leaves the starter implementations unchanged, so each visible
 example can pass while its full check still fails.
+
+To compare just two configurations, select your harness using `/harness`. Preview
+`/improve plan compare guided` and start it with `/improve compare guided`. On the
+transfer suite use `/improve compare challenge guided`. The final argument is a
+built-in preset name. The comparison counts identical configurations once, so
+select a different preset if the preview shows only one harness. Project harness
+files can be the active configuration. Desktop permissions stay out of all studies.
+
+For a larger comparison, preview `/improve plan compare hard guided`. With `flow`
+active, `/improve compare hard guided` runs 2 harnesses × 13 tasks × 2 attempts,
+or **52 task runs**. A one-round search on those tasks can use up to 108 task
+runs plus a proposer run with those two starting harnesses. The hard suite is
+bundled with the CLI. It needs Python 3 and no project files.
 
 Run `/improve compare` to get two fresh attempts per task for every distinct starting harness.
 Each one runs both splits, even if it solves fewer search tasks. There are no proposal or
@@ -144,6 +160,95 @@ This design draws on [Meta-Harness](https://arxiv.org/abs/2603.28052) for trace 
 [Agentic Harness Engineering](https://arxiv.org/abs/2604.25850) for connecting changes to
 observed failures. The optimizer can change the proposed harness and its own search priorities.
 The evaluator controls task checks, scores, promotion rules and permissions.
+
+### Comparing small tool sets
+
+The [example harnesses](../examples/harnesses) let you vary a few choices
+without changing the evaluator. Launch one with `arh --harness examples/harnesses/terminal`
+from the repository root. They are experimental and stay out of the default
+comparison unless you select one.
+
+| Example | What the agent sees |
+| --- | --- |
+| `terminal` | A single Bash tool and a short prompt, inspired by [mini-SWE-agent](https://mini-swe-agent.com/latest/) |
+| `repair-small` | Read, search, exact replacement, write and shell tools with edit guidance |
+| `ranges` | The same five roles, using line numbers for targeted edits |
+| `mapped` | The `ranges` tools plus an initial outline of the workspace |
+
+### Editing by line number
+
+Open `arh --harness examples/harnesses/ranges` from this checkout to try
+the experimental `ranges` configuration. It replaces exact-string matching with
+`replace_lines`. That tool accepts a path, a one-based `start_line`, an optional
+inclusive `end_line`, and the replacement `content`. An empty string deletes
+the range. The agent must receive a complete numbered page on a previous
+turn. A read batched with the edit or dropped by context trimming cannot grant
+access. If a page was too large, the agent can ask for a smaller one. Each edit
+invalidates the page, even for other lines in the same file. If an edit omits
+`end_line` and repeats an entire visible block at the same location, the tool
+asks for an explicit range to avoid duplicating the remaining lines.
+
+The tool checks the SHA-256 of the file through the descriptor used to write it,
+refuses unseen ranges and clipped lines, and returns a numbered preview of the
+change. It preserves line endings and leaves bytes outside the range untouched.
+These checks detect intervening edits up to the write. They do not lock out other
+writers. Enable the tool in a guided harness by including both `read_file` and
+`replace_lines` in its `tools` list. Read-only sessions omit it.
+
+### A workspace map at startup
+
+The `mapped` example adds one Python 3 bootstrap script to `ranges`. It lists
+source files and likely definitions with line numbers. It gives priority to
+names mentioned in multiple files, so an agent can open a relevant file before
+spending turns on exploratory searches. The idea comes from
+[Aider's repository map](https://aider.chat/docs/repomap.html).
+
+```sh
+arh --harness examples/harnesses/mapped
+```
+
+Review [the script](../examples/harnesses/mapped/hooks/map.py) before selecting
+it. The hook runs in the configured plugin sandbox. Its output goes in the
+model's initial instructions. It needs a Unix-like environment with Python 3.8+
+and Git for a checkout. At a Git worktree root it considers only tracked paths.
+In plain task directories it walks visible files. It skips symlinks and common
+dependency and build directories. It reads at most 16 KiB per source file,
+examines at most 256 files, and returns at most 2,400 characters. It includes
+file paths, names and line numbers. It omits source bodies and comments.
+Matching is heuristic and the map can go stale after edits.
+
+Use `/improve plan compare guided` to preview a comparison with `guided`.
+To isolate the map's contribution, compare the two example folders with the same
+model, tasks and limits.
+
+```sh
+arh evolve --compare --store "$(mktemp -d)" --suite examples/suites/coding.jsonl \
+  --seed examples/harnesses/ranges --seed examples/harnesses/mapped \
+  --endpoint demo --runs 1 --jobs 1 --no-network
+```
+
+The demo is a smoke test. Choose a coding model to measure solves.
+
+### Experimental repair settings
+
+The following booleans default to `false`. Enable one at a time to isolate its
+effect. Run the same tasks with the same model, sampling settings and budget.
+
+- `edit_guidance` requires guided mode with `read_file`, `write_file` and `shell`.
+  It can flag an unverified edit, a missing Python or Node dependency, an assertion
+  failure or a test run that discovered zero tests. It offers at most one extra reminder
+  before finishing. A successful command is evidence for the model to interpret.
+  Only the evaluator's check determines a solve.
+- `plan_first` spends the first model turn drafting a solution without tools.
+  The remaining turns are for implementation and verification. The same model
+  handles both stages within the original turn limit. Tasks with fewer than
+  three available turns or no writable tools skip the design pass.
+
+The experiments draw on [SWE-agent's agent-computer interface](https://swe-agent.com/latest/background/aci/),
+[Aider's edit feedback](https://aider.chat/docs/usage/lint-test.html) and
+[its architect/editor split](https://aider.chat/2024/09/26/architect.html).
+Planning can hurt smaller models when they keep describing work instead of
+calling tools. Use the trace to check which actions actually ran.
 
 ## Write a suite
 

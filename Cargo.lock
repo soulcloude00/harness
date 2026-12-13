@@ -1430,6 +1430,7 @@ dependencies = [
  "getrandom",
  "harness-core",
  "harness-tui",
+ "imagesize",
  "ratatui",
  "rustix 1.1.6",
  "serde",

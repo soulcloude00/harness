@@ -232,8 +232,20 @@ impl Editor {
         }
     }
 
-    /// The whitespace-delimited token ending at the cursor and its start index.
+    /// Completion replaces a word, except for the multi-word search menu.
+    /// Its items carry the entire argument (e.g. "plan compare guided").
     pub fn current_token(&self) -> (usize, String) {
+        let search = "/improve ";
+        if self.cursor == self.chars.len()
+            && self
+                .chars
+                .iter()
+                .copied()
+                .take(search.len())
+                .eq(search.chars())
+        {
+            return (search.len(), self.chars[search.len()..].iter().collect());
+        }
         let mut start = self.cursor;
         while start > 0 && !self.chars[start - 1].is_whitespace() {
             start -= 1;

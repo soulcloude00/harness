@@ -69,11 +69,24 @@ pub struct TodoItem {
     pub status: TodoStatus,
 }
 
+#[derive(Clone, Debug)]
+struct PendingPage {
+    lines: std::ops::RangeInclusive<usize>,
+    call_id: String,
+    length: usize,
+    digest: [u8; 32],
+}
+
 /// Executor for the workspace tool family.
 #[derive(Clone, Debug)]
 pub struct WorkspaceTools {
     root: PathBuf,
     revisions: BTreeMap<PathBuf, [u8; 32]>,
+    /// Only the most recently requested page of the current revision is addressable.
+    pages: BTreeMap<PathBuf, std::ops::RangeInclusive<usize>>,
+    /// Direct callers receive the output immediately. In an agent loop the
+    /// next successful model request must confirm receipt before a line edit.
+    pending: Option<BTreeMap<PathBuf, PendingPage>>,
     todos: Vec<TodoItem>,
     read_lines: usize,
     /// Folders whose notes file was already shown.
@@ -90,6 +103,8 @@ impl WorkspaceTools {
         Ok(Self {
             root,
             revisions: BTreeMap::new(),
+            pages: BTreeMap::new(),
+            pending: None,
             todos: Vec::new(),
             read_lines: DEFAULT_READ_LINES,
             notes_seen: BTreeSet::new(),
@@ -160,7 +175,8 @@ impl WorkspaceTools {
         }
     }
 
-    fn read_file(&mut self, args: &Value) -> Result<String, String> {
+    fn read_file(&mut self, call: &ToolCall) -> Result<String, String> {
+        let args = &call.arguments;
         let raw = str_arg(args, "path")?;
         let path = self.resolve(raw)?;
         if path.is_dir() {
@@ -196,6 +212,19 @@ impl WorkspaceTools {
                 offset + index,
                 clip_line(line, MAX_LINE_CHARS)
             ));
+        }
+        if let Some(pending) = &mut self.pending {
+            pending.insert(
+                path.clone(),
+                PendingPage {
+                    lines: offset..=end,
+                    call_id: call.id.clone(),
+                    length: out.len(),
+                    digest: Sha256::digest(out.as_bytes()).into(),
+                },
+            );
+        } else {
+            self.pages.insert(path.clone(), offset..=end);
         }
         if offset > 1 || end < total {
             out.push_str(&format!(
@@ -244,6 +273,10 @@ impl WorkspaceTools {
     }
 
     fn remember(&mut self, path: &Path, data: &[u8]) {
+        self.pages.remove(path);
+        if let Some(pending) = &mut self.pending {
+            pending.remove(path);
+        }
         self.revisions
             .insert(path.to_owned(), Sha256::digest(data).into());
     }
@@ -475,6 +508,100 @@ impl WorkspaceTools {
         ))
     }
 
+    /// Like edit_file, verify the entire read revision on the same open
+    /// descriptor. A line number alone never authorizes a write.
+    fn replace_lines(&mut self, args: &Value) -> Result<String, String> {
+        let raw = str_arg(args, "path")?;
+        let content = str_arg(args, "content")?;
+        let number = |key: &str| {
+            args[key]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("`{key}` must be a positive integer"))
+        };
+        let start = number("start_line")?;
+        let end = if args.get("end_line").is_some() {
+            number("end_line")?
+        } else {
+            start
+        };
+        if start > end {
+            return Err("end_line must be at least start_line".into());
+        }
+        let path = self.resolve(raw)?;
+        if !self
+            .pages
+            .get(&path)
+            .is_some_and(|page| page.contains(&start) && page.contains(&end))
+        {
+            let offset = start.saturating_sub(3).max(1);
+            let limit = end.saturating_sub(offset).saturating_add(5).clamp(16, 5000);
+            return Err(format!(
+                "Read lines {start}–{end} in a complete page first. Call read_file with {} and review the result before editing.",
+                json!({"path":raw,"offset":offset,"limit":limit})
+            ));
+        }
+        let (file, bytes) = self.open_current(&path, raw)?;
+        let mut text = String::from_utf8(bytes).map_err(|e| format!("read {raw}: {e}"))?;
+        let mut lines = text.split_inclusive('\n');
+        let from = lines.by_ref().take(start - 1).map(str::len).sum::<usize>();
+        let to = from + lines.take(end - start + 1).map(str::len).sum::<usize>();
+        let old = &text[from..to];
+        if old
+            .lines()
+            .any(|line| line.chars().count() > MAX_LINE_CHARS)
+        {
+            return Err(
+                "A selected line was clipped. Use an exact text edit or a script instead.".into(),
+            );
+        }
+        // Treat one trailing newline in the payload as optional. Preserve
+        // the existing line ending at the boundary and all unrelated bytes.
+        let crlf = old.split_once('\n').map_or_else(
+            || text[..from].ends_with("\r\n"),
+            |(line, _)| line.ends_with('\r'),
+        );
+        let eol = if crlf { "\r\n" } else { "\n" };
+        let normalized = content.replace("\r\n", "\n");
+        let mut replacement = normalized
+            .strip_suffix('\n')
+            .unwrap_or(&normalized)
+            .replace('\n', eol);
+        if !content.is_empty() && old.ends_with('\n') {
+            replacement.push_str(eol);
+        }
+        if old == replacement {
+            return Err(format!(
+                "No edit applied. Lines {start}–{end} already have this content. Keep the range and supply changed text."
+            ));
+        }
+        // An omitted end defaults to one line. A model retrying the unchanged
+        // block without its end would silently duplicate every following line.
+        // Compare only against lines delivered to the model on the last page.
+        if args.get("end_line").is_none() && !content.is_empty() {
+            let last = start.saturating_add(replacement.lines().count().saturating_sub(1));
+            if last > start
+                && self.pages[&path].contains(&last)
+                && text[from..]
+                    .lines()
+                    .take(last - start + 1)
+                    .eq(replacement.lines())
+            {
+                return Err(format!(
+                    "No edit applied. Lines {start}–{last} already have this content. Set end_line to {last} and supply the corrected block. To duplicate lines deliberately, set end_line to {start}."
+                ));
+            }
+        }
+        text.replace_range(from..to, &replacement);
+        self.save_file(file, &path, &text)?;
+        let preview = context_snippet(&text, start, replacement.lines().count().clamp(1, 8), 2);
+        Ok(format!(
+            "edited {} lines {start}–{end}. Read the file again before another line edit.\n{preview}",
+            self.display(&path)
+        ))
+    }
+
     fn list_dir(&self, args: &Value) -> Result<String, String> {
         let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
         let path = self.resolve(raw)?;
@@ -511,6 +638,15 @@ impl WorkspaceTools {
         Ok(out)
     }
 
+    fn search_dir(&self, base: &Path, mut on_file: impl FnMut(&Path)) -> Result<Walk, String> {
+        let mut walk = Walk::default();
+        walk.descend(base, &mut on_file).map_err(|e| {
+            let path = clip_line(&self.display(base), 240);
+            format!("Cannot search directory `{path}` ({e}). Check the path or omit it to search the workspace root.")
+        })?;
+        Ok(walk)
+    }
+
     fn glob(&self, args: &Value) -> Result<String, String> {
         let pattern = str_arg(args, "pattern")?;
         let base_raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
@@ -520,34 +656,28 @@ impl WorkspaceTools {
             .clamp(1, 2_000);
         let matcher = glob_to_regex(pattern)?;
         let mut hits = Vec::new();
-        let mut visited = 0;
-        walk(&base, &mut visited, &mut |path| {
+        let walk = self.search_dir(&base, |path| {
             let rel = path.strip_prefix(&base).unwrap_or(path);
             let rel = rel.to_string_lossy().replace('\\', "/");
             if matcher.is_match(&rel) {
                 hits.push(self.display(path));
             }
-        });
+        })?;
         hits.sort();
         let total = hits.len();
-        if total == 0 {
-            return Ok(format!(
-                "no files match `{pattern}` under {}",
-                self.display(&base)
-            ));
-        }
-        let mut out = hits
-            .iter()
-            .take(limit)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
+        hits.truncate(limit);
+        let mut out = if total == 0 {
+            format!("no files match `{pattern}` under {}", self.display(&base))
+        } else {
+            hits.join("\n")
+        };
         if total > limit {
             out.push_str(&format!(
                 "\n[{} more matches; narrow the pattern]",
                 total - limit
             ));
         }
+        walk.report_gaps(&mut out);
         Ok(out)
     }
 
@@ -574,11 +704,11 @@ impl WorkspaceTools {
         };
 
         let mut files = Vec::new();
-        if base.is_file() {
+        let walk = if base.is_file() {
             files.push(base.clone());
+            Walk::default()
         } else {
-            let mut visited = 0;
-            walk(&base, &mut visited, &mut |path| {
+            let walk = self.search_dir(&base, |path| {
                 if let Some(filter) = &filter {
                     let rel = path.strip_prefix(&base).unwrap_or(path);
                     if !filter.is_match(&rel.to_string_lossy().replace('\\', "/")) {
@@ -586,21 +716,25 @@ impl WorkspaceTools {
                     }
                 }
                 files.push(path.to_path_buf());
-            });
+            })?;
             files.sort();
-        }
+            walk
+        };
 
         let mut out = String::new();
+        let mut scanned = 0usize;
+        let mut capped = false;
         let mut matches = 0usize;
         let mut matched_files = 0usize;
         'files: for file in &files {
-            if fs::metadata(file).is_ok_and(|m| m.len() > MAX_GREP_BYTES) {
+            if !fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() <= MAX_GREP_BYTES) {
                 continue;
             }
             let Ok(bytes) = fs::read(file) else { continue };
             if looks_binary(&bytes) {
                 continue;
             }
+            scanned += 1;
             let text = String::from_utf8_lossy(&bytes);
             let lines: Vec<&str> = text.lines().collect();
             let mut file_hit = false;
@@ -610,6 +744,7 @@ impl WorkspaceTools {
                     continue;
                 }
                 if matches >= limit {
+                    capped = true;
                     break 'files;
                 }
                 matches += 1;
@@ -642,20 +777,33 @@ impl WorkspaceTools {
             }
         }
         if matches == 0 {
-            return Ok(format!(
-                "no matches for `{pattern}` in {} file(s) under {}",
-                files.len(),
+            let unit = if scanned == 1 { "file" } else { "files" };
+            out = format!(
+                "no matches for `{pattern}` in {scanned} {unit} under {}",
                 self.display(&base)
-            ));
-        }
-        out.push_str(&format!(
-            "[{matches} match(es) in {matched_files} file(s){}]",
-            if matches >= limit {
-                "; result cap reached, narrow the search"
+            );
+            let skipped = files.len() - scanned;
+            if skipped > 0 {
+                out.push_str(&format!(
+                    " ({skipped} skipped as binary, large or unreadable)"
+                ));
+            }
+            if files.is_empty() && filter.is_some() {
+                out.push_str(". No files passed the glob filter.");
+            } else if base != self.root {
+                out.push_str(". Omit `path` to search from the workspace root.");
+            }
+        } else {
+            let note = if capped {
+                ", result cap reached, narrow the search"
             } else {
                 ""
-            }
-        ));
+            };
+            out.push_str(&format!(
+                "[{matches} match(es) in {matched_files} file(s){note}]"
+            ));
+        }
+        walk.report_gaps(&mut out);
         Ok(out)
     }
 
@@ -680,11 +828,33 @@ impl WorkspaceTools {
 }
 
 impl ToolExecutor for WorkspaceTools {
+    fn delivered_reads(&mut self, reads: &[(&str, &str)]) {
+        for (path, page) in std::mem::take(self.pending.get_or_insert_default()) {
+            // Appended project notes and guidance are fine. A hook replacing
+            // the numbered lines is not evidence that those lines were seen.
+            if reads.iter().any(|&(id, text)| {
+                id == page.call_id
+                    && text
+                        .as_bytes()
+                        .get(..page.length)
+                        .is_some_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == page.digest)
+            }) {
+                self.pages.insert(path, page.lines);
+            }
+        }
+    }
+
+    fn end_task(&mut self) {
+        self.pending = None;
+        self.pages.clear();
+    }
+
     fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
         match call.name.as_str() {
-            "read_file" => self.read_file(&call.arguments),
+            "read_file" => self.read_file(call),
             "write_file" => self.write_file(&call.arguments),
             "edit_file" => self.edit_file(&call.arguments),
+            "replace_lines" => self.replace_lines(&call.arguments),
             "list_dir" => self.list_dir(&call.arguments),
             "glob" => self.glob(&call.arguments),
             "grep" => self.grep(&call.arguments),
@@ -715,7 +885,21 @@ pub fn render_todos(todos: &[TodoItem]) -> String {
     out
 }
 
-/// Specs for every workspace tool. Reads are allowed; writes ask.
+/// Opt-in alternative to copying a large old_string. It shares the same
+/// read-before-write revision check and approval level as edit_file.
+pub(crate) fn replace_lines_spec() -> ToolSpec {
+    ToolSpec::new("replace_lines",
+        "Replace numbered lines from the latest read_file of this file. Use 1-based start_line and inclusive end_line (defaults to start_line). Supply complete replacement lines with indentation and no line numbers. Empty content deletes those lines. Read again before the next edit.",
+        json!({"type":"object","properties":{
+            "path":{"type":"string"},
+            "start_line":{"type":"integer","minimum":1},
+            "end_line":{"type":"integer","minimum":1},
+            "content":{"type":"string"}
+        },"required":["path","start_line","content"],"additionalProperties":false})
+    ).with_permission(Permission::Ask).with_read_only(false)
+}
+
+/// Specs for the standard workspace tools. Reads are allowed and writes ask.
 pub fn workspace_tool_specs() -> Vec<ToolSpec> {
     workspace_tool_specs_with(DEFAULT_READ_LINES)
 }
@@ -913,30 +1097,62 @@ pub fn glob_to_regex(pattern: &str) -> Result<Regex, String> {
     Regex::new(&out).map_err(|e| format!("invalid glob `{pattern}`: {e}"))
 }
 
-/// Depth-first walk over regular files, skipping heavy and VCS directories and symlinked dirs.
-fn walk(dir: &Path, visited: &mut usize, on_file: &mut dyn FnMut(&Path)) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
-        if *visited >= MAX_WALK_FILES {
-            return;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if kind.is_dir() {
-            let name = entry.file_name();
-            if SKIP_DIRS.iter().any(|skip| name == *skip) {
-                continue;
+/// A failed starting directory is a tool error. Inside a tree we keep partial
+/// results, but make gaps visible so an empty result isn't mistaken for proof.
+#[derive(Default)]
+struct Walk {
+    visited: usize,
+    unreadable: usize,
+    capped: bool,
+}
+
+impl Walk {
+    fn descend(&mut self, dir: &Path, on_file: &mut dyn FnMut(&Path)) -> std::io::Result<()> {
+        let mut entries: Vec<_> = fs::read_dir(dir)?
+            .filter_map(|entry| {
+                if entry.is_err() {
+                    self.unreadable += 1;
+                }
+                entry.ok()
+            })
+            .collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            if self.visited >= MAX_WALK_FILES {
+                self.capped = true;
+                break;
             }
-            walk(&path, visited, on_file);
-        } else if kind.is_file() {
-            *visited += 1;
-            on_file(&path);
+            let Ok(kind) = entry.file_type() else {
+                self.unreadable += 1;
+                continue;
+            };
+            if kind.is_dir() {
+                let name = entry.file_name();
+                if SKIP_DIRS.iter().any(|skip| name == *skip) {
+                    continue;
+                }
+                if self.descend(&entry.path(), on_file).is_err() {
+                    self.unreadable += 1;
+                }
+            } else if kind.is_file() {
+                self.visited += 1;
+                on_file(&entry.path());
+            }
+        }
+        Ok(())
+    }
+
+    fn report_gaps(&self, out: &mut String) {
+        if self.capped {
+            out.push_str(&format!(
+                "\n[Stopped after {MAX_WALK_FILES} files. Narrow the search path.]"
+            ));
+        }
+        if self.unreadable != 0 {
+            out.push_str(&format!(
+                "\n[Skipped {} unreadable entries.]",
+                self.unreadable
+            ));
         }
     }
 }
@@ -1014,6 +1230,142 @@ fn usize_arg(args: &Value, name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_edits_wait_for_the_model_to_receive_the_numbered_page() {
+        let root = temp_root("review");
+        let mut ws = WorkspaceTools::new(&root).unwrap();
+        let path = root.join("file");
+        fs::write(&path, "one\ntwo\nthree").unwrap();
+        let read = call("read_file", json!({"path":"file"}));
+        let edit = call(
+            "replace_lines",
+            json!({"path":"file","start_line":2,"content":"new"}),
+        );
+        ws.delivered_reads(&[]);
+        let original = ws.execute(&read).unwrap();
+        assert!(ws.execute(&edit).is_err(), "same batch");
+        ws.delivered_reads(&[]);
+        assert!(ws.execute(&edit).is_err(), "dropped or truncated");
+        ws.execute(&read).unwrap();
+        ws.delivered_reads(&[(&read.id, &original.replace("two", "***"))]);
+        assert!(ws.execute(&edit).is_err(), "replaced text");
+        ws.execute(&read).unwrap();
+        ws.delivered_reads(&[("different-id", &original)]);
+        assert!(ws.execute(&edit).is_err(), "other call");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\nthree");
+        ws.execute(&read).unwrap();
+        ws.delivered_reads(&[(&read.id, &format!("{original}\n[notes]"))]);
+        ws.execute(&edit).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\nnew\nthree");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn omitting_the_end_of_an_unchanged_block_cannot_silently_duplicate_it() {
+        let root = temp_root("duplicate-lines");
+        let path = root.join("file");
+        let original = "header\r\nfirst\r\nnext\r\nlast";
+        fs::write(&path, original).unwrap();
+        let mut ws = WorkspaceTools::new(&root).unwrap();
+        ws.execute(&call("read_file", json!({"path":"file"})))
+            .unwrap();
+        let mut args =
+            json!({"path":"file","start_line":2,"end_line":4,"content":"first\nnext\nlast"});
+        assert!(ws.replace_lines(&args).unwrap_err().contains("2–4"));
+        args.as_object_mut().unwrap().remove("end_line");
+        let warning = ws.replace_lines(&args).unwrap_err();
+        assert!(warning.contains("end_line to 4"), "{warning}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        // An explicit single-line range can still repeat lines deliberately.
+        args["end_line"] = json!(2);
+        ws.replace_lines(&args).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "header\r\nfirst\r\nnext\r\nlast\r\nnext\r\nlast"
+        );
+    }
+
+    #[test]
+    fn line_edits_use_a_fresh_visible_page_and_preserve_line_endings() {
+        let root = temp_root("line-edit");
+        let mut ws = WorkspaceTools::new(&root).unwrap();
+        let path = root.join("file");
+        let original = "first\r\nsame\r\nsame\r\n終";
+        fs::write(&path, original).unwrap();
+        let read = call("read_file", json!({"path":"file","offset":2,"limit":2}));
+        let edit = call(
+            "replace_lines",
+            json!({"path":"file","start_line":3,"content":"new\nnext\n"}),
+        );
+        assert!(ws.execute(&edit).is_err());
+        ws.execute(&read).unwrap();
+        for (start, end) in [(0, 1), (1, 2), (3, 2), (3, 4), (6, 7)] {
+            let bad = call(
+                "replace_lines",
+                json!({"path":"file","start_line":start,"end_line":end,"content":"wrong"}),
+            );
+            assert!(ws.execute(&bad).is_err());
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        ws.execute(&edit).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "first\r\nsame\r\nnew\r\nnext\r\n終"
+        );
+        assert!(ws.execute(&edit).is_err());
+        let all = call("read_file", json!({"path":"file"}));
+        ws.execute(&all).unwrap();
+        let tail = call(
+            "replace_lines",
+            json!({"path":"file","start_line":5,"content":"new\nlast\n"}),
+        );
+        ws.execute(&tail).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "first\r\nsame\r\nnew\r\nnext\r\nnew\r\nlast"
+        );
+        ws.execute(&all).unwrap();
+        let delete = call(
+            "replace_lines",
+            json!({"path":"file","start_line":2,"end_line":5,"content":""}),
+        );
+        ws.execute(&delete).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first\r\nlast");
+        ws.execute(&all).unwrap();
+        fs::write(&path, "external\nchange").unwrap();
+        assert!(
+            ws.execute(&call(
+                "replace_lines",
+                json!({"path":"file","start_line":1,"content":"x"})
+            ))
+            .unwrap_err()
+            .contains("changed")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external\nchange");
+        ws.execute(&all).unwrap();
+        ws.end_task();
+        assert!(
+            ws.execute(&call(
+                "replace_lines",
+                json!({"path":"file","start_line":1,"content":"x"})
+            ))
+            .is_err()
+        );
+        let long = "a".repeat(MAX_LINE_CHARS + 1);
+        fs::write(&path, &long).unwrap();
+        ws.execute(&all).unwrap();
+        assert!(
+            ws.execute(&call(
+                "replace_lines",
+                json!({"path":"file","start_line":1,"content":"x"})
+            ))
+            .unwrap_err()
+            .contains("clipped")
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), long);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn temp_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1318,6 +1670,76 @@ mod tests {
                 .unwrap()
                 .starts_with("no files match")
         );
+    }
+
+    #[test]
+    fn search_distinguishes_invalid_roots_from_empty_directories() {
+        let root = temp_root("invalid-search");
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("README"), "sample").unwrap();
+        let ws = tools(&root);
+        let missing = json!({"path": "srrc", "pattern": "sample"});
+        for message in [
+            ws.grep(&missing).unwrap_err(),
+            ws.glob(&missing).unwrap_err(),
+        ] {
+            assert!(message.contains("`srrc`") && message.contains("workspace root"));
+        }
+        assert!(ws.glob(&json!({"path": "README", "pattern": "*"})).is_err());
+        assert!(
+            ws.grep(&json!({"path": "README", "pattern": "sample"}))
+                .unwrap()
+                .contains("README:1:sample")
+        );
+        let empty = ws
+            .grep(&json!({"path": "src", "pattern": "sample"}))
+            .unwrap();
+        assert!(empty.starts_with("no matches") && empty.contains("0 files under src"));
+        assert!(empty.contains("Omit `path`"));
+        assert!(!empty.contains("README"));
+    }
+
+    #[test]
+    fn grep_counts_text_reads_and_reports_empty_filters_and_actual_caps() {
+        let root = temp_root("grep-misses");
+        fs::write(root.join("code"), "one\ntwo\n").unwrap();
+        fs::write(root.join("data"), [0u8, 1, 2, 3]).unwrap();
+        fs::File::create(root.join("huge"))
+            .unwrap()
+            .set_len(MAX_GREP_BYTES + 1)
+            .unwrap();
+        let ws = tools(&root);
+        let miss = ws.grep(&json!({"pattern": "none"})).unwrap();
+        assert!(
+            miss.contains("1 file under .") && miss.contains("2 skipped"),
+            "{miss}"
+        );
+        let filtered = ws
+            .grep(&json!({"pattern": "none", "glob": "*.rs"}))
+            .unwrap();
+        assert!(filtered.contains("0 files") && filtered.contains("glob filter"));
+        let exact = ws
+            .grep(&json!({"pattern": "one", "max_results": 1}))
+            .unwrap();
+        assert!(!exact.contains("result cap"));
+        let capped = ws
+            .grep(&json!({"pattern": "one|two", "max_results": 1}))
+            .unwrap();
+        assert!(capped.contains("result cap") && !capped.contains("two"));
+    }
+
+    #[test]
+    fn partial_walk_warns_when_the_file_budget_is_exhausted() {
+        let root = temp_root("partial-walk");
+        fs::write(root.join("code"), "example").unwrap();
+        let mut walk = Walk {
+            visited: MAX_WALK_FILES,
+            ..Default::default()
+        };
+        walk.descend(&root, &mut |_| panic!("past budget")).unwrap();
+        let mut note = String::new();
+        walk.report_gaps(&mut note);
+        assert!(note.contains("Narrow the search path"));
     }
 
     #[test]

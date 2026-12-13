@@ -400,6 +400,100 @@ mod tests {
     }
 
     #[test]
+    fn desktop_home_and_guide_follow_the_selected_access() {
+        let (mut app, _tx) = app();
+        app.sidebar = true;
+        app.agent.cua = Some("view:mist".parse().unwrap());
+        app.files = vec!["README.md".into()];
+        app.git_branch = Some("workspace-branch".into());
+        app.spec.protocol = harness_core::Protocol::OpenAiCompatible;
+        for (width, height) in [(52, 18), (80, 24), (124, 27), (180, 60)] {
+            let page = at_size(&mut app, width, height);
+            assert!(
+                page.contains("Cua / mist") && page.contains("Ask about the sandbox screen"),
+                "{page}"
+            );
+            assert!(!page.contains("workspace-branch") && !page.contains("@README.md"));
+            assert!(!page.contains("Attach a file") && !page.contains("Survey the repo"));
+            if width >= 124 {
+                assert!(
+                    page.contains("Desktop access") && page.contains("What windows are visible?")
+                );
+                assert!(page.contains("Disconnect") && !page.contains("Open a text editor"));
+            }
+        }
+        app.on_key(KeyCode::F(1).into());
+        assert!(screen(&mut app).contains("Look at the screen"));
+        app.on_key(KeyCode::Enter.into());
+        assert_eq!(
+            app.editor.text(),
+            "What windows are visible on the desktop?"
+        );
+        assert!(!app.running);
+        app.editor.clear();
+        app.agent.cua = Some("mist".parse().unwrap());
+        let control = at_size(&mut app, 166, 42);
+        assert!(
+            control.contains("Describe a task for this desktop")
+                && control.contains("Open a text editor")
+        );
+        app.agent.cua = Some("with-tools:mist".parse().unwrap());
+        assert!(at_size(&mut app, 166, 42).contains("@README.md"));
+        app.agent.read_only = true;
+        let readonly = at_size(&mut app, 166, 42);
+        assert!(readonly.contains("view only") && !readonly.contains("@README.md"));
+    }
+
+    #[test]
+    fn desktop_sidebar_shows_access_and_redacts_typed_text() {
+        let (mut app, tx) = app();
+        app.sidebar = true;
+        app.agent.cua = Some("mist".parse().unwrap());
+        app.tool_display = super::transcript::ToolDisplay::Compact;
+        app.files = vec!["README.md".into()];
+        tx.send(event(EventKind::ModelReply {
+            request_id: "r".into(),
+            text: String::new(),
+            usage: Usage::default(),
+            trace: None,
+            tool_calls: vec![ToolCall {
+                id: "t".into(),
+                name: "computer".into(),
+                arguments: serde_json::json!({"action":"type","text":"PRIVATE_INPUT"}),
+            }],
+            reasoning: String::new(),
+        }))
+        .unwrap();
+        app.drain();
+        for (width, height) in [(125, 28), (172, 50)] {
+            let text = at_size(&mut app, width, height);
+            assert!(
+                text.contains("Desktop activity")
+                    && text.contains("Sandbox")
+                    && text.contains("view and control"),
+                "{text}"
+            );
+            assert!(text.contains("type 13 characters") && !text.contains("PRIVATE_INPUT"));
+            assert!(!text.contains("@README.md"));
+        }
+        app.tool_display = super::transcript::ToolDisplay::Hidden;
+        // The transcript retains a running card until a tool result arrives.
+        let pending = at_size(&mut app, 172, 50);
+        assert!(!pending.contains("Desktop activity") && !pending.contains("PRIVATE_INPUT"));
+        tx.send(event(EventKind::ToolResult {
+            call_id: "t".into(),
+            tool: "computer".into(),
+            ok: true,
+            output: "New screenshot".into(),
+            truncated: false,
+        }))
+        .unwrap();
+        app.drain();
+        let text = at_size(&mut app, 172, 50);
+        assert!(!text.contains("Desktop activity") && !text.contains("type 13 characters"));
+    }
+
+    #[test]
     fn wide_home_keeps_the_editor_in_place_and_has_real_file_actions() {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
         let (mut app, _tx) = app();
@@ -1030,6 +1124,42 @@ mod tests {
         app.on_paste("c004");
         assert_eq!(app.editor.text(), "/improve show c004");
         assert!(app.completion.is_none());
+    }
+
+    #[test]
+    fn complete_multiword_comparisons_and_pick_desktop_access_without_connecting() {
+        let (mut app, _tx) = app();
+        app.on_paste("/improve plan compare challenge gu");
+        let menu = at_size(&mut app, 94, 32);
+        assert!(
+            menu.contains("/improve plan compare challenge guided"),
+            "{menu}"
+        );
+        app.on_key(KeyCode::Tab.into());
+        assert_eq!(app.editor.text(), "/improve plan compare challenge guided ");
+        assert!(app.improve.is_none());
+        app.editor.clear();
+        app.on_paste("/improve compare ");
+        assert_eq!(
+            app.completion.as_ref().unwrap().items[0].label,
+            "/improve compare"
+        );
+        app.on_key(KeyCode::Esc.into());
+        app.editor.clear();
+        app.on_paste("/cu");
+        app.on_key(KeyCode::Tab.into());
+        let menu = at_size(&mut app, 76, 24);
+        assert!(
+            menu.contains("Computer use") && menu.contains("/cua with-tools NAME"),
+            "{menu}"
+        );
+        app.on_key(KeyCode::Down.into());
+        app.on_key(KeyCode::Enter.into());
+        assert_eq!(app.editor.text(), "/cua view ");
+        assert!(app.agent.cua.is_none());
+        app.on_paste("fixture");
+        assert!(app.completion.is_none());
+        assert_eq!(app.editor.text(), "/cua view fixture");
     }
 
     #[test]

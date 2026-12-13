@@ -323,6 +323,18 @@ pub fn build_contents(request: &ModelRequest) -> Vec<Value> {
             ),
         }
     }
+    if let Some(image) = &request.transcript.image {
+        push_content(
+            &mut contents,
+            "user",
+            vec![
+                json!({
+                    "inlineData":{"mimeType":image.media_type,"data":image.base64.as_ref()}
+                }),
+                json!({"text":image.caption}),
+            ],
+        );
+    }
     if !request.task.trim().is_empty() {
         push_content(&mut contents, "user", vec![json!({"text": request.task})]);
     }

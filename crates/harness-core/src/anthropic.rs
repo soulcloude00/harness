@@ -359,6 +359,12 @@ pub fn build_messages(request: &ModelRequest) -> Vec<Value> {
             }
         }
     }
+    if let Some(image) = &request.transcript.image {
+        messages.push(json!({"role":"user", "content":[
+            {"type":"image","source":{"type":"base64","media_type":image.media_type,"data":image.base64.as_ref()}},
+            {"type":"text","text":image.caption}
+        ]}));
+    }
     if !request.task.trim().is_empty() {
         messages.push(json!({"role": "user", "content": request.task}));
     }

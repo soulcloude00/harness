@@ -393,7 +393,7 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
         ctx.ensure_running()?;
         let config = HarnessConfig::load(&seed)?;
         if duplicate_of(&store, &config).is_none() {
-            add_candidate(&store, &config, harness_folder(&seed).as_deref())?;
+            add_candidate(&store, &config, config.base_dir.as_deref())?;
         }
     }
     events.emit(
@@ -1070,18 +1070,6 @@ fn check_proposal_in(path: &Path, protected: &[PathBuf]) -> Result<HarnessConfig
     result.map(|()| config)
 }
 
-/// The folder behind a seed spec (a preset has none).
-fn harness_folder(spec: &str) -> Option<PathBuf> {
-    let path = Path::new(spec);
-    if path.is_dir() {
-        Some(path.to_path_buf())
-    } else if path.is_file() {
-        path.parent().map(Path::to_path_buf)
-    } else {
-        None
-    }
-}
-
 /// One search per store at a time; a stale lock (dead process) is taken over.
 struct StoreLock {
     marker: PathBuf,
@@ -1242,11 +1230,13 @@ const SCHEMA: &str = r#"- name: string
 - system_prompt: string or null (replaces the mode's prompt)
 - prompt_appendix: string (added after the prompt; best place for targeted guidance, <= 8000 chars)
 - bootstrap, meter, self_managed_context: bool
+- plan_first: bool (use one of the available turns to draft a solution before enabling tools)
 - finish_check: bool (ask the model to verify its work once before finishing a tool-using task)
+- edit_guidance: bool (guided with read_file, write_file and shell. Give feedback after edits and ask about missing checks.)
 - max_turns: 1..5000          - max_tokens: 256..262144
 - compact_at: 0.05..1.0       - compact_to: 0.05..0.95, below compact_at
 - max_repeated_calls (0 disables the repeat guard), max_retries 0..10, shell_timeout_secs 1..86400
-- tools: null or a subset of ["read_file","write_file","edit_file","list_dir","glob","grep","todo_write","shell"] (guided only)
+- tools: null or a subset of ["read_file","write_file","edit_file","replace_lines","list_dir","glob","grep","todo_write","shell"] (guided only)
 - custom_tools: [{"name": "snake_case", "description": "...", "parameters": {JSON schema object},
     "command": "python3 \"$ARH_HARNESS_DIR/tools/x.py\"", "read_only": true, "timeout_secs": 60,
     "example": {arguments for the smoke test}}]   (at most 16; names must not clash with built-ins)
@@ -1395,6 +1385,7 @@ fn refresh_frontier(store: &Path) -> Result<String, String> {
 /// The task suite bundled with `arh`, used by `/improve` when a project has none of its own.
 pub const BUNDLED_SUITE: &str = include_str!("../../../examples/suites/coding.jsonl");
 pub const CHALLENGE_SUITE: &str = include_str!("../../../examples/suites/transfer.jsonl");
+pub const HARD_SUITE: &str = include_str!("../../../examples/suites/hard.jsonl");
 
 /// One evaluated candidate.
 #[derive(Clone, Debug)]

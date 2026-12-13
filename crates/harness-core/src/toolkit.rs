@@ -109,6 +109,8 @@ pub struct ToolkitOptions {
     /// Lines `read_file` returns when the model doesn't pass a limit. Size it to the model's
     /// window: small pages waste turns on a large-context model.
     pub read_lines: usize,
+    /// Enable line-range edits only when a harness requests this tool.
+    pub line_edits: bool,
 }
 
 /// `read_file` page size for a model with this context window (tokens).
@@ -116,6 +118,7 @@ pub fn read_lines_for_window(context_window: usize) -> usize {
     match context_window {
         w if w >= 400_000 => 2_000,
         w if w >= 128_000 => 1_000,
+        0..=16_384 => 128,
         _ => 400,
     }
 }
@@ -143,6 +146,7 @@ impl Default for ToolkitOptions {
             read_deny: Vec::new(),
             memory_dir: None,
             read_lines: 400,
+            line_edits: false,
         }
     }
 }
@@ -156,7 +160,11 @@ pub fn coding_toolkit(
     let root = workspace.root().to_path_buf();
     let mut registry = ToolRegistry::new();
     let mut names = Vec::new();
-    for spec in workspace_tool_specs_with(options.read_lines) {
+    let mut specs = workspace_tool_specs_with(options.read_lines);
+    if options.line_edits {
+        specs.push(crate::workspace::replace_lines_spec());
+    }
+    for spec in specs {
         if options.read_only && !spec.read_only {
             continue;
         }
@@ -216,6 +224,15 @@ claim a result you did not observe.";
 mod tests {
     use super::*;
     use crate::tools::{ToolCall, ToolExecutor};
+
+    #[test]
+    fn page_unknown_and_small_contexts_conservatively() {
+        assert_eq!(read_lines_for_window(0), 128);
+        assert_eq!(read_lines_for_window(16_384), 128);
+        assert_eq!(read_lines_for_window(64_000), 400);
+        assert_eq!(read_lines_for_window(128_000), 1_000);
+        assert_eq!(read_lines_for_window(400_000), 2_000);
+    }
 
     #[test]
     fn safe_env_drops_credentials_and_sets_defaults() {

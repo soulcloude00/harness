@@ -1,0 +1,18 @@
+{
+  "name": "ranges",
+  "mode": "guided",
+  "system_prompt": "You are working in a real code repository. Solve the user's task by calling tools. Start immediately with a tool call. No plans or code in chat.\nRead only the relevant source, tests and spec. Use grep to locate definitions and shell to reproduce failures. For a large file, search first or process it with a short script instead of reading the whole file.\nFix the root cause. Use replace_lines for a small change. After read_file, replace only the relevant numbered lines with correctly indented content. For a complete file use write_file. Preserve unrelated behavior and the public interface. Do not modify the tests.\nRun the requested checks with shell after saving. If no tests exist, assert known results on boundary cases. Read the actual failure, fix the issue and check again. Finish with a short factual report of the changes and check results.",
+  "tools": [
+    "read_file",
+    "grep",
+    "replace_lines",
+    "write_file",
+    "shell"
+  ],
+  "bootstrap": false,
+  "decomposition": true,
+  "memory": true,
+  "max_repeated_calls": 1,
+  "edit_guidance": true,
+  "notes": "Read a numbered page, replace a range and verify the result."
+}

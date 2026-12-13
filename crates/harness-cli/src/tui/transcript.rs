@@ -51,24 +51,8 @@ impl ToolBlock {
         self.finished = Some(Instant::now());
     }
 
-    // A command may have a nonzero exit status even when the tool invocation succeeded.
     fn command_status(&self) -> Option<&str> {
-        match self.name.as_str() {
-            "shell" => self
-                .output
-                .lines()
-                .next()?
-                .strip_prefix("exit: ")
-                .map(str::trim),
-            "bash" => {
-                let last = self.output.lines().next_back()?;
-                if last.starts_with("[timed out") {
-                    return Some("timeout");
-                }
-                last.strip_prefix("[exit ")?.strip_suffix(']')
-            }
-            _ => None,
-        }
+        harness_core::sandbox::command_status(&self.name, &self.output)
     }
 
     pub(super) fn display_state(&self) -> ToolState {
@@ -277,9 +261,15 @@ pub fn tool_title(name: &str, args: &Value) -> (String, String) {
     };
     match name {
         "shell" | "bash" => ("Bash".into(), field("command").replace('\n', " ⏎ ")),
+        "computer_screenshot" => ("Screenshot".into(), "Cua desktop".into()),
+        "computer" => ("Desktop".into(), crate::cua::input_summary(args)),
         "read_file" => ("Read".into(), field("path")),
         "write_file" => ("Write".into(), field("path")),
         "edit_file" => ("Edit".into(), field("path")),
+        "replace_lines" => (
+            "Replace".into(),
+            crate::agent_cli::describe_call(name, args),
+        ),
         "list_dir" => (
             "List".into(),
             Some(field("path"))
@@ -431,7 +421,7 @@ pub fn compact_summary(tool: &ToolBlock) -> Option<String> {
                 };
                 format!("+{} −{}", count("new_string"), count("old_string"))
             }
-            "write_file" => plural(
+            "write_file" | "replace_lines" => plural(
                 tool.args
                     .get("content")
                     .and_then(Value::as_str)
@@ -518,7 +508,10 @@ fn tool_body(tool: &ToolBlock, ctx: &Ctx) -> Vec<Line<'static>> {
     let dim = Style::default().fg(t.dim);
     match tool.state {
         ToolState::Running => {
-            if tool.name == "edit_file" || tool.name == "write_file" {
+            if matches!(
+                tool.name.as_str(),
+                "edit_file" | "write_file" | "replace_lines"
+            ) {
                 return change_preview(tool, ctx, limit.min(12));
             }
             return Vec::new();
@@ -544,7 +537,7 @@ fn tool_body(tool: &ToolBlock, ctx: &Ctx) -> Vec<Line<'static>> {
         ToolState::Ok => {}
     }
     match tool.name.as_str() {
-        "edit_file" | "write_file" => change_preview(tool, ctx, limit),
+        "edit_file" | "write_file" | "replace_lines" => change_preview(tool, ctx, limit),
         "read_file" => {
             let lines = tool
                 .output

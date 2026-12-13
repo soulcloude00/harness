@@ -176,6 +176,34 @@ Compaction (`plan_compaction`) keeps recent tool results (4) and recent history 
 reduces the rest to a 32-token digest, then summarizes at ~25% budget, then drops. It reports
 `feasible: false` when only pinned material remains.
 
+The agent also checks the structured transcript sent to providers. Repeated large
+file reads retain the latest complete observation and keep every tool-call ID
+paired. Small or unknown local contexts start with 128-line file pages. When a
+provider explicitly rejects the context size, the agent can shorten tool output
+and retry within the normal retry limit. The retry has a new request ID and
+shares the same turn. Original results stay in the session log. No tool executes
+again during this recovery. A prompt with no reducible output fails directly.
+
+When a shell result exceeds its token cap, the agent folds adjacent `INFO`,
+`DEBUG` or `TRACE` records with the same text and changing numbers. A run of
+nine or more keeps the first and last record and reports the number skipped.
+Other output, including test failures, stays in order. The usual head and tail
+limit applies if the folded result is still too large. When a spill directory
+is available the agent writes the original tool result there before folding.
+
+`--no-network` also tells agents with a workspace shell to use local tools and
+libraries. The sandbox backend determines enforcement. The execution fingerprint
+separates scores collected before these agent changes from new experiments.
+The task checks and promotion criteria stay the same.
+
+[Desktop observations](COMPUTER-USE.md) reserve space in the context budget.
+A screenshot travels with the next request and any retries, then expires.
+The serialized transcript, context hooks and model-error logs omit the pixels.
+The tool registry can mark a top-level argument private. Desktop typing uses
+this for `text`. The loop records a placeholder on the proposed call and the
+execution event, including proposals that policy blocks. The approver, tool
+hooks and executor receive the actual arguments.
+
 ## Generation protocol
 
 | Concept | Autoregressive | Block diffusion | Infill |

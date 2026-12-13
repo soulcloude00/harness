@@ -251,7 +251,26 @@ fn approval(frame: &mut Frame, app: &mut App, area: Rect) -> u16 {
         .as_ref()
         .map_or(name.clone(), |agent| format!("{agent} · {name}"));
     let w = area.width as usize - 4;
-    let detail = if matches!(call.name.as_str(), "shell" | "bash")
+    let desktop = app.agent.cua.as_ref().filter(|_| {
+        origin.is_none() && matches!(call.name.as_str(), "computer_screenshot" | "computer")
+    });
+    let detail = if let Some(target) = desktop {
+        let action = if call.name == "computer" {
+            format!(
+                "Send input to {} ({}) and share the resulting screen",
+                target.name(),
+                crate::cua::input_summary(&call.arguments)
+            )
+        } else {
+            format!("Share the screen of {}", target.name())
+        };
+        let mut body = format!("{action} with {}/{}.", app.spec.endpoint, app.spec.model);
+        if call.name == "computer" || call.arguments != serde_json::json!({}) {
+            body.push('\n');
+            body.push_str(&serde_json::to_string_pretty(&call.arguments).unwrap_or_default());
+        }
+        Some(body)
+    } else if matches!(call.name.as_str(), "shell" | "bash")
         && call.arguments.as_object().is_some_and(|o| o.len() == 1)
     {
         call.arguments["command"].as_str().map(String::from)
@@ -302,7 +321,16 @@ fn approval(frame: &mut Frame, app: &mut App, area: Rect) -> u16 {
     } else {
         String::new()
     };
-    let always = format!("Always allows {scope} for this session");
+    let always = if desktop.is_some() {
+        let access = if call.name == "computer" {
+            "all input and follow-up screens"
+        } else {
+            "screenshots"
+        };
+        format!("Always allows {access} until disconnect")
+    } else {
+        format!("Always allows {scope} for this session")
+    };
     frame.render_widget(
         line_with_end(
             vec![Span::styled(
@@ -527,6 +555,15 @@ pub fn draw_input(
         let placeholder = match (app.running, width) {
             (true, 38..) => "Steer the agent at its next step",
             (true, _) => "Send guidance",
+            (false, 35..)
+                if app
+                    .desktop_only()
+                    .is_some_and(|d| d.view_only(app.agent.read_only)) =>
+            {
+                "Ask about the sandbox screen"
+            }
+            (false, 35..) if app.desktop_only().is_some() => "Describe a task for this desktop",
+            (false, _) if app.desktop_only().is_some() => "Ask about the screen",
             (false, 52..) if !app.home() => "Ask anything, @ attach a file or / for commands",
             (false, 36..) => "Ask anything about this project",
             _ => "Ask anything",
@@ -589,6 +626,19 @@ pub fn draw_status(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         format!("approve: {}", app.mode().label())
     };
+    let approval = if let Some(target) = &app.agent.cua {
+        let label = target.label(app.agent.read_only);
+        let room = width.saturating_sub(approval.width() + 16);
+        if room >= 8 {
+            format!("cua {} · {approval}", clip_width(&label, room.min(32)))
+        } else if width >= approval.width() + 9 {
+            format!("cua · {approval}")
+        } else {
+            approval
+        }
+    } else {
+        approval
+    };
     let approval_style = match app.mode() {
         crate::agent_cli::ApprovalMode::Auto => dim.fg(t.warn),
         _ => dim,
@@ -625,7 +675,8 @@ pub fn draw_status(frame: &mut Frame, app: &mut App, area: Rect) {
             Style::default().fg(t.heading),
         )];
         let used = spans[0].width();
-        if !app.harness_name.is_empty()
+        if app.desktop_only().is_none()
+            && !app.harness_name.is_empty()
             && app.harness_name != "…"
             && used + app.harness_name.width() + 3 <= available
         {

@@ -679,6 +679,44 @@ fn sbpl_path(path: &Path) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Read a foreground command's exit status from the built-in tool results. A
+/// successful dispatch can still report a timeout, signal or nonzero status.
+/// Missing / unfamiliar status formats remain unknown. Never use this display
+/// information as a verdict on a task.
+pub fn command_status<'a>(tool: &str, output: &'a str) -> Option<&'a str> {
+    let status = match tool {
+        "shell" => output.lines().next()?.strip_prefix("exit: ")?.trim(),
+        "bash" => {
+            // Finished background jobs can be announced after the foreground status.
+            let last = output.lines().rev().find(|line| {
+                !(line.starts_with("[job ") && line.ends_with(" shows its output]"))
+            })?;
+            if last.starts_with("[timed out after ") && last.ends_with(']') {
+                return Some("timeout");
+            }
+            if last == "[killed by signal]" {
+                return Some("signal");
+            }
+            last.strip_prefix("[exit ")?.strip_suffix(']')?
+        }
+        _ => return None,
+    };
+    (matches!(status, "signal" | "timeout") || status.parse::<i32>().is_ok()).then_some(status)
+}
+
+/// Recognize common empty test runner summaries, even from a runner that exits zero.
+/// This is a diagnostic hint only. A process can print arbitrary text.
+pub fn no_tests_ran(output: &str) -> bool {
+    output.lines().any(|line| {
+        let s = line.trim();
+        s.starts_with("Ran 0 tests in ")
+            || s.starts_with("no tests ran in ")
+            || s == "NO TESTS RAN"
+            || s.starts_with("No tests found")
+            || s.starts_with("collected 0 items")
+    })
+}
+
 /// A `shell` tool executed through a [`Sandbox`].
 pub struct ShellExecutor<S: Sandbox> {
     pub sandbox: S,
@@ -769,6 +807,32 @@ mod tests {
             cwd: cwd.to_path_buf(),
             policy: SandboxPolicy::default(),
         }
+    }
+
+    #[test]
+    fn status_uses_the_command_envelope_and_ignores_unrelated_output() {
+        for (tool, output, expected) in [
+            ("shell", "exit: 1\nstdout:\nexit: 0", Some("1")),
+            ("shell", "exit: timeout\n", Some("timeout")),
+            ("bash", "[exit 2]\n[exit 0]", Some("0")),
+            ("bash", "[killed by signal]", Some("signal")),
+            ("bash", "[timed out after 3s]", Some("timeout")),
+            (
+                "bash",
+                "text\n[exit 3]\n[job 4 finished: exit 0; shows its output]",
+                Some("3"),
+            ),
+            ("bash", "[job 4 running]", None),
+            ("shell", "exit: with care", None),
+            ("read_file", "[exit 1]", None),
+        ] {
+            assert_eq!(command_status(tool, output), expected, "{tool} {output}");
+        }
+        assert!(no_tests_ran(
+            "exit: 5\nstderr:\nRan 0 tests in 0.000s\n\nNO TESTS RAN"
+        ));
+        assert!(no_tests_ran("no tests ran in 0.01s\n[exit 5]"));
+        assert!(!no_tests_ran("Ran 10 tests in 0.082s\nOK"));
     }
 
     #[test]

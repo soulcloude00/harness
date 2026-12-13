@@ -41,9 +41,18 @@ fn save_history(store: &Path, trials: &[Trial]) -> Result<(), String> {
     store::atomic_write(&store.join("optimizer.jsonl"), bytes)
 }
 
+/// Changes are made against the complete schema. Optional defaults are omitted from
+/// saved configurations to preserve existing execution fingerprints.
+fn settings(config: &HarnessConfig) -> Result<Value, String> {
+    let mut value = serde_json::to_value(config).map_err(|e| e.to_string())?;
+    value["edit_guidance"] = json!(config.edit_guidance);
+    value["plan_first"] = json!(config.plan_first);
+    Ok(value)
+}
+
 fn fields(parent: &HarnessConfig, child: &HarnessConfig) -> Result<Vec<String>, String> {
-    let a = serde_json::to_value(parent).map_err(|e| e.to_string())?;
-    let b = serde_json::to_value(child).map_err(|e| e.to_string())?;
+    let a = settings(parent)?;
+    let b = settings(child)?;
     let mut keys: Vec<_> = a
         .as_object()
         .ok_or("expected harness object")?
@@ -76,7 +85,7 @@ fn expand_edit(data: Value, parent: &CandidateInfo, to: &Path) -> Result<(), Str
             parent.id
         ));
     }
-    let mut config = serde_json::to_value(&parent.config).map_err(|e| e.to_string())?;
+    let mut config = settings(&parent.config)?;
     for (key, value) in edit.changes {
         if config.get(&key).is_none() || matches!(key.as_str(), "name" | "notes") {
             return Err(format!("unknown or invalid harness setting {key}"));
@@ -177,8 +186,42 @@ fn probe(
     };
     let guidance =
         |instruction: &str| json!(format!("{}\n{instruction}", config.prompt_appendix).trim());
+    if matches!(plan.policy.tactic, Tactic::Repair | Tactic::Economize) {
+        if signal.plan_without_action && config.plan_first {
+            change(
+                "plan_first",
+                json!(false),
+                "The agent finished after a draft without executing a tool. Try direct action.",
+            );
+        }
+        if signal.overflow_retries > 0 || signal.duplicate_reads > 0 {
+            change(
+                "prompt_appendix",
+                guidance(
+                    "Keep observations short. Search for a symbol before reading a large file, request only relevant line ranges and process large data with a script. Avoid repeating unchanged reads.",
+                ),
+                "The trace needed context recovery or repeated a large read. Test smaller observations.",
+            );
+        }
+    }
     match plan.policy.tactic {
         Tactic::Repair => {
+            if signal.empty_suites > 0 {
+                change(
+                    "prompt_appendix",
+                    guidance(
+                        "If a test runner finds no tests, stop discovery. Import the changed code and directly assert independent expected results on ordinary and boundary cases.",
+                    ),
+                    "A test runner found zero tests. Try a direct regression check.",
+                );
+            }
+            if signal.completed && (signal.no_edit || signal.unchecked_edit) {
+                change(
+                    "edit_guidance",
+                    json!(true),
+                    "A completed attempt left no changed solution or no command after its last edit. Try feedback at the point of editing.",
+                );
+            }
             if signal.failed_tool.as_deref() == Some("edit_file") {
                 change(
                     "prompt_appendix",
@@ -247,6 +290,16 @@ fn probe(
         }
         Tactic::Ablate => {
             change(
+                "plan_first",
+                json!(false),
+                "Measure the effect of skipping the initial tool-free draft.",
+            );
+            change(
+                "edit_guidance",
+                json!(false),
+                "Measure the effect of removing automated edit feedback.",
+            );
+            change(
                 "finish_check",
                 json!(false),
                 "Measure the cost of the verification turn.",
@@ -272,9 +325,11 @@ fn probe(
                 .iter()
                 .find(|c| Some(&c.id) == plan.donor.as_ref())?
                 .config;
-            let settings = serde_json::to_value(donor).ok()?;
+            let settings = settings(donor).ok()?;
             for field in [
                 "prompt_appendix",
+                "edit_guidance",
+                "plan_first",
                 "finish_check",
                 "bootstrap",
                 "meter",
@@ -289,7 +344,7 @@ fn probe(
             }
         }
     }
-    let original = serde_json::to_value(config).ok()?;
+    let original = settings(config).ok()?;
     for (field, value, notes) in choices {
         if original[field] == value || plan.policy.field.as_ref().is_some_and(|f| f != field) {
             continue;
@@ -319,6 +374,11 @@ struct TraceSignal {
     repeats: usize,
     failed_tool: Option<String>,
     no_edit: bool,
+    unchecked_edit: bool,
+    empty_suites: usize,
+    duplicate_reads: usize,
+    overflow_retries: usize,
+    plan_without_action: bool,
     summary: String,
     excerpt: String,
 }
@@ -362,16 +422,27 @@ pub(super) fn activity(session: &SessionLog) -> String {
 
 fn inspect_tools(session: &SessionLog) -> TraceSignal {
     let mut failed = 0;
-    let mut unchecked_edit = false;
     let mut calls = BTreeSet::new();
     let mut example = String::new();
     let mut signal = TraceSignal::default();
+    let mut planned = false;
     for event in &session.events {
         match &event.kind {
+            EventKind::Nudge { reason, .. } if reason == "plan_first" => planned = true,
+            EventKind::Compaction {
+                action,
+                section_ids,
+                ..
+            } if action == "duplicate_reads" => {
+                signal.duplicate_reads += section_ids.len();
+            }
+            EventKind::Compaction { action, .. } if action == "context_overflow" => {
+                signal.overflow_retries += 1;
+            }
             EventKind::SessionFinished { reason, .. } => {
                 signal.completed = *reason == harness_core::EndReason::Completed;
             }
-            EventKind::Verification { .. } => unchecked_edit = false,
+            EventKind::Verification { .. } => signal.unchecked_edit = false,
             EventKind::ToolCall {
                 tool, arguments, ..
             } => {
@@ -386,25 +457,21 @@ fn inspect_tools(session: &SessionLog) -> TraceSignal {
                 // that it tested the right behavior or that the checks passed.
                 if *ok {
                     match tool.as_str() {
-                        "write_file" | "edit_file" => unchecked_edit = true,
-                        "shell" | "bash" => unchecked_edit = false,
+                        "write_file" | "edit_file" | "replace_lines" => {
+                            signal.unchecked_edit = true
+                        }
+                        "shell" | "bash" => signal.unchecked_edit = false,
                         _ => {}
                     }
                 }
-                let status = match tool.as_str() {
-                    "shell" => output.lines().next().and_then(|l| l.strip_prefix("exit: ")),
-                    "bash" => output
-                        .lines()
-                        .last()
-                        .and_then(|l| l.strip_prefix("[exit "))
-                        .and_then(|s| s.strip_suffix(']')),
-                    _ => None,
-                };
-                if !ok
-                    || status
-                        .and_then(|v| v.parse::<i32>().ok())
-                        .is_some_and(|n| n != 0)
+                if *ok
+                    && matches!(tool.as_str(), "shell" | "bash")
+                    && harness_core::sandbox::no_tests_ran(output)
                 {
+                    signal.empty_suites += 1;
+                }
+                let status = harness_core::sandbox::command_status(tool, output);
+                if !ok || status.is_some_and(|code| code != "0") {
                     failed += 1;
                     if signal.failed_tool.is_none() {
                         signal.failed_tool = Some(tool.clone());
@@ -421,7 +488,29 @@ fn inspect_tools(session: &SessionLog) -> TraceSignal {
         session.tool_call_count(),
         signal.repeats
     );
-    if unchecked_edit {
+    signal.plan_without_action = planned && signal.completed && calls.is_empty();
+    if signal.plan_without_action {
+        signal.summary.push_str(" · draft without tool use");
+    }
+    if signal.duplicate_reads > 0 {
+        signal.summary.push_str(&format!(
+            " · {}",
+            crate::plural(signal.duplicate_reads, "duplicate large read")
+        ));
+    }
+    if signal.overflow_retries > 0 {
+        signal.summary.push_str(&format!(
+            " · {} after context overflow",
+            crate::plural(signal.overflow_retries, "smaller request")
+        ));
+    }
+    if signal.empty_suites > 0 {
+        signal.summary.push_str(&format!(
+            " · {} reported zero tests",
+            crate::plural(signal.empty_suites, "command")
+        ));
+    }
+    if signal.unchecked_edit {
         signal
             .summary
             .push_str(" · no shell command or verify hook after the last file edit");
@@ -698,6 +787,20 @@ mod tests {
     }
 
     #[test]
+    fn optional_guidance_can_be_enabled_and_reverted_in_a_small_edit() {
+        let (root, _) = setup();
+        add_candidate(&root.0, &HarnessConfig::guided(), None).unwrap();
+        let parent = candidates(&root.0).pop().unwrap();
+        let edit = json!({"parent":parent.id,"name":"change","notes":"test","changes":{"edit_guidance":true}});
+        let path = root.0.join("proposals/guide.json");
+        fs::write(&path, edit.to_string()).unwrap();
+        let (_, config, changed) = register(&root.0, &path, &parent, &Default::default()).unwrap();
+        assert!(config.edit_guidance);
+        assert_eq!(changed, ["edit_guidance"]);
+        assert_eq!(fields(&config, &parent.config).unwrap(), changed);
+    }
+
+    #[test]
     fn an_overridden_setting_cannot_win_or_be_installed_by_luck() {
         let (root, parent) = setup();
         let base = crate::agent_cli::AgentArgs {
@@ -773,6 +876,59 @@ mod tests {
     }
 
     #[test]
+    fn distinguish_context_pressure_and_a_draft_without_tools() {
+        let (_root, mut parent) = setup();
+        let plan = Plan {
+            policy: Policy {
+                tactic: Tactic::Repair,
+                field: None,
+            },
+            parent: parent.id.clone(),
+            donor: None,
+            learned_from: None,
+            task: "case".into(),
+            run: 0,
+            evidence: "trace".into(),
+        };
+        let mut log = SessionLog::new();
+        log.record(EventKind::Nudge {
+            reason: "plan_first".into(),
+            text: "draft".into(),
+        });
+        assert!(!inspect_tools(&log).plan_without_action);
+        log.record(EventKind::SessionFinished {
+            reason: harness_core::EndReason::Completed,
+            turns: 2,
+        });
+        let signal = inspect_tools(&log);
+        assert!(signal.plan_without_action);
+        parent.config.plan_first = true;
+        let edit = probe(&plan, &parent, &[], &signal).unwrap();
+        assert_eq!(edit["changes"], json!({"plan_first":false}));
+
+        let mut log = SessionLog::new();
+        for action in ["context_overflow", "duplicate_reads"] {
+            log.record(EventKind::Compaction {
+                action: action.into(),
+                section_ids: vec!["tx-2".into()],
+                reclaims: 5000,
+            });
+        }
+        let signal = inspect_tools(&log);
+        assert!(
+            signal.summary.contains("1 smaller request")
+                && signal.summary.contains("1 duplicate large read")
+        );
+        let edit = probe(&plan, &parent, &[], &signal).unwrap();
+        assert!(
+            edit["changes"]["prompt_appendix"]
+                .as_str()
+                .unwrap()
+                .contains("relevant line ranges")
+        );
+    }
+
+    #[test]
     fn only_evidence_after_the_last_successful_write_counts() {
         let mut log = SessionLog::new();
         let tool = |name: &str, ok| EventKind::ToolResult {
@@ -806,6 +962,9 @@ mod tests {
         for (tool, output) in [
             ("bash", "command\n[exit 1]"),
             ("shell", "exit: 2\nstdout:\n"),
+            ("shell", "exit: timeout\n"),
+            ("bash", "[killed by signal]"),
+            ("shell", "exit: 0\nRan 0 tests in 0.00s\n"),
             ("bash", "[exit 2]\n[exit 0]"),
             ("read_file", "[exit 1]"),
         ] {
@@ -820,7 +979,9 @@ mod tests {
         log.save(&trace).unwrap();
         let mut result = diagnosis(&trace);
         assert_eq!(result.failed_tool.as_deref(), Some("bash"));
-        assert!(result.summary.contains("2 failed"));
+        assert!(result.summary.contains("4 failed"));
+        assert_eq!(result.empty_suites, 1);
+        assert!(result.summary.contains("1 command reported zero tests"));
         let check = root.0.join("check.log");
         fs::write(&check, "$ test -f output\nchanged files = []").unwrap();
         result.inspect_check(&check);

@@ -145,6 +145,9 @@ pub struct AgentArgs {
     /// Workspace root the tools are confined to (default: current directory).
     #[arg(long, short = 'C')]
     pub workspace: Option<PathBuf>,
+    /// Granted only by the top-level CLI or /cua, never by a harness.
+    #[arg(skip)]
+    pub cua: Option<crate::cua::Target>,
     /// System prompt override (default: the built-in coding prompt).
     #[arg(long)]
     pub system: Option<String>,
@@ -202,6 +205,7 @@ impl Default for AgentArgs {
     fn default() -> Self {
         Self {
             workspace: None,
+            cua: None,
             system: None,
             sandbox: "auto".into(),
             read_only: false,
@@ -304,7 +308,10 @@ impl AgentArgs {
 
     /// The harness config with command-line overrides applied.
     pub fn harness_config(&self, spec: &EndpointSpec) -> Result<HarnessConfig, String> {
-        let mut config = HarnessConfig::load(&self.harness_spec(spec))?;
+        self.apply_overrides(HarnessConfig::load(&self.harness_spec(spec))?)
+    }
+
+    fn apply_overrides(&self, mut config: HarnessConfig) -> Result<HarnessConfig, String> {
         if let Some(system) = &self.system {
             config.system_prompt = Some(system.clone());
         }
@@ -326,10 +333,23 @@ impl AgentArgs {
 
     /// Build tools, prompt, loop settings, and the sub-call environment for one agent.
     pub fn prepare(&self, root: &Path, spec: &EndpointSpec) -> Result<Prepared, String> {
-        let mut harness = self.harness_config(spec)?;
+        let desktop = self.cua.as_ref().filter(|_| {
+            !self.no_tools
+                && self.evaluation.is_none()
+                && self.memory_root.is_none()
+                && current_depth() == 0
+        });
+        // A view-only desktop must not inherit a shell, plugin, skill or
+        // delegation route which could independently drive the same sandbox.
+        let desktop_only = desktop.is_some_and(|target| target.desktop_only(self.read_only));
+        let mut harness = if desktop_only {
+            self.apply_overrides(crate::cua::desktop_harness())?
+        } else {
+            self.harness_config(spec)?
+        };
         // Sub-calls run inside the sandbox, which cannot read stored keys. Share the key only
         // when the user opted in; otherwise don't advertise sub-calls that would fail.
-        let isolated = self.evaluation.is_some();
+        let isolated = self.evaluation.is_some() || desktop_only;
         let saved = if isolated {
             harness.decomposition = false;
             harness.memory = false;
@@ -413,10 +433,19 @@ impl AgentArgs {
         if let Some(run) = &self.evaluation {
             read_deny.extend(run.protected.iter().cloned());
         }
-        let (mut tools, mut executor) = if self.no_tools {
+        let (mut tools, mut executor) = if self.no_tools || desktop_only {
             (ToolRegistry::new(), ToolRouter::new())
         } else {
-            let window = spec.profile(None).map_or(0, |p| p.context_window);
+            // An unrecognized local model gets the generic profile. Its
+            // nominal window is not the server's configured context size.
+            // Start with a small page and let the model request more.
+            let window = spec.profile(None).map_or(0, |p| {
+                if spec.endpoint == "local" && p.id == "generic-autoregressive" {
+                    0
+                } else {
+                    p.context_window
+                }
+            });
             let options = ToolkitOptions {
                 shell: ShellBackend::parse(&self.sandbox)?,
                 shell_timeout: Duration::from_secs(harness.shell_timeout_secs),
@@ -429,7 +458,28 @@ impl AgentArgs {
             };
             harness.toolkit(root, &options, &env, std::slice::from_ref(&live))?
         };
-        let mut system = harness.system_prompt(root);
+        let mut system = if desktop_only {
+            harness.system_prompt.clone().unwrap_or_default()
+        } else {
+            harness.system_prompt(root)
+        };
+        if self.no_network && (tools.get("shell").is_some() || tools.get("bash").is_some()) {
+            system.push_str(
+                "\n\nRun workspace commands offline. Use existing tools and standard libraries. \
+                 If a dependency is missing, try a local alternative. Avoid downloads, system \
+                 installs and changes to system permissions.",
+            );
+        }
+        if let Some(target) = desktop {
+            executor = crate::cua::attach(
+                target,
+                &spec.model,
+                self.read_only,
+                &mut tools,
+                executor,
+                &mut system,
+            )?;
+        }
         // Skills (SKILL.md folders, the format other agents use): listed here, loaded on demand.
         if !self.no_tools && !isolated {
             let skills =
@@ -561,7 +611,13 @@ impl Approver for ConsoleApprover {
         eprint!(
             "\n  ? allow {} {} [y/N] ",
             call.name,
-            describe_call(&call.name, &call.arguments)
+            if call.name == "computer" {
+                format!("{} · shares the resulting screen", call.arguments)
+            } else if call.name == "replace_lines" {
+                call.arguments.to_string()
+            } else {
+                describe_call(&call.name, &call.arguments)
+            }
         );
         let _ = io::stderr().flush();
         let mut answer = String::new();
@@ -581,6 +637,8 @@ pub fn describe_call(tool: &str, arguments: &serde_json::Value) -> String {
     let field = |name: &str| arguments.get(name).and_then(serde_json::Value::as_str);
     let text = match tool {
         "shell" | "bash" => field("command").map(str::to_string),
+        "computer_screenshot" => Some("share the sandbox screen with the model".into()),
+        "computer" => Some(crate::cua::input_summary(arguments)),
         "read_file" => {
             field("path").map(
                 |path| match (arguments.get("offset"), arguments.get("limit")) {
@@ -590,6 +648,15 @@ pub fn describe_call(tool: &str, arguments: &serde_json::Value) -> String {
                 },
             )
         }
+        "replace_lines" => field("path").map(|path| {
+            let start = &arguments["start_line"];
+            let end = arguments.get("end_line").unwrap_or(start);
+            if start == end {
+                format!("{path}:{start}")
+            } else {
+                format!("{path}:{start}–{end}")
+            }
+        }),
         "write_file" | "edit_file" | "list_dir" => field("path").map(str::to_string),
         "glob" => field("pattern").map(str::to_string),
         "grep" => field("pattern").map(|pattern| match field("path") {
@@ -664,7 +731,10 @@ impl EventPrinter {
                 tool, ok, output, ..
             } => {
                 let lines = if self.verbose { 40 } else { 4 };
-                let mark = if *ok { "⎿" } else { "✗" };
+                let failed = !ok
+                    || harness_core::sandbox::command_status(tool, output)
+                        .is_some_and(|code| code != "0");
+                let mark = if failed { "✗" } else { "⎿" };
                 for (index, line) in result_preview(output, lines).lines().enumerate() {
                     let lead = if index == 0 { mark } else { " " };
                     eprintln!("    {lead} {line}");
@@ -947,8 +1017,17 @@ pub fn print(
         ledger,
         mut hooks,
     } = agent.prepare(&root, &spec)?;
-    // Nobody reviews a headless answer before it counts: check it once before finishing.
-    loop_config.finish_check = !tools.is_empty();
+    // Desktop tools refresh the screen after every action. A generic coding
+    // finish check can prompt another input after the task is already complete.
+    let desktop_only = agent
+        .cua
+        .as_ref()
+        .is_some_and(|t| t.desktop_only(agent.read_only));
+    // A repair harness already asks about missing evidence. Preserve an explicit
+    // generic check, and keep the usual check if the repair tools are unavailable.
+    loop_config.finish_check = !desktop_only
+        && !tools.is_empty()
+        && (loop_config.finish_check || !loop_config.edit_guidance || tools.get("shell").is_none());
     if let Some(secs) = agent.time_limit.filter(|_| !tools.is_empty()) {
         loop_config.time_limit_secs = Some(secs);
         system.push_str(&format!(

@@ -66,6 +66,7 @@ fn item_line(
 fn activity(app: &App, width: usize, t: Theme) -> Vec<Line<'static>> {
     let mut files = Vec::new();
     let mut commands = Vec::new();
+    let mut desktop_actions = Vec::new();
     let mut plan = None;
     let reviewed = match &app.change_summary {
         Some(super::review::Summary::Ready(changes)) if !app.running => &changes.files[..],
@@ -86,19 +87,27 @@ fn activity(app: &App, width: usize, t: Theme) -> Vec<Line<'static>> {
             continue;
         }
         match tool.name.as_str() {
+            "computer_screenshot" | "computer" if desktop_actions.len() < 4 => {
+                let label = if tool.name == "computer" {
+                    crate::cua::input_summary(&tool.args)
+                } else {
+                    "Screenshot".into()
+                };
+                desktop_actions.push(item_line("✓", &label, state, width, t));
+            }
             "bash" | "shell" if commands.len() < 5 => {
                 if let Some(command) = tool.args["command"].as_str() {
                     commands.push(item_line("✓", command, state, width, t));
                 }
             }
-            "read_file" | "write_file" | "edit_file" if files.len() < 6 => {
+            "read_file" | "write_file" | "edit_file" | "replace_lines" if files.len() < 6 => {
                 if let Some(path) = tool.args["path"].as_str()
                     && !files.iter().any(|(p, _)| *p == path)
                     && !reviewed.iter().take(6).any(|file| file.path == path)
                 {
                     let icon = match tool.name.as_str() {
                         "write_file" => "+",
-                        "edit_file" => "~",
+                        "edit_file" | "replace_lines" => "~",
                         _ => "·",
                     };
                     files.push((path, item_line(icon, path, state, width, t)));
@@ -119,6 +128,11 @@ fn activity(app: &App, width: usize, t: Theme) -> Vec<Line<'static>> {
                 .take(3)
                 .map(Line::from),
         );
+        lines.push(Line::default());
+    }
+    if !desktop_actions.is_empty() {
+        lines.push(heading("Desktop activity", t));
+        lines.extend(desktop_actions);
         lines.push(Line::default());
     }
     if let Some(plan) = plan {
@@ -214,7 +228,11 @@ fn navigation(frame: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
     let dim = Style::default().fg(t.dim);
     let width = area.width as usize;
-    frame.render_widget(heading("Workspace", t), row(area, area.y));
+    let desktop = app.desktop_only().is_some();
+    frame.render_widget(
+        heading(if desktop { "Conversation" } else { "Workspace" }, t),
+        row(area, area.y),
+    );
     let mut y = area.y + 2;
     let step = if area.height >= 33 { 2 } else { 1 };
     for (label, key, command) in [
@@ -286,7 +304,28 @@ fn navigation(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         y += 1;
     }
-    if bottom >= y + 5 {
+    if desktop && bottom >= y + 5 {
+        frame.render_widget(heading("Desktop access", t), row(area, y + 1));
+        button(frame, app, row(area, y + 3), "Status", "/cua", "cua");
+        button(
+            frame,
+            app,
+            row(area, y + 4),
+            "Permissions",
+            "/approve",
+            "approve",
+        );
+        if !app.running && bottom >= y + 6 {
+            button(
+                frame,
+                app,
+                row(area, y + 5),
+                "Disconnect",
+                "/cua off",
+                "cua off",
+            );
+        }
+    } else if !desktop && bottom >= y + 5 {
         let files = super::home::project_files(&app.files, (bottom - y - 4).min(7) as usize);
         if !files.is_empty() {
             y += 1;
@@ -447,6 +486,24 @@ fn session(frame: &mut Frame, app: &mut App, area: Rect, single: bool) {
         ),
         Line::default(),
     ];
+    if let Some(target) = app.agent.cua.as_ref() {
+        app.side_rows
+            .push((row(area, y + lines.len() as u16), Action::Command("cua")));
+        lines.push(pair(
+            "Sandbox",
+            clip_width(target.name(), width.saturating_sub(9)),
+            width,
+            t,
+        ));
+        let access = target.access(app.agent.read_only);
+        lines.push(pair(
+            "Access",
+            clip_width(access, width.saturating_sub(7)),
+            width,
+            t,
+        ));
+        lines.push(Line::default());
+    }
     if let Some(job) = &app.improve {
         app.side_rows.push((
             row(area, y + lines.len() as u16),
@@ -523,7 +580,16 @@ fn session(frame: &mut Frame, app: &mut App, area: Rect, single: bool) {
         Paragraph::new(lines),
         Rect::new(area.x, y, area.width, height),
     );
-    if !app.running && !app.checkpoints.is_empty() {
+    if single && app.desktop_only().is_some() && !app.running {
+        button(
+            frame,
+            app,
+            row(area, limit + 1),
+            "Disconnect",
+            "/cua off",
+            "cua off",
+        );
+    } else if !app.running && !app.checkpoints.is_empty() {
         button(
             frame,
             app,

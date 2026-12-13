@@ -379,18 +379,28 @@ pub fn truncate_middle(text: &str, target_tokens: usize) -> String {
     }
     const MARKER: &str = "\n…[truncated]…\n";
     let marker_tokens = estimate_tokens(MARKER);
-    if target_tokens <= marker_tokens + 4 {
-        return text.chars().take(target_tokens.saturating_mul(4)).collect();
-    }
-    let target_chars = (target_tokens - marker_tokens) * 4;
-    let head_chars = target_chars * 2 / 3;
-    let tail_chars = target_chars - head_chars;
-    let head: String = text.chars().take(head_chars).collect();
-    let tail: String = {
-        let reversed: Vec<char> = text.chars().rev().take(tail_chars).collect();
-        reversed.into_iter().rev().collect()
+    // Count quarter-tokens just as estimate_tokens does. Counting Unicode
+    // scalars as ASCII here could make a clipped result larger than its input.
+    let fit = |chars: &mut dyn Iterator<Item = char>, tokens: usize| {
+        let mut left = tokens.saturating_mul(4);
+        let mut bytes = 0;
+        for ch in chars {
+            let units = if ch.is_ascii() { 1 } else { 4 };
+            if left < units {
+                break;
+            }
+            left -= units;
+            bytes += ch.len_utf8();
+        }
+        bytes
     };
-    format!("{head}{MARKER}{tail}")
+    if target_tokens <= marker_tokens + 4 {
+        return text[..fit(&mut text.chars(), target_tokens)].to_string();
+    }
+    let room = target_tokens - marker_tokens;
+    let head = fit(&mut text.chars(), room - room / 3);
+    let tail = fit(&mut text.chars().rev(), room / 3);
+    format!("{}{MARKER}{}", &text[..head], &text[text.len() - tail..])
 }
 
 /// Recent tool results are kept verbatim; older ones are cleared to a digest.
@@ -618,6 +628,24 @@ mod tests {
         // Include the id so sections of equal size are not exact duplicates.
         let body = tokens.saturating_mul(4).saturating_sub(id.len());
         ContextSection::new(id, kind, format!("{id}{}", "x".repeat(body)))
+    }
+
+    #[test]
+    fn truncation_bounds_both_multibyte_and_ascii_tokens() {
+        for text in [
+            "測試".repeat(80),
+            "é123abc東京".repeat(40),
+            "ascii".repeat(120),
+        ] {
+            for target in 0..=estimate_tokens(&text) {
+                let clipped = truncate_middle(&text, target);
+                assert!(estimate_tokens(&clipped) <= target, "{target}: {clipped}");
+                if target >= 16 {
+                    assert!(text.starts_with(clipped.chars().next().unwrap()));
+                    assert!(text.ends_with(clipped.chars().last().unwrap()));
+                }
+            }
+        }
     }
 
     #[test]

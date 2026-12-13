@@ -586,6 +586,13 @@ pub fn build_messages_with_reasoning(
             }
         }
     }
+    // Keep all function results contiguous before adding the visual observation.
+    if let Some(image) = &request.transcript.image {
+        messages.push(json!({"role":"user","content":[
+            {"type":"image_url","image_url":{"url":image.data_url()}},
+            {"type":"text","text":image.caption}
+        ]}));
+    }
     // The live objective goes last: the transcript is the conversation that led here.
     if !request.task.trim().is_empty() {
         messages.push(json!({"role": "user", "content": request.task}));

@@ -5,7 +5,7 @@
 //! typed, attaches permission metadata to every tool, and lets the harness filter what a given
 //! model sees.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -176,10 +176,14 @@ fn json_kind(value: &serde_json::Value) -> &'static str {
     }
 }
 
+/// A placeholder for a tool argument omitted from the log and transcript.
+pub const REDACTED_ARGUMENT: &str = "[redacted]";
+
 /// The tools available for one run.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, ToolSpec>,
+    private_args: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ToolRegistry {
@@ -189,6 +193,27 @@ impl ToolRegistry {
 
     pub fn register(&mut self, spec: ToolSpec) {
         self.tools.insert(spec.name.clone(), spec);
+    }
+
+    /// Hide a top-level argument in assistant history and tool events. The
+    /// approval prompt, validation, hooks and executor still see the original.
+    pub fn redact_argument(&mut self, tool: &str, argument: &str) {
+        self.private_args
+            .entry(tool.into())
+            .or_default()
+            .insert(argument.into());
+    }
+
+    pub(crate) fn history_call(&self, call: &ToolCall) -> ToolCall {
+        let mut record = call.clone();
+        if let Some(keys) = self.private_args.get(&call.name) {
+            for key in keys {
+                if let Some(value) = record.arguments.get_mut(key) {
+                    *value = REDACTED_ARGUMENT.into();
+                }
+            }
+        }
+        record
     }
 
     pub fn get(&self, name: &str) -> Option<&ToolSpec> {
@@ -222,6 +247,9 @@ impl ToolRegistry {
                 .filter(|(_, spec)| predicate(spec))
                 .map(|(name, spec)| (name.clone(), spec.clone()))
                 .collect(),
+            // A provider can still propose a disabled tool. Rejected calls
+            // also appear on the recorded assistant turn.
+            private_args: self.private_args.clone(),
         }
     }
 
@@ -345,10 +373,43 @@ fn repair_trailing_commas(input: &str) -> String {
 
 /// Runs a tool. Implementations own the sandbox and must not trust arguments.
 pub trait ToolExecutor {
+    /// Deliver the last observation only to the next model request. On a new
+    /// user task any pending image and permission to act on it must be cleared.
+    fn begin_turn(
+        &mut self,
+        _new_task: bool,
+        _cancel: Option<&crate::agent_loop::CancelToken>,
+    ) -> Option<crate::transcript::ToolImage> {
+        None
+    }
+
+    /// For line edits, confirm complete read_file results in the request
+    /// the model has just answered. Each entry is (call id, delivered text).
+    fn delivered_reads(&mut self, _reads: &[(&str, &str)]) {}
+
+    /// Release task-local resources even when a run is interrupted or hits a limit.
+    fn end_task(&mut self) {}
+
     fn execute(&mut self, call: &ToolCall) -> Result<String, String>;
 }
 
 impl<T: ToolExecutor + ?Sized> ToolExecutor for Box<T> {
+    fn begin_turn(
+        &mut self,
+        new_task: bool,
+        cancel: Option<&crate::agent_loop::CancelToken>,
+    ) -> Option<crate::transcript::ToolImage> {
+        (**self).begin_turn(new_task, cancel)
+    }
+
+    fn delivered_reads(&mut self, reads: &[(&str, &str)]) {
+        (**self).delivered_reads(reads);
+    }
+
+    fn end_task(&mut self) {
+        (**self).end_task();
+    }
+
     fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
         (**self).execute(call)
     }
@@ -390,6 +451,32 @@ impl<'a> ToolRouter<'a> {
 }
 
 impl ToolExecutor for ToolRouter<'_> {
+    fn begin_turn(
+        &mut self,
+        new_task: bool,
+        cancel: Option<&crate::agent_loop::CancelToken>,
+    ) -> Option<crate::transcript::ToolImage> {
+        let mut latest = None;
+        for executor in &mut self.executors {
+            if let Some(image) = executor.begin_turn(new_task, cancel) {
+                latest = Some(image);
+            }
+        }
+        latest
+    }
+
+    fn delivered_reads(&mut self, reads: &[(&str, &str)]) {
+        if let Some(&index) = self.routes.get("read_file") {
+            self.executors[index].delivered_reads(reads);
+        }
+    }
+
+    fn end_task(&mut self) {
+        for executor in &mut self.executors {
+            executor.end_task();
+        }
+    }
+
     fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
         let index = *self
             .routes
@@ -459,6 +546,25 @@ mod tests {
     fn unknown_tools_are_denied() {
         assert_eq!(registry().decide("nope"), Permission::Deny);
         assert_eq!(registry().decide("read_file"), Permission::Allow);
+    }
+
+    #[test]
+    fn redaction_survives_filtering_and_preserves_dispatch_and_call_ids() {
+        let mut registry = registry();
+        registry.redact_argument("write_file", "content");
+        let call = ToolCall {
+            id: "abc".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path":"page","content":"original"}),
+        };
+        let hidden = registry.filtered(|s| s.read_only);
+        assert_eq!(hidden.decide(&call.name), Permission::Deny);
+        let record = hidden.history_call(&call);
+        assert_eq!(record, registry.history_call(&call));
+        assert_eq!(record.id, call.id);
+        assert_eq!(record.arguments["path"], "page");
+        assert_eq!(record.arguments["content"], REDACTED_ARGUMENT);
+        assert_eq!(call.arguments["content"], "original");
     }
 
     #[test]

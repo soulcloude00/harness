@@ -32,6 +32,26 @@ arh -p "make the tests pass"          # headless: run to completion, print, exit
 cat build.log | arh -p --no-tools "list the distinct errors"   # one bounded model call
 ```
 
+### Computer use
+
+With a [Cua](https://cua.ai/docs/cua-cli/quickstart) desktop running locally and
+a vision-capable model selected, start in view mode. Replace `desk` with the name
+from `cua sb ls`.
+
+```bash
+arh --approve ask --cua view:desk
+```
+
+Use `/cua desk` for desktop input or `/cua with-tools desk` to work with code
+and the desktop together. `/cua off` goes back to coding. Screenshots go to your
+selected model. Use a sandbox without secrets. See the [computer use guide](docs/COMPUTER-USE.md)
+for setup, approvals and local sandbox limits.
+
+In desktop-only mode, **F1** shows a short guide to the selected access level.
+The side panels show the sandbox and recent actions. You can read the exact text
+in the approval prompt. Saved desktop calls hide the text argument. Prompts,
+key presses and model descriptions can still include private information.
+
 ## Make the terminal yours
 
 Open `/theme` and move with **↑** and **↓** to preview. **Enter** saves your choice and
@@ -108,9 +128,10 @@ The offline demo runs a scripted survey.
 | `/key KEY` | store an API key for the current endpoint (per endpoint, file mode 0600, never shown) |
 | `/login`, `/logout` | Sign in with ChatGPT and run on your Plus/Pro plan (endpoint `chatgpt`), or sign out |
 | `/harness` | show or switch the harness: `flow` (default), `guided`, or an evolved one |
-| `/improve plan [challenge] [N]` | Preview the workload without starting any model calls |
-| `/improve [N]` · `/improve challenge [N]` | Search in the background on a project, coding or transfer suite |
-| `/improve compare [challenge]` | Run every harness on both splits without proposals or an automatic switch |
+| `/cua` · `/cua view NAME` · `/cua NAME` · `/cua off` | Check desktop access, share the screen, control a local sandbox or disconnect |
+| `/improve plan [suite] [N]` | Preview the workload without starting any model calls |
+| `/improve [suite] [N]` | Search in the background. Choose `challenge` or `hard` to override the project or coding suite |
+| `/improve compare [suite] [preset]` | Compare all presets or pair the current harness with one preset on both splits |
 | `/improve status` · `insights` · `show ID` | Inspect results, search strategies and failed checks |
 | `/improve rollback` · `history` · `init` · `stop` | Restore the previous harness, see decisions, start a suite or cancel |
 | `/memory` | what this project remembers; `search QUERY` · `forget SESSION` · `clear` |
@@ -243,10 +264,13 @@ keep chatting. `/improve stop` cancels the search. For an offline walkthrough wi
 
 - **Choose tasks.** `/improve` uses `.arh/suite.jsonl` if present, otherwise six bundled coding tasks.
   `/improve init` writes a starter suite. `/improve challenge` runs eight transfer tasks with edge cases
-  beyond their visible examples.
+  beyond their visible examples. `/improve hard` tests seven repository tasks and reserves
+  six for held-out checks.
 - **Compare without switching.** Use `/improve plan compare` to preview the run, then
-  `/improve compare` to test the available presets and your current harness. Every harness
-  gets fresh attempts on all tasks. `/improve insights` shows where their results differ.
+  `/improve compare` to test the available presets and your current harness.
+  For a smaller paired run, try `/improve plan compare guided` and `/improve compare guided`.
+  For the larger repository suite, `/improve plan compare hard guided` shows the cost in
+  task runs before you start. Every harness gets fresh attempts on all tasks. `/improve insights` shows where their results differ.
 - **Learn from failures.** The search compares `flow`, `guided` and your current harness. A proposer
   can inspect search traces, suggest a setting, or submit tools and hooks as scripts. Each round
   updates which strategies to try next. The model weights stay fixed.

@@ -61,10 +61,11 @@ pub fn completion(frame: &mut Frame, app: &mut App, input: Rect) {
     let first = start(completion.selected, total, rows);
     let dim = Style::default().fg(t.dim);
     let commands = completion.items[0].label.starts_with('/');
-    let title = if completion.items[0].label.starts_with("/improve")
-        && !completion.items[0].value.starts_with('/')
-    {
+    let arguments = commands && !completion.items[0].value.starts_with('/');
+    let title = if arguments && completion.items[0].label.starts_with("/improve") {
         " Harness search "
+    } else if completion.items[0].label.starts_with("/cua ") {
+        " Computer use "
     } else if commands {
         " Commands "
     } else {
@@ -99,7 +100,14 @@ pub fn completion(frame: &mut Frame, app: &mut App, input: Rect) {
             .map(|i| i.label.width())
             .max()
             .unwrap_or(0)
-            .clamp(10, w / 3)
+            .clamp(
+                10,
+                if arguments {
+                    w.saturating_sub(19).min(42)
+                } else {
+                    w / 3
+                },
+            )
     } else {
         w.saturating_sub(4)
     };

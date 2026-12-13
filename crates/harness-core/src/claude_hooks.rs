@@ -149,7 +149,7 @@ pub fn claude_tool_name(tool: &str) -> &str {
     match tool {
         "bash" | "shell" => "Bash",
         "read_file" => "Read",
-        "edit_file" => "Edit",
+        "edit_file" | "replace_lines" => "Edit",
         "write_file" => "Write",
         "grep" => "Grep",
         "glob" => "Glob",

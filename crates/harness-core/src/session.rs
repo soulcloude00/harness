@@ -66,8 +66,8 @@ pub enum EventKind {
         usage: Usage,
         #[serde(default)]
         trace: Option<GenerationTrace>,
-        /// Tool calls proposed in this reply, so replay can rebuild the exact assistant turn even
-        /// for calls that were rejected and never executed.
+        /// Tool calls proposed in this reply, including rejected calls. Arguments
+        /// marked private use the same placeholder in history and replay.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<crate::tools::ToolCall>,
     },

@@ -14,7 +14,9 @@ solution overlay and the current search protocol. Treat them as historical measu
 - `examples/suites/transfer.jsonl` contains four search and four held-out tasks. Its starter
   files pass a visible example while failing additional edge cases. Use `/improve challenge`
   to test this suite independently of the current project's suite.
-- `examples/suites/hard.jsonl` contains the thirteen tasks below.
+- `examples/suites/hard.jsonl` contains the thirteen tasks below. In the CLI,
+  `/improve plan compare hard guided` previews a direct comparison of your current
+  harness with `guided`. `/improve plan hard` previews a search.
 
 | Task | Harness capability under stress |
 |---|---|
@@ -35,6 +37,97 @@ solution overlay and the current search protocol. Treat them as historical measu
 The generators for the hard and transfer suites check that each starting implementation
 fails its full check and that a reference solution passes. The transfer generator also
 requires the starter to pass the visible example.
+
+## HumanEval with repository tools
+
+`examples/suites/humaneval.py` converts the
+[pinned OpenAI HumanEval archive](https://github.com/openai/human-eval/tree/b9453e8f1865df0a0057a1383767caa400acfbcf)
+to file-editing tasks. The upstream [MIT license](https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/LICENSE)
+covers the prompts and tests. Keep generated suites and the downloaded archive
+outside the agent's workspace. Run generated code in an isolated environment.
+
+```sh
+tmp="$(mktemp -d)"
+curl -fsSL https://raw.githubusercontent.com/openai/human-eval/b9453e8f1865df0a0057a1383767caa400acfbcf/data/HumanEval.jsonl.gz \
+  -o "$tmp/HumanEval.jsonl.gz"
+curl -fsSL https://raw.githubusercontent.com/openai/human-eval/b9453e8f1865df0a0057a1383767caa400acfbcf/LICENSE \
+  -o "$tmp/LICENSE"
+python3 examples/suites/humaneval.py "$tmp/HumanEval.jsonl.gz" --limit 16 > "$tmp/tasks.jsonl"
+arh evolve --compare --store "$tmp/study" --suite "$tmp/tasks.jsonl" \
+  --seed guided --seed flow --runs 1 --jobs 1 --no-network \
+  --endpoint local --base-url http://127.0.0.1:8080/v1 --model local-model --keyless \
+  --max-turns 10 --max-tokens 1024
+```
+
+Set the model and URL to match your local server. The importer checks the
+archive's SHA-256, orders the 164 tasks by the SHA-256 of their original IDs,
+and alternates search and held-out membership. Omitting `--limit` includes all
+164. Adding tasks leaves previous membership unchanged. The 16-task example
+runs two configurations on eight search and eight held-out tasks, 32 attempts.
+
+Each starter contains the original function specification and an unfinished body.
+Only `solution.py` transfers to the clean check directory. The judge runs the
+original tests in the solution's Python namespace so the tests can see helper
+functions from the prompt. All 164 starters failed and all 164 reference solutions
+passed the importer's checks in our validation run. Reference solutions are
+absent from the generated suite. The model can read, edit, run code and retry.
+These scores measure multi-turn agent performance. Compare them with runs using
+the same tool access, task distribution and turn budget.
+
+## Repair experiments on Qwen3-4B
+
+We used [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B-GGUF) Q4_K_M on
+an Apple M4 with 16 GB of unified memory. The local server was llama.cpp build
+12359 (`b1b770d90`), with a 16,384-token window, one slot, four CPU threads,
+Jinja chat templates, reasoning disabled, temperature 0.2 and server seed 42.
+The weights' SHA-256 was
+`7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`.
+We used one job, Seatbelt, `--no-network`, 10 turns and a maximum of 1,024
+generated tokens per call. Each attempt got a fresh directory. Sampling and
+different workspace paths can change results even with this server seed.
+
+### What reached the model
+
+We ran the same `python3 -m unittest discover` command on a fresh copy of
+`buried-failure` with the `ranges` tools. A scripted client captured the command
+response as sent to the model. We counted just that response with the local
+Qwen3 tokenizer, without special tokens.
+
+| Command response | Characters | Tokens | Visible INFO records |
+|---|---:|---:|---:|
+| Head and tail clipping | 7,991 | 3,537 | 179 |
+| Fold repeated progress, then clip if needed | 1,112 | 358 | 2 |
+
+Both responses contained the nonzero exit status, failing test name, assertion,
+63-test count and failure summary. Folding reduced this observation by **89.9%**.
+The result depends on how repetitive the logs are. These are tool output counts.
+A complete run also pays for instructions, history, tool schemas and generation.
+
+### Exploratory runs
+
+These runs used only the search split. Each candidate had one attempt per task.
+We changed the agent between studies, so only compare candidates within the same
+study. A failed model request counts as an incomplete comparison.
+
+| Study | Suite | Configurations | Solves / attempts | Task tokens |
+|---|---|---|---:|---:|
+| pilot | transfer | focused, probe-first, guided | 0/12 | 93,775 |
+| coaching | transfer | repair, direct, plain | 0/12 | 147,338 |
+| strategy | transfer | design, planner, act | 0/12 | 124,963 |
+| repository | hard | guided, workshop | 2/14 | 175,414 |
+| recovery | hard | guided, repair-small, terminal | 0/21 | 511,821 |
+
+All 36 transfer attempts failed their checks. More verification prompts and a
+design pass did not yield a solve. The repository run produced **no paired
+result**. The model server rejected three requests that exceeded its context.
+Both recorded solves were from `guided`.
+
+In `recovery`, smaller local read pages and bounded context retries eliminated
+context rejections in this run. `guided` exhausted its correction budget on
+malformed edit arguments, so the paired comparison was still incomplete.
+The stripped-down shell configuration (`terminal`) spent 107,939 tokens on
+the noisy test task alone. These failures motivated the log folding and
+offline guidance in subsequent runs.
 
 ## Local Qwen3-4B pilot
 

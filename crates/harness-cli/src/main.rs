@@ -5,6 +5,7 @@ mod attempts;
 mod checkpoint;
 mod config;
 mod crosscheck;
+mod cua;
 mod evolve;
 mod orchestrate;
 mod share;
@@ -63,6 +64,11 @@ struct Cli {
     endpoint: EndpointArgs,
     #[command(flatten)]
     agent: AgentArgs,
+    /// Use a local Cua desktop. NAME gives desktop tools only, view:NAME
+    /// shares screenshots only, and with-tools:NAME also enables workspace
+    /// tools. Images go to the selected model. Requires the Cua CLI.
+    #[arg(long, value_name = "NAME", conflicts_with = "no_tools")]
+    cua: Option<crate::cua::Target>,
     /// How tool calls that need approval are decided (default: saved setting, else ask).
     #[arg(long, value_enum)]
     approve: Option<ApprovalMode>,
@@ -325,9 +331,16 @@ fn main() {
 }
 
 fn real_main() -> Result<(), String> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    cli.agent.cua = cli.cua.take();
     config::migrate();
     let Some(command) = cli.command else {
+        if cli.agent.cua.is_some()
+            && cli.print
+            && (cli.orchestrate || cli.map || cli.attempts > 1 || cli.agent.cross_check)
+        {
+            return Err("Use --cua with a single interactive or print agent. Parallel agents and retries cannot share a desktop.".into());
+        }
         if cli.print && cli.orchestrate {
             let prompt = cli.prompt.unwrap_or_default();
             let approve = cli.approve.unwrap_or(ApprovalMode::Ask);

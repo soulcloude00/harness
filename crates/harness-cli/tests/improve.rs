@@ -1,7 +1,8 @@
 //! The real CLI and provider adapter, with a deterministic loopback model.
 //! This exercises the search and promotion protocol, not model quality.
 
-use std::io::{BufRead, BufReader, Read, Write};
+mod support;
+
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::Arc;
@@ -78,32 +79,10 @@ impl Fixture {
     }
 
     fn handle(&mut self, stream: &mut TcpStream) {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut reader = BufReader::new(&mut *stream);
-        let mut size = 0;
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap() == 0 {
-                return;
-            }
-            if line.trim().is_empty() {
-                break;
-            }
-            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                size = n.trim().parse().unwrap();
-            }
-        }
-        let mut bytes = vec![0; size];
-        reader.read_exact(&mut bytes).unwrap();
-        let request: Value = serde_json::from_slice(&bytes).unwrap();
-        let reply = self.reply(&request);
-        let finish = if reply.get("tool_calls").is_some() {
-            "tool_calls"
-        } else {
-            "stop"
+        let Some(request) = support::read_request(stream) else {
+            return;
         };
+        let reply = self.reply(&request);
         // On resume, omit usage only on the final reply of each task. The
         // first reply is still metered, so a nonzero total alone is misleading.
         let partial = self.proposer_reads > 1
@@ -116,17 +95,7 @@ impl Fixture {
         } else {
             json!({"prompt_tokens":90,"completion_tokens":10,"total_tokens":100})
         };
-        let (kind, data) = if request["stream"] == true {
-            let chunk = json!({"choices":[{"index":0,"delta":reply,"finish_reason":finish}], "usage":usage});
-            (
-                "text/event-stream",
-                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
-            )
-        } else {
-            let body = json!({"choices":[{"index":0,"message":reply,"finish_reason":finish}], "usage":usage});
-            ("application/json", body.to_string())
-        };
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).unwrap();
+        support::respond(stream, &request, reply, usage);
     }
 }
 

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day pass</title>
+<style>
+  * { box-sizing: border-box }
+  body {
+    margin: 0;
+    display: grid;
+    place-items: center;
+    min-height: 100vh;
+    background: #171628;
+    color: #fff8e9;
+    font: 38px system-ui, sans-serif;
+  }
+  main { width: min(1030px, 88vw) }
+  h1 { font: bold 54px system-ui, sans-serif }
+  nav { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px }
+  button {
+    color: #201931;
+    border: 4px solid transparent;
+    border-radius: 16px;
+    font: bold 40px system-ui, sans-serif;
+    padding: 65px 12px;
+    cursor: pointer;
+  }
+  button:nth-child(1) { background: #ffb69c }
+  button:nth-child(2) { background: #a9cede }
+  button:nth-child(3) { background: #bfd69e }
+  button:focus, button.selected { outline: 6px solid #fff }
+  output { display: block; min-height: 78px; color: #ffc4a9; margin-top: 46px; font-weight: bold }
+  @media (width < 820px) {
+    nav { grid-template-columns: 1fr; gap: 18px }
+    button { padding: 12px }
+  }
+</style>
+
+<main>
+  <h1>Choose a trail</h1>
+  <nav>
+    <button>Orchard</button>
+    <button>Lagoon</button>
+    <button>Prairie</button>
+  </nav>
+  <output>Choose one for your day pass</output>
+</main>
+
+<script>
+  const buttons = document.querySelectorAll("button");
+  for (const selected of buttons) {
+    selected.onclick = () => {
+      for (const button of buttons) {
+        button.classList.toggle("selected", button === selected);
+      }
+      const code = Math.floor(100 + Math.random() * 900);
+      document.querySelector("output").textContent = selected.textContent + " · Pass " + code;
+    };
+  }
+</script>
+</html>

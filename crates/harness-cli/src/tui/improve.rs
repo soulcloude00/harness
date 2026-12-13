@@ -10,7 +10,7 @@ use ratatui::{
 };
 
 use crate::agent_cli::AgentArgs;
-use crate::evolve::{BUNDLED_SUITE, CHALLENGE_SUITE, presets, same_harness};
+use crate::evolve::{BUNDLED_SUITE, CHALLENGE_SUITE, HARD_SUITE, presets, same_harness};
 use crate::plural;
 
 pub const RUNS: usize = 2;
@@ -21,12 +21,15 @@ pub fn choices(prefix: &str, running: bool) -> Vec<super::app::Item> {
     let mut items = vec![
         ("plan", "Preview workload without model calls"),
         ("plan challenge", "Preview the eight-task transfer suite"),
+        ("plan hard", "Preview the 13-task repository suite"),
         (
             "compare",
             "Measure the presets and your harness without switching",
         ),
         ("compare challenge", "Compare on all eight transfer tasks"),
+        ("compare hard", "Compare on all 13 repository tasks"),
         ("challenge", "Start one transfer round with this model"),
+        ("hard", "Start one repository search round"),
         ("status", "Compare search, confirmation and held-out scores"),
         ("insights", "Inspect strategies and recent experiments"),
         ("show", "Enter a candidate id to inspect its checks"),
@@ -35,6 +38,47 @@ pub fn choices(prefix: &str, running: bool) -> Vec<super::app::Item> {
         ("init", "Create .arh/suite.jsonl in this project"),
         ("stop", "Cancel the active search"),
     ];
+    if prefix.starts_with("plan ") {
+        items.extend([
+            ("plan compare", "Preview a comparison without starting it"),
+            ("plan compare challenge", "Preview a transfer comparison"),
+            ("plan compare hard", "Preview a repository comparison"),
+            (
+                "plan compare hard guided",
+                "Preview guided on repository tasks",
+            ),
+            ("plan compare hard flow", "Preview flow on repository tasks"),
+            (
+                "plan compare guided",
+                "Preview a paired comparison with guided",
+            ),
+            ("plan compare flow", "Preview a paired comparison with flow"),
+            (
+                "plan compare challenge guided",
+                "Preview guided on transfer tasks",
+            ),
+            (
+                "plan compare challenge flow",
+                "Preview flow on transfer tasks",
+            ),
+        ]);
+    }
+    if prefix.starts_with("compare ") {
+        items.extend([
+            ("compare guided", "Compare guided with your active harness"),
+            ("compare flow", "Compare flow with your active harness"),
+            ("compare hard guided", "Test guided on repository tasks"),
+            ("compare hard flow", "Test flow on repository tasks"),
+            (
+                "compare challenge guided",
+                "Test guided against your harness on transfer tasks",
+            ),
+            (
+                "compare challenge flow",
+                "Test flow against your harness on transfer tasks",
+            ),
+        ]);
+    }
     if running {
         items.sort_by_key(|(arg, _)| match *arg {
             "status" => 0,
@@ -46,7 +90,21 @@ pub fn choices(prefix: &str, running: bool) -> Vec<super::app::Item> {
     }
     items
         .into_iter()
-        .filter(|(arg, _)| arg.starts_with(prefix))
+        // Enter after a space keeps the complete command, e.g. "compare ".
+        .filter(|(arg, _)| {
+            arg.starts_with(prefix)
+                || (*arg == prefix.trim_end()
+                    && matches!(
+                        *arg,
+                        "plan"
+                            | "compare"
+                            | "compare challenge"
+                            | "plan compare"
+                            | "plan compare challenge"
+                            | "compare hard"
+                            | "plan compare hard"
+                    ))
+        })
         .map(|(arg, detail)| super::app::Item {
             label: format!("/improve {arg}").trim_end().to_string(),
             detail: detail.into(),
@@ -107,10 +165,28 @@ pub fn task_flags(agent: &AgentArgs) -> Vec<String> {
     args
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SuiteKind {
+    Default,
+    Challenge,
+    Hard,
+}
+
+impl SuiteKind {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Default => "",
+            Self::Challenge => " challenge",
+            Self::Hard => " hard",
+        }
+    }
+}
+
 pub struct Search {
     pub preview: bool,
     pub compare: bool,
-    pub challenge: bool,
+    pub against: Option<HarnessConfig>,
+    pub suite: SuiteKind,
     pub rounds: usize,
 }
 
@@ -119,34 +195,46 @@ impl Search {
         let mut words = input.split_whitespace().peekable();
         let preview = words.next_if_eq(&"plan").is_some();
         let compare = words.next_if_eq(&"compare").is_some();
-        let challenge = words.next_if_eq(&"challenge").is_some();
+        let suite = if words.next_if_eq(&"challenge").is_some() {
+            SuiteKind::Challenge
+        } else if words.next_if_eq(&"hard").is_some() {
+            SuiteKind::Hard
+        } else {
+            SuiteKind::Default
+        };
         if compare {
+            const USAGE: &str =
+                "/improve [plan] compare [challenge|hard] [preset] · choose one built-in harness";
+            let against = words
+                .next()
+                .map(|name| HarnessConfig::preset(name).ok_or(USAGE))
+                .transpose()?;
             if words.next().is_some() {
-                return Err(
-                    "/improve [plan] compare [challenge] · comparisons have no proposal rounds",
-                );
+                return Err(USAGE);
             }
             return Ok(Self {
                 preview,
                 compare,
-                challenge,
+                against,
+                suite,
                 rounds: 0,
             });
         }
         let rounds = match words.next() {
             Some(value) => value.parse::<usize>().unwrap_or(0),
-            None if challenge => 1,
+            None if suite != SuiteKind::Default => 1,
             None => 2,
         };
         if words.next().is_some() || !(1..=20).contains(&rounds) {
             return Err(
-                "/improve [plan] [challenge] [1-20] · status · insights · show <id> · history · rollback · init · stop",
+                "/improve [plan] [challenge|hard] [1-20] · status · insights · show <id> · history · rollback · init · stop",
             );
         }
         Ok(Self {
             preview,
             compare,
-            challenge,
+            against: None,
+            suite,
             rounds,
         })
     }
@@ -161,22 +249,27 @@ pub struct Suite {
 }
 
 impl Suite {
-    pub fn select(root: &Path, store: &Path, challenge: bool) -> Result<Self, String> {
+    pub fn select(root: &Path, store: &Path, kind: SuiteKind) -> Result<Self, String> {
         let project = root.join(".arh/suite.jsonl");
-        let (path, label, bundled) = if challenge {
-            (
+        let (path, label, bundled) = match kind {
+            SuiteKind::Challenge => (
                 store.join("transfer-suite.jsonl"),
                 "the 8-task transfer challenge".into(),
                 Some(CHALLENGE_SUITE),
-            )
-        } else if project.try_exists().map_err(|e| e.to_string())? {
-            (project.clone(), project.display().to_string(), None)
-        } else {
-            (
+            ),
+            SuiteKind::Hard => (
+                store.join("hard-suite.jsonl"),
+                "the 13-task repository suite".into(),
+                Some(HARD_SUITE),
+            ),
+            SuiteKind::Default if project.try_exists().map_err(|e| e.to_string())? => {
+                (project.clone(), project.display().to_string(), None)
+            }
+            SuiteKind::Default => (
                 store.join("bundled-suite.jsonl"),
                 "the bundled coding suite".into(),
                 Some(BUNDLED_SUITE),
-            )
+            ),
         };
         let tasks = match bundled {
             Some(text) => harness_core::evolve::parse_suite(&path, text)?,
@@ -201,7 +294,10 @@ impl Suite {
 
     pub fn preview(&self, request: &Search, current: &HarnessConfig, agent: &AgentArgs) -> String {
         let turns = turns(agent);
-        let base = presets(agent);
+        let base = match &request.against {
+            Some(harness) => vec![harness.clone()],
+            None => presets(agent),
+        };
         let seeds = base.len() + usize::from(!base.iter().any(|c| same_harness(c, current)));
         let harnesses = plural(seeds, "harness");
         let turn_limit = plural(turns, "turn");
@@ -216,20 +312,26 @@ impl Suite {
         if !agent.supports_flow() {
             price.push_str(" The `flow` preset needs a shell, so it is omitted.");
         }
+        let suite = request.suite.suffix();
         if request.compare {
-            let challenge = if request.challenge { " challenge" } else { "" };
+            let (target, argument) = match &request.against {
+                Some(h) => (format!("`{}`", h.name), format!(" {}", h.name)),
+                None => ("the available presets".into(), String::new()),
+            };
             let count = self.search + self.held;
             let attempts = seeds * count * RUNS;
             return format!(
                 "**Comparison preview** · {}\n\n\
-                 Test the available presets and your active harness (`{}`), counting each configuration once.\n\n\
+                 Test {target} and your active harness (`{}`), counting each configuration once.\n\n\
                  {harnesses} × {} × {RUNS} fresh attempts = **{attempts} task runs**. \
                  Up to {turn_limit} per run.{price}\n\n\
-                 Every harness runs both splits when available. No proposals or automatic switch. \
-                 `/improve compare{challenge}` starts this comparison.",
+                 {} · {} held out · No proposals or automatic switch.\n\n\
+                 `/improve compare{suite}{argument}` starts this comparison. `/improve stop` cancels it.",
                 self.label,
                 current.name,
-                plural(count, "task")
+                plural(count, "task"),
+                plural(self.search, "search task"),
+                self.held
             );
         }
         let proposed = request.rounds * CANDIDATES;
@@ -258,9 +360,8 @@ impl Suite {
         } else {
             plan.push_str("\n\nA challenger must win twice and preserve every held-out task's solve count. Use `/improve rollback` to undo adoption.");
         }
-        let challenge = if request.challenge { "challenge " } else { "" };
         plan.push_str(&format!(
-            "\n\n`/improve {challenge}{}` starts this search. `/improve stop` cancels it.",
+            "\n\n`/improve{suite} {}` starts this search. `/improve stop` cancels it.",
             request.rounds
         ));
         plan
@@ -582,18 +683,65 @@ mod tests {
         }
         let path = std::env::temp_dir().join(harness_core::new_id("compare-preview"));
         let request = Search::parse("plan compare challenge").unwrap();
-        let suite = Suite::select(&path, &path, true).unwrap();
+        let suite = Suite::select(&path, &path, SuiteKind::Challenge).unwrap();
         let preview = suite.preview(&request, &HarnessConfig::guided(), &agent);
         assert!(preview.contains("16 task runs") && preview.contains("Read-only"));
         assert!(preview.contains("1 harness × 8 tasks"));
     }
 
     #[test]
+    fn hard_suite_has_a_dry_preview_and_explicit_split_sizes() {
+        let path = std::env::temp_dir().join(harness_core::new_id("hard-preview"));
+        let request = Search::parse("plan compare hard guided").unwrap();
+        assert!(request.preview && request.compare && request.suite == SuiteKind::Hard);
+        let suite = Suite::select(&path, &path, request.suite).unwrap();
+        assert_eq!((suite.search, suite.held), (7, 6));
+        assert!(suite.path.ends_with("hard-suite.jsonl"));
+        let preview = suite.preview(&request, &HarnessConfig::flow(), &AgentArgs::default());
+        assert!(preview.contains("2 harnesses × 13 tasks × 2 fresh attempts = **52 task runs**"));
+        assert!(preview.contains("7 search tasks · 6 held out"));
+        assert!(preview.contains("\n\n`/improve compare hard guided`"));
+        let plan = Search::parse("plan hard").unwrap();
+        assert_eq!(plan.rounds, 1);
+        let text = suite.preview(&plan, &HarnessConfig::flow(), &AgentArgs::default());
+        assert!(text.contains("7 search tasks") && text.contains("6 held out"));
+        assert!(text.contains("up to 108 task runs") && text.contains("`/improve hard 1`"));
+        assert_eq!(
+            choices("plan compare hard gu", false)[0].value,
+            "plan compare hard guided "
+        );
+        assert_eq!(choices("compare hard ", false)[0].value, "compare hard ");
+        assert!(Search::parse("compare hard 2").is_err());
+        assert!(Search::parse("hard challenge").is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn one_named_preset_is_compared_only_to_the_current_configuration() {
+        let path = std::env::temp_dir().join(harness_core::new_id("compare-pair"));
+        let suite = Suite::select(&path, &path, SuiteKind::Challenge).unwrap();
+        let request = Search::parse("plan compare challenge guided").unwrap();
+        let agent = AgentArgs::default();
+        let mut custom = HarnessConfig::guided();
+        let single = suite.preview(&request, &custom, &agent);
+        assert!(single.contains("1 harness × 8 tasks") && single.contains("16 task runs"));
+        custom.plan_first = true;
+        let pair = suite.preview(&request, &custom, &agent);
+        assert!(pair.contains("2 harnesses × 8 tasks") && pair.contains("32 task runs"));
+        assert!(pair.contains("`/improve compare challenge guided`"));
+        assert!(!path.exists());
+        assert!(Search::parse("compare /tmp/file").is_err());
+        assert!(Search::parse("compare flow guided").is_err());
+        let options = choices("compare challenge gu", false);
+        assert_eq!(options[0].value, "compare challenge guided ");
+    }
+
+    #[test]
     fn previews_are_read_only_and_include_both_validation_stages() {
         let path = std::env::temp_dir().join(harness_core::new_id("no-preview-writes"));
         let request = Search::parse("plan challenge").unwrap();
-        assert!(request.preview && request.challenge);
-        let suite = Suite::select(&path, &path, true).unwrap();
+        assert!(request.preview && request.suite == SuiteKind::Challenge);
+        let suite = Suite::select(&path, &path, SuiteKind::Challenge).unwrap();
         let preview = suite.preview(
             &request,
             &HarnessConfig::flow(),
@@ -607,15 +755,15 @@ mod tests {
         assert!(preview.contains("plus 1 proposer run,"));
         assert!(preview.contains("/improve challenge 1"));
         let request = Search::parse("plan").unwrap();
-        let suite = Suite::select(&path, &path, false).unwrap();
+        let suite = Suite::select(&path, &path, SuiteKind::Default).unwrap();
         assert!(
             suite
                 .preview(&request, &HarnessConfig::guided(), &AgentArgs::default())
                 .contains("up to 72 task runs")
         );
         let compare = Search::parse("plan compare challenge").unwrap();
-        assert!(compare.compare && compare.challenge && compare.preview);
-        let transfer = Suite::select(&path, &path, true).unwrap();
+        assert!(compare.compare && compare.suite == SuiteKind::Challenge && compare.preview);
+        let transfer = Suite::select(&path, &path, SuiteKind::Challenge).unwrap();
         let trial = transfer.preview(&compare, &HarnessConfig::guided(), &AgentArgs::default());
         assert!(trial.contains("32 task runs") && trial.contains("No proposals"));
         assert!(Search::parse("compare 1").is_err());

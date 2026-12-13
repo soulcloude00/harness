@@ -57,6 +57,12 @@ pub struct HarnessConfig {
     /// Ask for evidence once before a tool-using task finishes. Unattended
     /// print mode already requests this independently of the preset.
     pub finish_check: bool,
+    /// Guide file repairs using the latest edit and subsequent check in this task.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub edit_guidance: bool,
+    /// Spend the first turn deriving a solution from the contract before seeing the workspace.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plan_first: bool,
     /// Mirror the context to an editable file the model may prune.
     pub self_managed_context: bool,
     /// Tell the model it can decompose work with `arh -p` sub-calls.
@@ -171,6 +177,8 @@ impl HarnessConfig {
             bootstrap: true,
             meter: false,
             finish_check: false,
+            edit_guidance: false,
+            plan_first: false,
             self_managed_context: false,
             decomposition: true,
             memory: true,
@@ -201,6 +209,8 @@ impl HarnessConfig {
             bootstrap: true,
             meter: true,
             finish_check: false,
+            edit_guidance: false,
+            plan_first: false,
             self_managed_context: true,
             decomposition: true,
             memory: true,
@@ -222,13 +232,19 @@ impl HarnessConfig {
         }
     }
 
-    /// A preset name (`flow`, `guided`; `freehand` is the old name of `flow`) or a path to a
-    /// JSON config.
-    pub fn load(spec: &str) -> Result<Self, String> {
+    /// Resolve a built-in without opening files or loading scripts.
+    pub fn preset(spec: &str) -> Option<Self> {
         match spec {
-            "guided" => return Ok(Self::guided()),
-            "flow" | "freehand" => return Ok(Self::flow()),
-            _ => {}
+            "guided" => Some(Self::guided()),
+            "flow" | "freehand" => Some(Self::flow()),
+            _ => None,
+        }
+    }
+
+    /// Load a preset, a JSON configuration or a harness directory.
+    pub fn load(spec: &str) -> Result<Self, String> {
+        if let Some(config) = Self::preset(spec) {
+            return Ok(config);
         }
         // A harness is a JSON file or a folder holding config.json plus its scripts.
         let path = Path::new(spec);
@@ -272,11 +288,31 @@ impl HarnessConfig {
         if self.max_retries > 10 {
             problems.push("max_retries must be at most 10".to_string());
         }
+        if self.edit_guidance
+            && (self.mode != HarnessMode::Guided
+                || self.tools.as_ref().is_some_and(|allowed| {
+                    !crate::edit_guidance::EditGuidance::REQUIRED
+                        .iter()
+                        .all(|name| allowed.iter().any(|tool| tool == name))
+                }))
+        {
+            problems.push(
+                "edit_guidance requires guided mode with read_file, write_file and shell"
+                    .to_string(),
+            );
+        }
         if let Some(tools) = &self.tools {
+            if tools.iter().any(|name| name == "replace_lines")
+                && (self.mode != HarnessMode::Guided
+                    || !tools.iter().any(|name| name == "read_file"))
+            {
+                problems.push("replace_lines needs guided mode and read_file".to_string());
+            }
             let known = [
                 "read_file",
                 "write_file",
                 "edit_file",
+                "replace_lines",
                 "list_dir",
                 "glob",
                 "grep",
@@ -312,6 +348,7 @@ impl HarnessConfig {
             "read_file",
             "write_file",
             "edit_file",
+            "replace_lines",
             "list_dir",
             "glob",
             "grep",
@@ -403,6 +440,8 @@ impl HarnessConfig {
             max_retries: self.max_retries,
             meter: self.meter,
             finish_check: self.finish_check,
+            edit_guidance: self.edit_guidance,
+            plan_first: self.plan_first,
             ..LoopConfig::default()
         }
     }
@@ -567,6 +606,10 @@ impl HarnessConfig {
         extra_writable: &[PathBuf],
     ) -> Result<(ToolRegistry, ToolRouter<'static>), String> {
         let options = ToolkitOptions {
+            line_edits: self
+                .tools
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|name| name == "replace_lines")),
             shell_timeout: Duration::from_secs(self.shell_timeout_secs),
             ..options.clone()
         };
@@ -726,6 +769,18 @@ impl HarnessConfig {
             "verify the work before finishing",
             base.finish_check,
             self.finish_check,
+            &mut out,
+        );
+        flag(
+            "plan before using tools",
+            base.plan_first,
+            self.plan_first,
+            &mut out,
+        );
+        flag(
+            "guide edits and check the last save",
+            base.edit_guidance,
+            self.edit_guidance,
             &mut out,
         );
         flag(
@@ -1991,6 +2046,56 @@ mod tests {
     }
 
     #[test]
+    fn edit_guidance_is_opt_in_and_requires_a_usable_tool_set() {
+        let mut config = HarnessConfig::guided();
+        let legacy = serde_json::to_value(&config).unwrap();
+        // Existing stores fingerprint this JSON. The default must not introduce a new key.
+        assert!(legacy.get("edit_guidance").is_none());
+        assert_eq!(
+            serde_json::from_value::<HarnessConfig>(legacy).unwrap(),
+            config
+        );
+        config.edit_guidance = true;
+        config.validate().unwrap();
+        assert!(config.loop_config().edit_guidance);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["edit_guidance"],
+            true
+        );
+        assert_eq!(config.changes_from(&HarnessConfig::guided()).len(), 1);
+        config.tools = Some(vec!["write_file".into(), "read_file".into()]);
+        assert!(config.validate().unwrap_err().contains("edit_guidance"));
+        config.tools = None;
+        config.mode = HarnessMode::Flow;
+        assert!(config.validate().unwrap_err().contains("edit_guidance"));
+    }
+
+    #[test]
+    fn line_edits_require_explicit_selection_prior_reads_and_write_access() {
+        let root = temp_root();
+        let mut cfg = HarnessConfig::guided();
+        let mut opts = ToolkitOptions {
+            shell: ShellBackend::Off,
+            ..Default::default()
+        };
+        let registry = |cfg: &HarnessConfig, opts: &ToolkitOptions| {
+            cfg.toolkit(&root, opts, &BTreeMap::new(), &[]).unwrap().0
+        };
+        assert!(registry(&cfg, &opts).get("replace_lines").is_none());
+        cfg.tools = Some(vec!["replace_lines".into()]);
+        assert!(cfg.validate().unwrap_err().contains("read_file"));
+        cfg.tools.as_mut().unwrap().push("read_file".into());
+        cfg.validate().unwrap();
+        let tools = registry(&cfg, &opts);
+        let tool = tools.get("replace_lines").unwrap();
+        assert!(!tool.read_only);
+        assert_eq!(tool.permission, crate::tools::Permission::Ask);
+        opts.read_only = true;
+        assert!(registry(&cfg, &opts).get("replace_lines").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn guided_can_restrict_tools() {
         let root = temp_root();
         let config = HarnessConfig {
@@ -2112,6 +2217,45 @@ mod tests {
         assert!(model.1[2].contains("lint: clean"), "{}", model.1[2]);
         // Stop sent the first "done" back.
         assert!(model.1[3].contains("run the tests first"), "{}", model.1[3]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_example_bootstraps_only_symbol_locations_in_a_bounded_prompt() {
+        let root = temp_root();
+        let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/harnesses/mapped");
+        let config = HarnessConfig::load(harness.to_str().unwrap()).unwrap();
+        let mut runtime = config
+            .plugin_runtime(
+                &root,
+                &process(),
+                &BTreeMap::new(),
+                &[],
+                root.join(".scratch"),
+                crate::claude_hooks::HookSet::default(),
+            )
+            .unwrap()
+            .unwrap();
+        std::fs::write(
+            root.join("ops.py"),
+            "# PRIVATE\nasync def fetch(key='PRIVATE'):\n    return 'PRIVATE'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".keys.py"), "def PRIVATE(): pass").unwrap();
+        std::os::unix::fs::symlink(".keys.py", root.join("leak.py")).unwrap();
+        std::fs::write(root.join("main.rs"), "pub fn run() { fetch(); }").unwrap();
+        for i in 0..100 {
+            std::fs::write(root.join(format!("z{i}.ts")), "export class Example {}").unwrap();
+        }
+        let map = runtime
+            .bootstrap()
+            .expect("mapped example requires Python 3");
+        assert!(map.contains("ops.py  fetch:2"), "{map}");
+        assert!(map.contains("main.rs  run:1"));
+        assert!(map.contains("Example:1"));
+        assert!(!map.contains("PRIVATE") && !map.contains("leak.py"));
+        assert!(map.chars().count() <= 2400);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

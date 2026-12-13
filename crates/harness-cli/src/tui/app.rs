@@ -36,6 +36,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/approve", "Approval mode: ask · auto · never"),
     (
+        "/cua",
+        "Local desktop · [view|with-tools] NAME · status · off",
+    ),
+    (
         "/harness",
         "Show or switch the harness (flow, guided, evolved)",
     ),
@@ -588,6 +592,14 @@ impl App {
         });
     }
 
+    /// The combined desktop + coding mode keeps project navigation.
+    pub(super) fn desktop_only(&self) -> Option<&crate::cua::Target> {
+        self.agent
+            .cua
+            .as_ref()
+            .filter(|target| target.desktop_only(self.agent.read_only))
+    }
+
     pub fn home(&self) -> bool {
         (self.blocks.is_empty() || self.guide.is_some())
             && !self.running
@@ -695,7 +707,10 @@ impl App {
             goal.clone(),
             spec,
             profile,
-            self.agent.clone(),
+            crate::agent_cli::AgentArgs {
+                cua: None,
+                ..self.agent.clone()
+            },
             self.root.clone(),
             self.handles.mode.clone(),
             cancel.clone(),
@@ -1855,10 +1870,7 @@ impl App {
                     return;
                 }
                 KeyCode::Enter if !shift && !alt && self.editor.is_empty() => {
-                    self.editor.set(super::home::example(
-                        index,
-                        self.spec.protocol == Protocol::Demo,
-                    ));
+                    self.editor.set(super::home::example(self, index));
                     self.guide = None;
                     return;
                 }
@@ -2313,6 +2325,26 @@ impl App {
                     ..Default::default()
                 })
                 .collect()
+        } else if start == "/cua ".len() && token.is_empty() && self.editor.text() == "/cua " {
+            [
+                ("status", "status ", "Show access and setup instructions"),
+                ("view NAME", "view ", "Share screenshots only"),
+                ("NAME", "", "Use mouse, keyboard and screenshots"),
+                (
+                    "with-tools NAME",
+                    "with-tools ",
+                    "Desktop and workspace tools together",
+                ),
+                ("off", "off ", "Disconnect and return to coding"),
+            ]
+            .into_iter()
+            .map(|(arg, value, detail)| Item {
+                label: format!("/cua {arg}"),
+                value: value.into(),
+                detail: detail.into(),
+                ..Default::default()
+            })
+            .collect()
         } else if start == "/improve ".len()
             && self.editor.text().strip_prefix("/improve ") == Some(token.as_str())
         {
@@ -2351,9 +2383,24 @@ impl App {
         let is_command = item.label.starts_with('/') && !item.value.starts_with('@');
         self.editor.replace_token(&item.value);
         // Enter on a command runs it; commands that need an argument open a picker instead.
-        if is_command && submit_commands && item.label != "/improve show" {
+        let needs_argument = item.label == "/improve show"
+            || item.label.starts_with("/cua ") && item.label.ends_with(" NAME");
+        if is_command && submit_commands && !needs_argument {
             self.submit();
-        } else if item.value == "/improve " {
+        } else if !submit_commands
+            && matches!(
+                item.label.as_str(),
+                "/cua"
+                    | "/improve"
+                    | "/improve plan"
+                    | "/improve compare"
+                    | "/improve plan compare"
+                    | "/improve compare challenge"
+                    | "/improve plan compare challenge"
+                    | "/improve compare hard"
+                    | "/improve plan compare hard"
+            )
+        {
             self.refresh_completion();
         }
     }
@@ -2552,6 +2599,7 @@ impl App {
                     self.start_run(format!("/plan {arg}"), format!("{PLAN_PROMPT}{task}"), true);
                 }
             }
+            "cua" => self.computer_use(arg),
             "harness" => match arg {
                 "" => self.open_harness_picker(),
                 "reset" | "default" => self.set_harness(None),
@@ -2755,6 +2803,12 @@ impl App {
     }
 
     fn reconfigure(&mut self, spec: EndpointSpec) {
+        if self.agent.cua.take().is_some() {
+            self.notice(
+                Notice::Info,
+                "Cua disconnected after a model or provider change. Reconnect with /cua NAME.",
+            );
+        }
         let profile = spec.profile(None).unwrap_or_else(|_| self.profile.clone());
         self.provider_revision += 1;
         self.models_revision += 1;
@@ -2865,6 +2919,69 @@ impl App {
         self.agent.clone()
     }
 
+    fn computer_use(&mut self, arg: &str) {
+        let arg = arg.trim();
+        if matches!(arg, "" | "status") {
+            let current = self.agent.cua.as_ref().map_or_else(
+                || "off".to_owned(),
+                |target| target.label(self.agent.read_only),
+            );
+            self.push(Block::Output(format!(
+                "**Computer use** · {current}\n\n\
+                 `/cua NAME` gives the model desktop tools only. `/cua view NAME` allows screenshots only. \
+                 `/cua with-tools NAME` adds the desktop to your workspace tools. `/cua off` returns to coding.\n\n\
+                 The model receives screenshots. Saved desktop calls hide typed text, but messages and key presses can still reveal it. \
+                 Use a separate sandbox without secrets. Both viewing and input follow `/approve`.\n\n\
+                 Check your local desktops with `cua sb ls`. For a fresh offline desktop, run \
+                 `cua sb create ghcr.io/trycua/linux:24.04-slim --on local --name desk --network none --wait desktop` in a terminal."
+            )));
+            return;
+        }
+        if arg == "off" {
+            if self.running {
+                self.interrupt();
+            }
+            self.agent.cua = None;
+            let _ = self.handles.cmds.send(Cmd::Cua(None));
+            self.notice(
+                Notice::Info,
+                "Cua disconnected. This leaves the sandbox untouched.",
+            );
+            return;
+        }
+        if self.running {
+            self.flash("interrupt the agent first (esc)");
+            return;
+        }
+        if self.agent.no_tools {
+            self.notice(
+                Notice::Warn,
+                "Computer use requires tools. Restart without --no-tools.",
+            );
+            return;
+        }
+        let name = match arg.split_once(' ') {
+            Some((mode @ ("view" | "with-tools"), name)) => format!("{mode}:{}", name.trim()),
+            _ => arg.to_owned(),
+        };
+        let target = match name
+            .parse::<crate::cua::Target>()
+            .and_then(|target| crate::cua::binary().map(|_| target))
+        {
+            Ok(target) => target,
+            Err(error) => {
+                self.notice(Notice::Warn, error);
+                return;
+            }
+        };
+        let label = target.label(self.agent.read_only);
+        self.agent.cua = Some(target.clone());
+        let _ = self.handles.cmds.send(Cmd::Cua(Some(target)));
+        self.notice(Notice::Info, format!(
+            "Cua · {label} · Screenshots go to the model. Use /approve ask for confirmation and /cua off to disconnect."
+        ));
+    }
+
     fn set_harness(&mut self, choice: Option<String>) {
         if self.running {
             self.flash("interrupt the agent first (esc)");
@@ -2956,7 +3073,7 @@ impl App {
             return;
         }
         let store = config::evolve_store(&self.spec.endpoint, &self.spec.model);
-        let suite = match super::improve::Suite::select(&self.root, &store, request.challenge) {
+        let suite = match super::improve::Suite::select(&self.root, &store, request.suite) {
             Ok(suite) => suite,
             Err(error) => {
                 self.notice(Notice::Error, error);
@@ -2965,6 +3082,18 @@ impl App {
         };
         let current = self.current_harness().harness_spec(&self.spec);
         let iterations = request.rounds;
+        if request
+            .against
+            .as_ref()
+            .is_some_and(|h| h.mode == harness_core::HarnessMode::Flow)
+            && !self.agent.supports_flow()
+        {
+            self.notice(
+                Notice::Warn,
+                "The flow harness requires a writable workspace and shell.",
+            );
+            return;
+        }
         if request.preview {
             match harness_core::HarnessConfig::load(&current) {
                 Ok(config) => {
@@ -3028,6 +3157,9 @@ impl App {
         ];
         if request.compare {
             args.push("--compare".into());
+            if let Some(target) = &request.against {
+                args.extend(["--seed".into(), target.name.clone()]);
+            }
         } else {
             args.extend([
                 "--iterations".into(),
@@ -3244,7 +3376,7 @@ impl App {
         let target = adoption.install(&config::harness_dir())?;
         let key = config::harness_key(&self.spec.endpoint, &self.spec.model);
         let previous = match previous {
-            "flow" | "freehand" | "guided" => previous.to_owned(),
+            preset if harness_core::HarnessConfig::preset(preset).is_some() => previous.to_owned(),
             path => std::fs::canonicalize(path)
                 .map_err(|e| e.to_string())?
                 .display()

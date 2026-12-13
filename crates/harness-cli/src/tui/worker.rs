@@ -31,6 +31,8 @@ pub enum Cmd {
     Reset(Box<SessionLog>, PathBuf),
     /// Switch harness: `Some(preset or file)`, or `None` for this model's saved default.
     Harness(Option<String>),
+    /// Session-local desktop access. Never persist or grant to a child agent.
+    Cua(Option<crate::cua::Target>),
     /// Report what the context window holds (`/context`).
     Context,
     /// A side question answered from the current conversation, which it doesn't join (`/btw`).
@@ -134,7 +136,10 @@ fn with_swarm_tool(
     executor: harness_core::ToolRouter<'static>,
     tx: Sender<Out>,
 ) -> harness_core::ToolRouter<'static> {
-    if tools.specs().next().is_none() {
+    if tools
+        .specs()
+        .all(|spec| matches!(spec.name.as_str(), "computer" | "computer_screenshot"))
+    {
         return executor;
     }
     let names: Vec<String> = tools.specs().map(|spec| spec.name.clone()).collect();
@@ -235,6 +240,10 @@ struct UiApprover {
 
 impl Approver for UiApprover {
     fn approve(&mut self, call: &ToolCall, _permission: Permission) -> ApprovalDecision {
+        let mode = self.mode.lock().map(|m| *m).unwrap_or(ApprovalMode::Ask);
+        if matches!(mode, ApprovalMode::Never) {
+            return ApprovalDecision::Rejected;
+        }
         if self
             .always
             .lock()
@@ -243,7 +252,6 @@ impl Approver for UiApprover {
         {
             return ApprovalDecision::Approved;
         }
-        let mode = self.mode.lock().map(|m| *m).unwrap_or(ApprovalMode::Ask);
         match mode {
             ApprovalMode::Auto => ApprovalDecision::Approved,
             ApprovalMode::Never => ApprovalDecision::Rejected,
@@ -347,10 +355,11 @@ fn serve(
     } = agent.prepare(&root, &spec)?;
     let mut executor = with_swarm_tool(&mut tools, executor, tx.clone());
     let _ = tx.send(Out::Harness(harness.name.clone()));
+    let always = Arc::new(Mutex::new(BTreeSet::new()));
     let mut approver = agent.policy(UiApprover {
         tx: tx.clone(),
         mode,
-        always: Arc::new(Mutex::new(BTreeSet::new())),
+        always: always.clone(),
     })?;
     let mut client = spec.client_with_cancel(Some(cancel.clone()));
     let mut session = session;
@@ -362,14 +371,24 @@ fn serve(
         // environment and generation settings. Refresh them together before the next turn.
         match cmd {
             Cmd::Window(tokens) => profile.context_window = tokens,
-            Cmd::Configure(..) | Cmd::Harness(_) => {
+            Cmd::Configure(..) | Cmd::Harness(_) | Cmd::Cua(_) => {
+                // Never carry a desktop approval to a different target, model,
+                // or harness (which could have its own tools with these names).
+                if let Ok(mut grants) = always.lock() {
+                    grants.remove("computer");
+                    grants.remove("computer_screenshot");
+                }
                 let mut next = agent.clone();
                 if let Cmd::Configure(new_spec, new_profile) = cmd {
+                    // A desktop grant is scoped to the selected model and endpoint.
+                    next.cua = None;
                     spec = *new_spec;
                     profile = *new_profile;
                     client = spec.client_with_cancel(Some(cancel.clone()));
                 } else if let Cmd::Harness(choice) = cmd {
                     next.harness = choice;
+                } else if let Cmd::Cua(target) = cmd {
+                    next.cua = target;
                 }
                 match next.prepare(&root, &spec) {
                     Ok(prepared) => {
@@ -405,18 +424,11 @@ fn serve(
             }
             Cmd::Aside(question) => {
                 // A copy of the conversation; the side question and its answer are dropped.
-                let last_turn = session
-                    .events
-                    .iter()
-                    .rev()
-                    .find_map(|event| match event.kind {
-                        harness_core::EventKind::TurnStarted { turn } => Some(turn),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
                 let config = harness_core::LoopConfig {
-                    max_turns: last_turn + 2,
+                    max_turns: 2,
                     finish_check: false,
+                    edit_guidance: false,
+                    plan_first: false,
                     time_limit_secs: None,
                     ..loop_config
                 };

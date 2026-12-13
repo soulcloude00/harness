@@ -26,6 +26,7 @@ use crate::context::{
     estimate_tokens, plan_compaction, truncate_middle,
 };
 use crate::cost::{CostBreakdown, Usage};
+use crate::edit_guidance::EditGuidance;
 use crate::generation::{GenerationRequest, GenerationTrace};
 use crate::model::new_id;
 use crate::model_profile::ModelProfile;
@@ -194,6 +195,7 @@ pub const MAX_VERIFY_ROUNDS: usize = 2;
 /// Loop limits and context policy.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoopConfig {
+    /// Per user task. A resumed conversation keeps its cumulative turn numbers.
     pub max_turns: usize,
     /// Tokens reserved for the reply, including always-on reasoning.
     pub reserve_output: usize,
@@ -221,6 +223,10 @@ pub struct LoopConfig {
     /// check each requirement against evidence. For unattended runs (`arh -p`), where nobody
     /// reviews the answer before it counts.
     pub finish_check: bool,
+    /// Give targeted tool feedback and ask once about an untested or missing edit.
+    pub edit_guidance: bool,
+    /// Take one tool-free turn to plan within the normal turn and spend limits.
+    pub plan_first: bool,
     /// Wall-clock budget for the run, in seconds, when the caller has one (a benchmark's agent
     /// timeout). The model is told how much is left when it tries to finish, so it doesn't stop
     /// early with a requirement unmet and hours to spare.
@@ -241,6 +247,8 @@ impl Default for LoopConfig {
             max_repeated_calls: 3,
             meter: false,
             finish_check: false,
+            edit_guidance: false,
+            plan_first: false,
             time_limit_secs: None,
         }
     }
@@ -358,6 +366,8 @@ pub struct Agent<'a> {
     /// estimator runs ~20% low on some text (logs, code), which near a 4M window is the
     /// difference between fitting and a rejected request.
     calibration: f64,
+    /// A smaller context window explicitly reported by this provider.
+    observed_window: Option<usize>,
     context_written: Option<String>,
 }
 
@@ -397,6 +407,7 @@ impl<'a> Agent<'a> {
             live_usage: Usage::default(),
             last_context: 0,
             calibration: 1.0,
+            observed_window: None,
             context_written: None,
         }
     }
@@ -532,6 +543,7 @@ impl<'a> Agent<'a> {
         end: EndReason,
         usage: Usage,
     ) -> AgentRun {
+        self.executor.end_task();
         session.record(EventKind::SessionFinished { reason: end, turns });
         self.flush(&session);
         let cost = self.profile.cost(&usage);
@@ -603,15 +615,17 @@ impl<'a> Agent<'a> {
         self.flush(&session);
 
         let mut usage = session.usage_totals();
-        let mut spent = self.profile.cost(&usage).map_or(0.0, |cost| cost.total);
-        let mut final_text = transcript
-            .last_assistant_text()
-            .unwrap_or_default()
-            .to_string();
+        let previous_cost = self.profile.cost(&usage);
+        let max_cost = self.config.max_cost.filter(|_| previous_cost.is_some());
+        let mut spent = previous_cost.map_or(0.0, |cost| cost.total);
+        // The transcript retains old answers. A stopped follow-up must never
+        // return one of them as the answer to the new task.
+        let mut final_text = String::new();
         let mut end = EndReason::MaxTurns;
         let mut turns = start_turn.saturating_sub(1);
 
-        if start_turn > self.config.max_turns {
+        let last_turn = turns.saturating_add(self.config.max_turns);
+        if start_turn > last_turn {
             return self.finish(session, final_text, turns, end, usage);
         }
 
@@ -619,20 +633,32 @@ impl<'a> Agent<'a> {
         let mut empty_retries = 0usize;
         let mut malformed_rounds = 0usize;
         let mut truncations = 0usize;
+        let mut last_screen = None;
         // Text of replies cut off at the output limit, waiting for their continuation.
         let mut carried = String::new();
         // A new user task gets its own verification opportunity. Earlier tool
         // use in a resumed conversation must not trigger a check on a plain answer.
         let mut used_tools = false;
         let mut finish_checked = false;
+        let mut guidance = if self.config.edit_guidance {
+            EditGuidance::enabled(self.tools)
+        } else {
+            None
+        };
         let mut reviewed = session.events.iter().any(|event| match &event.kind {
             EventKind::Nudge { reason, .. } => reason == REVIEW_REASON,
             EventKind::Verification { output, .. } => output.starts_with(REVIEW_REASON),
             _ => false,
         });
-        for turn in start_turn..=self.config.max_turns {
+        for turn in start_turn..=last_turn {
             if self.cancelled() {
                 end = EndReason::Interrupted;
+                break;
+            }
+            // Cover resumed sessions and every continuation, including empty
+            // replies, output truncation, verification and screen review.
+            if max_cost.is_some_and(|limit| spent >= limit) {
+                end = EndReason::BudgetExhausted;
                 break;
             }
             turns = turn;
@@ -649,22 +675,66 @@ impl<'a> Agent<'a> {
                 transcript.push(TranscriptItem::User { text });
             }
 
-            let budget = self.budget();
-            let preplan = self.assemble(system, &transcript);
+            // The design turn uses the same client, accounting, cancellation and transcript
+            // as every other turn. Never call a second agent outside the task budget.
+            let planning = self.config.plan_first
+                && turn == start_turn
+                && last_turn.saturating_sub(turn) >= 2
+                && self
+                    .tools
+                    .specs()
+                    .any(|s| !s.read_only && s.permission != Permission::Deny);
+            transcript.image = self
+                .executor
+                .begin_turn(turn == start_turn, self.cancel.as_ref());
+            let reviewing = transcript
+                .image
+                .as_ref()
+                .is_some_and(|image| image.review_only);
+            let empty = ToolRegistry::new();
+            let offered = if reviewing {
+                &empty
+            } else if planning {
+                session.record(EventKind::Nudge {
+                    reason: "plan_first".into(),
+                    text: DESIGN_TASK.into(),
+                });
+                transcript.push(TranscriptItem::User {
+                    text: DESIGN_TASK.into(),
+                });
+                &empty
+            } else {
+                self.tools
+            };
+            let budget = self.budget(&transcript);
+            let (section_ids, reclaims) =
+                crate::context_recovery::deduplicate_reads(&mut transcript);
+            if reclaims > 0 {
+                session.record(EventKind::Compaction {
+                    action: "duplicate_reads".into(),
+                    section_ids,
+                    reclaims,
+                });
+            }
+            // Compact the actual wire transcript. The fitted plan may have
+            // already evicted the very tool result that caused the overflow.
+            let sections = Self::context_sections(system, &transcript, offered);
             if self.config.compact_at.is_finite()
                 && self.config.compact_at > 0.0
-                && preplan.total_tokens as f64
+                && sections.iter().map(ContextSection::tokens).sum::<usize>() as f64
                     > budget.input_limit() as f64 * self.config.compact_at
             {
                 let target = (budget.input_limit() as f64
                     * self.config.compact_to.clamp(0.05, 0.95))
                     as usize;
-                let compaction = plan_compaction(&preplan.sections, target);
+                let compaction = plan_compaction(&sections, target);
                 let archived = !compaction.is_noop() && self.archive_now(&session);
                 apply_compaction(&mut transcript, &compaction, &mut session, archived);
                 self.apply_summaries(&mut transcript, &compaction, &mut session);
             }
 
+            // Context hooks may edit the text history, never the pixels.
+            let observation = transcript.image.take();
             let archive = self.archive.clone();
             if let Some(hooks) = self.hooks.as_mut()
                 && let Some(proposal) = hooks.context(&transcript)
@@ -688,27 +758,45 @@ impl<'a> Agent<'a> {
                     }),
                 }
             }
-            let plan = self.assemble(system, &transcript);
-            self.last_context = plan.total_tokens;
-            let request_id = new_id("req");
-            session.record(EventKind::ModelRequest {
-                request_id: request_id.clone(),
-                context_tokens: plan.total_tokens,
-                cacheable_prefix_tokens: plan.cacheable_prefix_tokens,
-                limit: plan.limit,
-            });
-            self.flush(&session);
-            let request = ModelRequest {
+            transcript.image = observation;
+            let plan = self.assemble(system, &transcript, offered);
+            let mut request_id = self.record_request(&plan, &mut session);
+            let mut generation = self.generation.clone();
+            if planning || reviewing {
+                generation.tool_protocol = crate::generation::ToolProtocol::None;
+            }
+            let mut request = ModelRequest {
                 profile: self.profile.clone(),
-                generation: self.generation.clone(),
+                generation,
                 system: system.to_string(),
                 task: String::new(),
-                transcript: transcript.clone(),
-                tools: self.tools.specs().cloned().collect(),
+                transcript,
+                tools: offered.specs().cloned().collect(),
                 context: plan,
             };
 
-            let mut reply = match self.complete_with_retries(&request, &mut session) {
+            // The request keeps the observation for transport retries. It must
+            // never reach history, tool hooks or future model requests.
+            let result =
+                self.complete_with_retries(&mut request, &mut request_id, offered, &mut session);
+            transcript = request.transcript;
+            let had_image = if let Some(image) = transcript.image.take() {
+                // Repeated scrolls and key presses can make real progress
+                // even though their text receipts are identical. Keep a
+                // task-local hash only. A static screen keeps the guard.
+                let screen = observation_hash(&image.base64);
+                if last_screen
+                    .replace(screen)
+                    .is_some_and(|prev| prev != screen)
+                {
+                    self.last_call = None;
+                    self.recent.clear();
+                }
+                true
+            } else {
+                false
+            };
+            let mut reply = match result {
                 Ok(reply) => reply,
                 Err(_) => {
                     end = if self.cancelled() {
@@ -721,10 +809,37 @@ impl<'a> Agent<'a> {
                 }
             };
 
+            // A requested page may have been dropped or shortened by the
+            // output cap, a hook, compaction or a context-size retry. Only
+            // the final request can confirm which rows reached the model.
+            if self.tools.get("replace_lines").is_some() {
+                let reads: Vec<_> = transcript
+                    .items
+                    .iter()
+                    .rev()
+                    .take_while(|item| !matches!(item, TranscriptItem::Assistant { .. }))
+                    .filter_map(|item| match item {
+                        TranscriptItem::ToolResult {
+                            call_id,
+                            tool,
+                            output,
+                            ok: true,
+                            truncated: false,
+                        } if tool == "read_file" => Some((call_id.as_str(), output.as_str())),
+                        _ => None,
+                    })
+                    .collect();
+                self.executor.delivered_reads(&reads);
+            }
+
             // A tool call written into the text (instead of the tool-call channel) is still a
             // tool call; ending the run on it would throw the turn away.
-            if reply.tool_calls.is_empty() && !reply.text.trim().is_empty() {
-                let names: Vec<&str> = self.tools.specs().map(|spec| spec.name.as_str()).collect();
+            if !planning
+                && !reviewing
+                && reply.tool_calls.is_empty()
+                && !reply.text.trim().is_empty()
+            {
+                let names: Vec<&str> = offered.specs().map(|spec| spec.name.as_str()).collect();
                 if let Some((calls, rest)) = crate::text_tools::extract(&reply.text, &names) {
                     session.record(EventKind::Error {
                         message: format!(
@@ -741,7 +856,8 @@ impl<'a> Agent<'a> {
             let counted = reply.usage.total_input();
             // A count above the window is not a measurement of this request (fakes, proxies
             // that report whole-conversation totals); don't learn from it.
-            if counted > 0
+            if !had_image
+                && counted > 0
                 && self.last_context >= 1_000
                 && counted <= self.profile.context_window as u64
             {
@@ -760,13 +876,20 @@ impl<'a> Agent<'a> {
                     call.arguments = serde_json::json!({});
                 }
             }
+            // Record the same sanitized calls in logs, replay and follow-up
+            // requests. Only the live approval and execution path uses originals.
+            let history_calls: Vec<_> = reply
+                .tool_calls
+                .iter()
+                .map(|call| self.tools.history_call(call))
+                .collect();
             session.record(EventKind::ModelReply {
                 request_id,
                 reasoning: reply.reasoning.clone(),
                 text: reply.text.clone(),
                 usage: reply.usage,
                 trace: reply.trace,
-                tool_calls: reply.tool_calls.clone(),
+                tool_calls: history_calls.clone(),
             });
             self.flush(&session);
             if !reply.text.is_empty() {
@@ -776,9 +899,47 @@ impl<'a> Agent<'a> {
             if !reply.text.is_empty() || !reply.tool_calls.is_empty() {
                 transcript.push(TranscriptItem::Assistant {
                     text: reply.text.clone(),
-                    tool_calls: reply.tool_calls.clone(),
+                    tool_calls: history_calls,
                     reasoning: reply.reasoning.clone(),
                 });
+            }
+            if reviewing && !reply.tool_calls.is_empty() {
+                // A provider may propose an input even without tools. Pair each
+                // call id while keeping the review free of side effects.
+                answer_unexecuted(
+                    &reply.tool_calls,
+                    "No tools ran during screen review. Report what you could verify.",
+                    &mut session,
+                    &mut transcript,
+                );
+                session.record(EventKind::TurnFinished { turn });
+                self.flush(&session);
+                continue;
+            }
+            if planning {
+                // Some providers return calls even with no tools advertised. Answer every
+                // call, and never execute a draft as an action.
+                answer_unexecuted(
+                    &reply.tool_calls,
+                    "No tools ran during planning.",
+                    &mut session,
+                    &mut transcript,
+                );
+                if max_cost.is_some_and(|limit| spent >= limit) {
+                    end = EndReason::BudgetExhausted;
+                    session.record(EventKind::TurnFinished { turn });
+                    break;
+                }
+                session.record(EventKind::Nudge {
+                    reason: "implement_plan".into(),
+                    text: IMPLEMENT_TASK.into(),
+                });
+                transcript.push(TranscriptItem::User {
+                    text: IMPLEMENT_TASK.into(),
+                });
+                session.record(EventKind::TurnFinished { turn });
+                self.flush(&session);
+                continue;
             }
             // An empty reply is not an answer. With always-on reasoning (SubQ Savant, o-series)
             // it usually means the reasoning used the whole output budget, which is most likely
@@ -843,7 +1004,7 @@ impl<'a> Agent<'a> {
                 && cap > 0
                 && reply.usage.output_tokens as usize >= cap * 98 / 100
                 && truncations < MAX_TRUNCATION_CONTINUES
-                && turn < self.config.max_turns
+                && turn < last_turn
             {
                 truncations += 1;
                 carried = final_text.clone();
@@ -862,10 +1023,7 @@ impl<'a> Agent<'a> {
             carried.clear();
             // The user said something while this reply was being written: answer that before
             // ending the run.
-            if reply.tool_calls.is_empty()
-                && self.steering_pending()
-                && turn < self.config.max_turns
-            {
+            if reply.tool_calls.is_empty() && self.steering_pending() && turn < last_turn {
                 session.record(EventKind::TurnFinished { turn });
                 self.flush(&session);
                 continue;
@@ -885,20 +1043,27 @@ impl<'a> Agent<'a> {
                 break;
             }
             if reply.tool_calls.is_empty()
-                && self.config.finish_check
+                && !reviewing
                 && !finish_checked
-                && turn < self.config.max_turns
-                && used_tools
+                && turn < last_turn
+                && let Some((reason, prompt)) = guidance.as_ref()
+                    .and_then(|progress| if used_tools {
+                        progress.reminder()
+                    } else {
+                        (self.config.plan_first || reply.text.contains("```")).then_some(
+                            "[harness] No tool ran. If the task requires work in the repository, use an actual tool call now. A code block or plan in chat will not change the workspace. Otherwise answer the question directly."
+                        )
+                    })
+                    .map(|text| ("edit_guidance", text))
+                    .or_else(|| (used_tools && self.config.finish_check).then_some((FINISH_CHECK_REASON, FINISH_CHECK)))
             {
-                // Unattended runs end on the model's word. Its summary is often confident and
-                // wrong ("complete and verified" with a 160x error), so ask once for evidence.
                 finish_checked = true;
                 let text = match self.time_note() {
-                    Some(note) => format!("{FINISH_CHECK}\n\n{note}"),
-                    None => FINISH_CHECK.to_string(),
+                    Some(note) => format!("{prompt}\n\n{note}"),
+                    None => prompt.to_owned(),
                 };
                 session.record(EventKind::Nudge {
-                    reason: FINISH_CHECK_REASON.into(),
+                    reason: reason.into(),
                     text: text.clone(),
                 });
                 transcript.push(TranscriptItem::User { text });
@@ -908,7 +1073,7 @@ impl<'a> Agent<'a> {
             }
             if reply.tool_calls.is_empty()
                 && !reviewed
-                && turn < self.config.max_turns
+                && turn < last_turn
                 && self.review.is_some()
                 && transcript
                     .items
@@ -967,7 +1132,7 @@ impl<'a> Agent<'a> {
                 session.record(EventKind::TurnFinished { turn });
                 break;
             }
-            if let Some(max_cost) = self.config.max_cost
+            if let Some(max_cost) = max_cost
                 && spent >= max_cost
             {
                 end = EndReason::BudgetExhausted;
@@ -996,12 +1161,27 @@ impl<'a> Agent<'a> {
                     break;
                 }
                 if malformed.contains(&index) {
-                    answer(call, false,
-                        "Invalid or truncated tool arguments. Nothing ran for this call. Send a shorter, complete JSON object and split long writes into smaller steps.".into(),
-                        &mut session, &mut transcript);
+                    let correction = match call.name.as_str() {
+                        "edit_file" if self.tools.decide("read_file") != Permission::Deny => {
+                            "First read a small range near the change using read_file with offset and limit. Then replace the shortest unique literal containing the change. Omit the rest of the function."
+                        }
+                        "replace_lines" => {
+                            "Replace a smaller range. Include only the new lines in content."
+                        }
+                        _ => "Split long writes into smaller steps.",
+                    };
+                    answer(
+                        call,
+                        false,
+                        format!(
+                            "Invalid or truncated tool arguments. Nothing ran for this call. Send a shorter, complete JSON object. {correction}"
+                        ),
+                        &mut session,
+                        &mut transcript,
+                    );
                 } else {
                     used_tools = true;
-                    self.dispatch(call, &mut session, &mut transcript);
+                    self.dispatch(call, &mut session, &mut transcript, guidance.as_mut());
                 }
                 self.flush(&session);
             }
@@ -1152,24 +1332,80 @@ impl<'a> Agent<'a> {
         }
     }
 
-    fn budget(&self) -> ContextBudget {
-        let budget = ContextBudget::for_profile(&self.profile, self.config.reserve_output)
-            .with_safety_margin(self.config.safety_margin);
+    fn budget(&self, transcript: &Transcript) -> ContextBudget {
+        // A bounded desktop image has a provider-specific token cost. Reserve
+        // room without charging the base64 text to the context planner.
+        let margin = self
+            .config
+            .safety_margin
+            .saturating_add(if transcript.image.is_some() { 2048 } else { 0 });
+        let mut budget = ContextBudget::for_profile(&self.profile, self.config.reserve_output)
+            .with_safety_margin(margin);
+        if let Some(window) = self.observed_window {
+            budget.window = budget.window.min(window);
+        }
         if self.calibration <= 1.0 {
             return budget;
         }
         // Shrink the usable window by the estimator's measured undercount.
         let limit = budget.input_limit() as f64;
         let extra = (limit * (1.0 - 1.0 / self.calibration)) as usize;
-        budget.with_safety_margin(self.config.safety_margin + extra)
+        budget.with_safety_margin(margin.saturating_add(extra))
     }
 
-    /// Retry a failed model call, logging every attempt. Content-level problems are the model's
-    /// reply, not an error, so only transport/runtime failures retry here, and only those that
-    /// can plausibly succeed on a second attempt.
+    fn record_request(&mut self, plan: &ContextPlan, session: &mut SessionLog) -> String {
+        self.last_context = plan.total_tokens;
+        let request_id = new_id("req");
+        session.record(EventKind::ModelRequest {
+            request_id: request_id.clone(),
+            context_tokens: plan.total_tokens,
+            cacheable_prefix_tokens: plan.cacheable_prefix_tokens,
+            limit: plan.limit,
+        });
+        self.flush(session);
+        request_id
+    }
+
+    /// A size rejection gets a smaller request on the same turn, without
+    /// replaying tools, collecting images or running hooks again.
+    fn recover_context(
+        &mut self,
+        overflow: crate::context_recovery::Overflow,
+        request: &mut ModelRequest,
+        tools: &ToolRegistry,
+        session: &mut SessionLog,
+    ) -> bool {
+        if let Some(limit) = overflow.window {
+            self.observed_window =
+                Some(limit.min(self.observed_window.unwrap_or(self.profile.context_window)));
+        }
+        let size = Self::context_sections(&request.system, &request.transcript, tools)
+            .iter()
+            .map(ContextSection::tokens)
+            .sum::<usize>();
+        let limit = self.budget(&request.transcript).input_limit();
+        let target = (size - size / 3).min(limit - limit / 10);
+        let (section_ids, reclaims) =
+            crate::context_recovery::shorten(&mut request.transcript, size.saturating_sub(target));
+        if reclaims == 0 {
+            return false;
+        }
+        session.record(EventKind::Compaction {
+            action: "context_overflow".into(),
+            section_ids,
+            reclaims,
+        });
+        request.context = self.assemble(&request.system, &request.transcript, tools);
+        true
+    }
+
+    /// Retry transport errors or an explicit context rejection within the same
+    /// retry budget. A changed request gets its own id and context accounting.
     fn complete_with_retries(
         &mut self,
-        request: &ModelRequest,
+        request: &mut ModelRequest,
+        request_id: &mut String,
+        tools: &ToolRegistry,
         session: &mut SessionLog,
     ) -> Result<ModelReply, String> {
         let mut attempt = 0;
@@ -1185,10 +1421,33 @@ impl<'a> Agent<'a> {
             match result {
                 Ok(reply) => return Ok(reply),
                 Err(error) => {
-                    session.record(EventKind::Error {
-                        message: error.clone(),
-                    });
+                    // HTTP error bodies can echo the request, including a
+                    // screenshot or a partial base64 string. Keep raw errors
+                    // local to retry classification when a frame was sent.
+                    let message = if request.transcript.image.is_some() {
+                        if crate::context_recovery::overflow(&error).is_some() {
+                            "The request with a screenshot exceeded the model context window."
+                        } else if is_rate_limited(&error) {
+                            "The provider rate-limited the screenshot request."
+                        } else {
+                            "The screenshot request failed. Check the connection and use a model with image input and tool calling."
+                        }.into()
+                    } else {
+                        error.clone()
+                    };
+                    session.record(EventKind::Error { message });
                     self.flush(session);
+                    if let Some(overflow) = crate::context_recovery::overflow(&error) {
+                        if attempt >= self.config.max_retries
+                            || self.cancelled()
+                            || !self.recover_context(overflow, request, tools, session)
+                        {
+                            return Err(error);
+                        }
+                        attempt += 1;
+                        *request_id = self.record_request(&request.context, session);
+                        continue;
+                    }
                     // Rate limits (429, "concurrent requests", overloaded) clear when other
                     // requests finish: wait them out on a longer budget instead of ending the
                     // run, which in a parallel benchmark would turn a busy minute into a failure.
@@ -1228,14 +1487,18 @@ impl<'a> Agent<'a> {
         !self.cancelled()
     }
 
-    fn assemble(&self, system: &str, transcript: &Transcript) -> ContextPlan {
+    fn context_sections(
+        system: &str,
+        transcript: &Transcript,
+        tools: &ToolRegistry,
+    ) -> Vec<ContextSection> {
         let mut sections = Vec::with_capacity(transcript.len() + 3);
         sections.push(ContextSection::new(
             "system",
             SectionKind::Instructions,
             system,
         ));
-        let schema = self.tools.schema_prompt();
+        let schema = tools.schema_prompt();
         if !schema.is_empty() {
             sections.push(ContextSection::new(
                 "tools",
@@ -1245,13 +1508,29 @@ impl<'a> Agent<'a> {
         }
         // The task is the transcript's latest user turn; user turns are pinned against eviction.
         sections.extend(transcript.to_sections("tx"));
-        ContextPlan::assemble(sections, self.budget())
+        sections
     }
 
-    fn dispatch(&mut self, call: &ToolCall, session: &mut SessionLog, transcript: &mut Transcript) {
+    fn assemble(&self, system: &str, transcript: &Transcript, tools: &ToolRegistry) -> ContextPlan {
+        ContextPlan::assemble(
+            Self::context_sections(system, transcript, tools),
+            self.budget(transcript),
+        )
+    }
+
+    fn dispatch(
+        &mut self,
+        call: &ToolCall,
+        session: &mut SessionLog,
+        transcript: &mut Transcript,
+        guidance: Option<&mut EditGuidance>,
+    ) {
         let edited;
         let call = match self.hooks.as_mut().map(|hooks| hooks.before_tool(call)) {
             Some(Err(reason)) => {
+                if let Some(guidance) = guidance {
+                    guidance.blocked(&call.name);
+                }
                 answer(
                     call,
                     false,
@@ -1282,6 +1561,9 @@ impl<'a> Agent<'a> {
             decision,
         });
         if decision == ApprovalDecision::Rejected {
+            if let Some(guidance) = guidance {
+                guidance.blocked(&call.name);
+            }
             let reason = if self.tools.get(&call.name).is_none() {
                 format!(
                     "unknown tool `{}`; available tools: {}",
@@ -1373,43 +1655,51 @@ impl<'a> Agent<'a> {
             return;
         }
 
+        let record = self.tools.history_call(call);
         session.record(EventKind::ToolCall {
-            call_id: call.id.clone(),
-            tool: call.name.clone(),
-            arguments: call.arguments.clone(),
+            call_id: record.id,
+            tool: record.name,
+            arguments: record.arguments,
         });
         self.flush(session);
         let (ok, mut output) = match self.executor.execute(call) {
             Ok(output) => (true, output),
             Err(error) => (false, error),
         };
+        let hint = guidance.and_then(|progress| progress.observe(call, ok, &output));
         if let Some(hooks) = self.hooks.as_mut() {
             output = hooks.tool_result(call, ok, output);
+        }
+        if let Some(hint) = hint {
+            output.push_str("\n[harness] ");
+            output.push_str(&hint);
         }
         let cap = self
             .tools
             .get(&call.name)
             .map_or(2_000, |spec| spec.max_result_tokens);
+        // Keep one large observation from using most of a small model's
+        // budget. The usual spill path preserves the original output.
+        let room = self.budget(transcript).input_limit();
+        let cap = if room >= 2048 { cap.min(room / 3) } else { cap };
         let mut truncated = false;
         if estimate_tokens(&output) > cap {
-            match self.spill(call, &output) {
-                Some(note) => {
-                    output = truncate_middle(&output, cap.saturating_sub(estimate_tokens(&note)));
-                    output.push_str(&note);
-                }
-                None => output = truncate_middle(&output, cap),
+            let note = self
+                .spill(call, &output)
+                .filter(|note| estimate_tokens(note) < cap)
+                .unwrap_or_default();
+            if matches!(call.name.as_str(), "shell" | "bash") {
+                output = crate::context_recovery::fold_progress(&output);
             }
+            output = truncate_middle(&output, cap.saturating_sub(estimate_tokens(&note)));
+            output.push_str(&note);
             truncated = true;
         }
-        {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (ok, &output).hash(&mut hasher);
-            let signature = format!("{}\u{1f}{}", call.name, call.arguments);
-            self.recent.push_back((signature, hasher.finish()));
-            if self.recent.len() > 8 {
-                self.recent.pop_front();
-            }
+        let signature = format!("{}\u{1f}{}", call.name, call.arguments);
+        self.recent
+            .push_back((signature, observation_hash((ok, &output))));
+        if self.recent.len() > 8 {
+            self.recent.pop_front();
         }
         session.record(EventKind::ToolResult {
             call_id: call.id.clone(),
@@ -1511,6 +1801,13 @@ fn answer_unexecuted(
 /// Largest tool output kept in full when the model only sees a truncated view.
 const SPILL_MAX_BYTES: usize = 32 * 1024 * 1024;
 
+fn observation_hash(value: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// How many empty replies in a row are retried before the run ends.
 pub const MAX_EMPTY_RETRIES: usize = 3;
 /// The largest output budget an empty-reply retry grows to.
@@ -1563,6 +1860,14 @@ const TRUNCATED_NUDGE: &str = "[harness] Your reply was cut off at the output li
 exactly where it stopped, without repeating what you already wrote (or make your next tool \
 call).";
 
+const DESIGN_TASK: &str = "[harness] First draft a concrete solution from the user's requirements. \
+    Tools become available next turn. If the contract is clear, write a compact reference implementation \
+    of the core algorithm from scratch. Spell out the operations behind any named technique. \
+    Check it against a difficult boundary case. If critical details are missing, identify exactly \
+    what to inspect. Skip the restatement and generic checklist.";
+const IMPLEMENT_TASK: &str = "[harness] Tools are available. Read the relevant files, reconcile \
+    the draft with their interfaces and apply the requested changes using tools. Test the result. \
+    The draft above has not changed any files.";
 const FINISH_CHECK_REASON: &str = "finish_check";
 /// Sent once when an unattended run first tries to finish.
 pub const FINISH_CHECK: &str = "[harness] Before this run ends, check the work. Nobody will \
@@ -2092,6 +2397,8 @@ mod tests {
             max_repeated_calls: 0,
             meter: false,
             finish_check: false,
+            edit_guidance: false,
+            plan_first: false,
             time_limit_secs: None,
         };
         let run = {
@@ -2126,6 +2433,77 @@ mod tests {
                 .iter()
                 .any(|request| request.prompt().contains("SUMMARY-OF-EARLIER-WORK"))
         );
+    }
+
+    #[test]
+    fn a_smaller_server_window_shortens_the_result_without_replaying_a_write() {
+        struct SmallerWindow {
+            requests: Vec<ModelRequest>,
+        }
+        impl ModelClient for SmallerWindow {
+            fn complete(&mut self, request: &ModelRequest) -> Result<ModelReply, String> {
+                self.requests.push(request.clone());
+                match self.requests.len() {
+                    1=> Ok(ModelReply::default().with_tool_call(call("only-once","write_file"))),
+                    2=> Err("HTTP 400: request (18144 tokens) exceeds the available context size (16384 tokens)".into()),
+                    3=> Ok(ModelReply::text("done")),
+                    _=> unreachable!(),
+                }
+            }
+        }
+        let original = "日本 abcdef 123".repeat(240);
+        for (retries, body, expected) in [
+            (1, original.as_str(), EndReason::Completed),
+            (0, original.as_str(), EndReason::Error),
+            (1, "tiny", EndReason::Error),
+        ] {
+            let mut model = SmallerWindow {
+                requests: Vec::new(),
+            };
+            let mut executor = RecordingExecutor::new(body);
+            let config = LoopConfig {
+                max_retries: retries,
+                retry_backoff_ms: 0,
+                ..LoopConfig::default()
+            };
+            let run = Agent::new(
+                generic_autoregressive(),
+                config,
+                &registry(),
+                &mut model,
+                &mut executor,
+                &mut AutoApprove,
+            )
+            .run("user request", "system instructions");
+            assert_eq!(run.end, expected);
+            assert_eq!(executor.calls.len(), 1);
+            if expected == EndReason::Error {
+                assert_eq!(model.requests.len(), 2);
+                continue;
+            }
+            let before = &model.requests[1];
+            let after = &model.requests[2];
+            assert_eq!(before.system, after.system);
+            assert_eq!(before.transcript.items[..2], after.transcript.items[..2]);
+            assert!(after.context.limit < before.context.limit && after.context.limit <= 16384);
+            assert!(after.context.total_tokens < before.context.total_tokens);
+            assert!(matches!(after.transcript.items.last(),
+                Some(TranscriptItem::ToolResult{call_id,output,truncated:true,..})
+                if call_id=="only-once" && output.contains("[truncated]")));
+            assert!(run.session.events.iter().any(|e|matches!(&e.kind,EventKind::Compaction{action,reclaims,..} if action=="context_overflow" && *reclaims>0)));
+            let requests: Vec<_> = run
+                .session
+                .events
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    EventKind::ModelRequest { request_id, .. } => Some(request_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(requests.len(), 3);
+            assert_ne!(requests[1], requests[2]);
+            assert!(run.session.events.iter().any(|e|matches!(&e.kind,EventKind::ModelReply{request_id,..} if request_id==requests[2])));
+        }
     }
 
     struct FlakyModel {
@@ -2254,7 +2632,10 @@ mod tests {
         let second = {
             let mut agent = Agent::new(
                 generic_autoregressive(),
-                LoopConfig::default(),
+                LoopConfig {
+                    max_turns: 1,
+                    ..LoopConfig::default()
+                },
                 &tools,
                 &mut model2,
                 &mut executor2,
@@ -2524,6 +2905,8 @@ mod tests {
             max_repeated_calls: 0,
             meter: false,
             finish_check: false,
+            edit_guidance: false,
+            plan_first: false,
             time_limit_secs: None,
         };
         let run = {
@@ -2809,6 +3192,311 @@ mod tests {
         assert_eq!(plain.final_text, "plain answer");
         let second = agent.resume(plain.session, "another task", "sys");
         assert_eq!(second.final_text, "verified twice");
+    }
+
+    #[test]
+    fn tool_images_are_delivered_once_to_each_wire_format_and_never_archived() {
+        use crate::tools::ToolRouter;
+        use crate::transcript::ToolImage;
+        const PIXELS: &str = "PRIVATE_SCREEN_BYTES";
+        #[derive(Default)]
+        struct Screen(bool);
+        impl ToolExecutor for Screen {
+            fn begin_turn(&mut self, first: bool, _: Option<&CancelToken>) -> Option<ToolImage> {
+                let pending = std::mem::take(&mut self.0);
+                (pending && !first).then(|| ToolImage {
+                    media_type: "image/png",
+                    base64: PIXELS.into(),
+                    caption: "Latest screen",
+                    review_only: true,
+                })
+            }
+            fn execute(&mut self, call: &ToolCall) -> Result<String, String> {
+                self.0 = call.id == "frame";
+                Ok("ok".into())
+            }
+        }
+        let tools = registry();
+        let mut executor = ToolRouter::new().route(["read_file"], Box::new(Screen::default()));
+        let mut model = ScriptedModel::new(vec![
+            ModelReply::default().with_tool_call(call("frame", "read_file")),
+            ModelReply::default().with_tool_call(call("text", "read_file")),
+            ModelReply::text("done"),
+        ]);
+        let run = Agent::new(
+            generic_autoregressive(),
+            LoopConfig::default(),
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut AutoApprove,
+        )
+        .run("inspect", "sys");
+        assert_eq!(run.end, EndReason::Completed);
+        assert!(model.requests[0].transcript.image.is_none());
+        assert!(model.requests[2].transcript.image.is_none());
+        let request = &model.requests[1];
+        assert!(request.transcript.image.is_some());
+        assert!(request.tools.is_empty());
+        assert!(
+            model.requests[2]
+                .transcript
+                .items
+                .iter()
+                .any(|item| matches!(
+                    item,TranscriptItem::ToolResult {call_id,ok:false,output,..}
+                        if call_id=="text" && output.contains("screen review")
+                ))
+        );
+        assert!(!format!("{request:?}").contains(PIXELS));
+        assert!(
+            !serde_json::to_string(&request.transcript)
+                .unwrap()
+                .contains(PIXELS)
+        );
+        assert!(
+            !serde_json::to_string(&run.session.events)
+                .unwrap()
+                .contains(PIXELS)
+        );
+        assert!(Transcript::from_session(&run.session).image.is_none());
+        let url = format!("data:image/png;base64,{PIXELS}");
+        let chat = crate::provider::build_messages(request);
+        assert_eq!(chat[chat.len() - 2]["tool_call_id"], "frame");
+        assert_eq!(chat.last().unwrap()["content"][0]["image_url"]["url"], url);
+        assert_eq!(chat.last().unwrap()["content"][1]["text"], "Latest screen");
+        let responses = crate::responses::build_request("vision", request);
+        let parts = responses["input"].as_array().unwrap();
+        assert_eq!(parts.last().unwrap()["content"][0]["image_url"], url);
+        assert_eq!(parts.last().unwrap()["content"][1]["text"], "Latest screen");
+        let claude = crate::anthropic::build_messages(request);
+        let blocks = claude.last().unwrap()["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["tool_use_id"], "frame");
+        assert_eq!(blocks[1]["source"]["data"], PIXELS);
+        assert_eq!(blocks[2]["text"], "Latest screen");
+        let gemini = crate::gemini::build_contents(request);
+        let parts = gemini.last().unwrap()["parts"].as_array().unwrap();
+        assert_eq!(parts[parts.len() - 2]["inlineData"]["data"], PIXELS);
+        assert_eq!(parts.last().unwrap()["text"], "Latest screen");
+    }
+
+    #[test]
+    fn plan_first_withholds_tools_for_one_metered_turn_and_pairs_unexpected_calls() {
+        let tools = registry();
+        let mut model = ScriptedModel::new(vec![
+            ModelReply {
+                text: "design".into(),
+                tool_calls: vec![call("premature", "write_file")],
+                usage: usage(12, 0, 4),
+                ..Default::default()
+            },
+            ModelReply::default().with_tool_call(call("read", "read_file")),
+            ModelReply::text("done"),
+        ]);
+        let mut executor = RecordingExecutor::new("contents");
+        let config = LoopConfig {
+            plan_first: true,
+            max_turns: 3,
+            ..LoopConfig::default()
+        };
+        let mut generation = GenerationRequest::autoregressive();
+        generation.tool_protocol = crate::generation::ToolProtocol::NativeJson;
+        let run = Agent::new(
+            generic_autoregressive(),
+            config,
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut AutoApprove,
+        )
+        .with_generation(generation)
+        .run("repair", "sys");
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(run.turns, 3);
+        assert_eq!(run.usage.total(), 16);
+        assert_eq!(executor.calls.len(), 1);
+        assert_eq!(executor.calls[0].id, "read");
+        let [draft, apply, ..] = model.requests.as_slice() else {
+            panic!("missing request")
+        };
+        assert!(draft.tools.is_empty());
+        assert_eq!(
+            draft.generation.tool_protocol,
+            crate::generation::ToolProtocol::None
+        );
+        assert!(
+            !draft
+                .context
+                .sections
+                .iter()
+                .any(|s| s.kind == SectionKind::ToolSchema)
+        );
+        assert_eq!(apply.tools.len(), 2);
+        assert_eq!(
+            apply.generation.tool_protocol,
+            crate::generation::ToolProtocol::NativeJson
+        );
+        assert!(apply.transcript.items.iter().any(|i| matches!(i,
+            TranscriptItem::ToolResult {call_id, ok:false, ..} if call_id == "premature"
+        )));
+        assert!(apply.transcript.items.iter().any(|i| matches!(i,
+            TranscriptItem::Assistant {text, ..} if text == "design"
+        )));
+        validate_context(&Transcript::from_session(&run.session).items).unwrap();
+    }
+
+    #[test]
+    fn plan_first_skips_short_read_only_and_tool_free_tasks() {
+        for (turns, tools) in [
+            (2, registry()),
+            (4, registry().filtered(|s| s.read_only)),
+            (4, ToolRegistry::new()),
+        ] {
+            let mut model = ScriptedModel::new(vec![ModelReply::text("answer")]);
+            let mut executor = RecordingExecutor::new("");
+            let config = LoopConfig {
+                plan_first: true,
+                max_turns: turns,
+                ..LoopConfig::default()
+            };
+            let run = Agent::new(
+                generic_autoregressive(),
+                config,
+                &tools,
+                &mut model,
+                &mut executor,
+                &mut AutoApprove,
+            )
+            .run("task", "sys");
+            assert_eq!(run.end, EndReason::Completed);
+            assert_eq!(run.turns, 1);
+            assert_eq!(model.requests[0].tools.len(), tools.len());
+        }
+    }
+
+    #[test]
+    fn a_design_pass_cannot_spend_past_the_budget_or_execute_text_tools() {
+        let tools = registry();
+        let mut model = ScriptedModel::new(vec![ModelReply {
+            text: r#"<tool_call>{"name":"write_file","arguments":{}}</tool_call>"#.into(),
+            usage: usage(1_000_000, 0, 0),
+            ..Default::default()
+        }]);
+        let mut executor = RecordingExecutor::new("");
+        let config = LoopConfig {
+            plan_first: true,
+            max_cost: Some(0.05),
+            ..LoopConfig::default()
+        };
+        let run = Agent::new(
+            subq_savant_1_4(),
+            config,
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut AutoApprove,
+        )
+        .run("task", "sys");
+        assert_eq!(run.end, EndReason::BudgetExhausted);
+        assert!(executor.calls.is_empty());
+        assert_eq!(model.requests.len(), 1);
+        assert_eq!(run.session.tool_call_count(), 0);
+    }
+
+    #[test]
+    fn edit_guidance_checks_only_the_latest_save_and_keeps_tool_ids() {
+        let mut tools = registry();
+        tools.register(crate::sandbox::shell_tool_spec());
+        let action = |id, name| ModelReply::default().with_tool_call(call(id, name));
+        let test = |id: &str| {
+            ModelReply::default().with_tool_call(ToolCall {
+                arguments: serde_json::json!({"command":"cargo test"}),
+                ..call(id, "shell")
+            })
+        };
+        let mut model = ScriptedModel::new(vec![
+            action("a", "read_file"),
+            test("before"),
+            action("b", "write_file"),
+            ModelReply::text("done"),
+            test("after"),
+            ModelReply::text("checked"),
+            action("c", "write_file"),
+            test("final"),
+            ModelReply::text("verified"),
+            action("d", "read_file"),
+            ModelReply::text("proposed code"),
+            ModelReply::text("no change"),
+        ]);
+        let mut executor = RecordingExecutor::new("exit: 0\n");
+        let mut approvals = AutoApprove;
+        let mut agent = Agent::new(
+            generic_autoregressive(),
+            LoopConfig {
+                edit_guidance: true,
+                ..LoopConfig::default()
+            },
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approvals,
+        );
+        let first = agent.run("repair", "sys");
+        assert_eq!(first.final_text, "checked");
+        let second = agent.resume(first.session, "fix another", "sys");
+        assert_eq!(second.final_text, "verified");
+        let last = agent.resume(second.session, "suggest a fix", "sys");
+        assert_eq!(last.final_text, "no change");
+        let log = &last.session.events;
+        let nudges: Vec<_> = log
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Nudge { reason, text } if reason == "edit_guidance" => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(nudges.len(), 2);
+        assert!(nudges[0].contains("last edit"));
+        assert!(nudges[1].contains("No file edit"));
+        let results: Vec<_> = log
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, ["a", "before", "b", "after", "c", "final", "d"]);
+        validate_context(&Transcript::from_session(&last.session).items).unwrap();
+    }
+
+    #[test]
+    fn edit_guidance_does_not_suggest_retrying_a_denied_write() {
+        let mut tools = registry();
+        tools.register(crate::sandbox::shell_tool_spec());
+        let mut model = ScriptedModel::new(vec![
+            ModelReply::default().with_tool_call(call("read", "read_file")),
+            ModelReply::default().with_tool_call(call("write", "write_file")),
+            ModelReply::text("blocked"),
+        ]);
+        let mut executor = RecordingExecutor::new("ok");
+        let run = Agent::new(
+            generic_autoregressive(),
+            LoopConfig {
+                edit_guidance: true,
+                ..LoopConfig::default()
+            },
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut DenyAsk,
+        )
+        .run("repair", "sys");
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(executor.calls.len(), 1);
+        assert_eq!(model.requests.len(), 3);
+        assert!(run.session.events.iter().any(|event| matches!(
+            &event.kind, EventKind::ToolResult {call_id, ok:false, ..} if call_id == "write"
+        )));
     }
 
     #[test]
@@ -3118,7 +3806,7 @@ mod tests {
             &mut executor,
             &mut approver,
         );
-        let before = agent.budget().input_limit();
+        let before = agent.budget(&Transcript::new()).input_limit();
         // ~1.5k estimated tokens of system prompt; the server "counts" far more.
         let run = agent.run("hi", &"word ".repeat(1_500));
         assert_eq!(run.end, EndReason::Completed);
@@ -3127,7 +3815,7 @@ mod tests {
             "{}",
             agent.calibration
         );
-        let after = agent.budget().input_limit();
+        let after = agent.budget(&Transcript::new()).input_limit();
         assert!(after < before * 6 / 10, "{before} -> {after}");
     }
 
@@ -3208,6 +3896,46 @@ mod tests {
         assert_eq!(run.end, EndReason::Completed);
         let request = &model.requests[0];
         assert_eq!(request.context.limit, 4_000_000 - 100_000 - 1_024);
+    }
+
+    #[test]
+    fn spend_cap_stops_follow_ups_and_empty_reply_retries_before_a_new_request() {
+        for first_text in ["done", ""] {
+            let tools = registry();
+            let mut model = ScriptedModel::new(vec![
+                ModelReply {
+                    text: first_text.into(),
+                    usage: usage(1_000_000, 0, 0),
+                    ..ModelReply::default()
+                },
+                ModelReply::text("should not run"),
+            ]);
+            let mut executor = RecordingExecutor::new("");
+            let mut approver = DenyAsk;
+            let mut agent = Agent::new(
+                subq_savant_1_4(),
+                LoopConfig {
+                    max_cost: Some(0.05),
+                    ..LoopConfig::default()
+                },
+                &tools,
+                &mut model,
+                &mut executor,
+                &mut approver,
+            );
+            let first = agent.run("first", "sys");
+            if first_text.is_empty() {
+                assert_eq!(first.end, EndReason::BudgetExhausted);
+            } else {
+                assert_eq!(first.end, EndReason::Completed);
+            }
+            let follow_up = agent.resume(first.session, "second", "sys");
+            assert_eq!(follow_up.end, EndReason::BudgetExhausted);
+            assert!(follow_up.final_text.is_empty());
+            assert_eq!(follow_up.turns, 1);
+            drop(agent);
+            assert_eq!(model.requests.len(), 1);
+        }
     }
 
     #[test]
@@ -3433,6 +4161,60 @@ mod tests {
                 .prompt()
                 .contains("missing required argument(s): path")
         );
+    }
+
+    #[test]
+    fn identical_inputs_continue_only_while_the_screen_changes() {
+        struct Screen {
+            changes: bool,
+            count: usize,
+        }
+        impl ToolExecutor for Screen {
+            fn begin_turn(
+                &mut self,
+                _: bool,
+                _: Option<&CancelToken>,
+            ) -> Option<crate::transcript::ToolImage> {
+                let frame = if self.changes { self.count } else { 0 };
+                Some(crate::transcript::ToolImage {
+                    media_type: "image/png",
+                    base64: format!("frame-{frame}").into(),
+                    caption: "Current screen",
+                    review_only: false,
+                })
+            }
+            fn execute(&mut self, _: &ToolCall) -> Result<String, String> {
+                self.count += 1;
+                Ok("new screenshot".into())
+            }
+        }
+        let mut tools = ToolRegistry::new();
+        tools.register(ToolSpec::new("computer", "Input", serde_json::json!({})));
+        for changes in [true, false] {
+            let mut screen = Screen { changes, count: 0 };
+            let replies = (0..4)
+                .map(|i| {
+                    ModelReply::default().with_tool_call(call(&format!("input-{i}"), "computer"))
+                })
+                .chain(std::iter::once(ModelReply::text("done")))
+                .collect();
+            let mut model = ScriptedModel::new(replies);
+            let config = LoopConfig {
+                max_repeated_calls: 2,
+                ..quiet()
+            };
+            let run = Agent::new(
+                generic_autoregressive(),
+                config,
+                &tools,
+                &mut model,
+                &mut screen,
+                &mut AutoApprove,
+            )
+            .run("scroll", "sys");
+            assert_eq!(run.end, EndReason::Completed);
+            assert_eq!(screen.count, if changes { 4 } else { 2 });
+        }
     }
 
     #[test]

@@ -19,8 +19,22 @@ use harness_core::Protocol;
 
 pub const STEPS: [&str; 3] = ["Start with a task", "Choose a model", "Review changes"];
 
-pub fn example(page: usize, demo: bool) -> &'static str {
-    match (page, demo) {
+const DESKTOP_STEPS: [&str; 3] = [
+    "Look at the screen",
+    "Review permissions",
+    "Return to coding",
+];
+
+pub fn example(app: &App, page: usize) -> &'static str {
+    if app.desktop_only().is_some() {
+        return match page {
+            0 if app.spec.protocol == Protocol::Demo => "/endpoint",
+            0 => "What windows are visible on the desktop?",
+            1 => "/approve ask",
+            _ => "/cua off",
+        };
+    }
+    match (page, app.spec.protocol == Protocol::Demo) {
         (0, true) => "Survey the repo",
         (0, false) => "/plan Show me how to run this project's tests",
         (1, true) => "/endpoint",
@@ -34,15 +48,30 @@ fn tips(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     let dim = Style::default().fg(t.dim);
     let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
     let Some(page) = app.guide else {
-        return vec![shortcuts(t, width).centered()];
+        return vec![shortcuts(app, width).centered()];
     };
     let demo = app.spec.protocol == Protocol::Demo;
-    let description = match (page, demo) {
-        (0, true) => "Try the scripted demo locally. No account or API key needed.",
-        (0, false) => "Describe a task, or start with /plan to review an approach before edits.",
-        (1, true) => "Pick a provider with /endpoint, then choose a model with /model.",
-        (1, false) => "Try the offline demo, or use /model to choose another model.",
-        _ => "Use /review to inspect a turn. Use /revert to undo the last turn.",
+    let desktop = app.desktop_only().is_some();
+    let steps = if desktop { DESKTOP_STEPS } else { STEPS };
+    let description = if desktop {
+        match page {
+            0 if demo => {
+                "Choose a model that can see images and call tools. Demo uses scripted replies."
+            }
+            0 => "The model receives a screenshot of the sandbox. Keep private data out of view.",
+            1 => "Ask for approval before sharing screens and sending input.",
+            _ => "Disconnect without closing the sandbox. Return to your usual project tools.",
+        }
+    } else {
+        match (page, demo) {
+            (0, true) => "Try the scripted demo locally. No account or API key needed.",
+            (0, false) => {
+                "Describe a task, or start with /plan to review an approach before edits."
+            }
+            (1, true) => "Pick a provider with /endpoint, then choose a model with /model.",
+            (1, false) => "Try the offline demo, or use /model to choose another model.",
+            _ => "Use /review to inspect a turn. Use /revert to undo the last turn.",
+        }
     };
     let keys = if width >= 42 {
         "← → browse    enter insert    esc skip"
@@ -53,14 +82,14 @@ fn tips(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     };
     let mut lines = Vec::new();
     if height >= 2 {
-        let title = format!("{}/{}  {}", page + 1, STEPS.len(), STEPS[page]);
+        let title = format!("{}/{}  {}", page + 1, steps.len(), steps[page]);
         lines.push(Line::from(Span::styled(clip_width(&title, width), accent)).centered());
     }
     if height >= 4 && width >= description.len() {
         lines.push(Line::from(Span::styled(clip_width(description, width), dim)).centered());
     }
     if height >= 3 {
-        let draft = format!("› {}", example(page, demo));
+        let draft = format!("› {}", example(app, page));
         lines.push(
             Line::from(Span::styled(
                 clip_width(&draft, width),
@@ -76,16 +105,20 @@ fn tips(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn shortcuts(t: Theme, width: usize) -> Line<'static> {
+fn shortcuts(app: &App, width: usize) -> Line<'static> {
+    let t = app.theme;
     let mut spans = Vec::new();
     let mut used = 0;
     let gap = if width >= 60 { "     " } else { "  " };
-    for (key, label) in [
-        ("F1", "quick start"),
-        ("/", "commands"),
-        ("@", "files"),
-        ("!", "shell"),
-    ] {
+    let extra = if app.desktop_only().is_some() {
+        [("/cua", "access"), ("/cua off", "disconnect")]
+    } else {
+        [("@", "files"), ("!", "shell")]
+    };
+    for (key, label) in [("F1", "quick start"), ("/", "commands")]
+        .into_iter()
+        .chain(extra)
+    {
         let len = label.len() + key.len() + 1;
         if !spans.is_empty() {
             if used + gap.len() + len > width {
@@ -302,7 +335,23 @@ fn quick_actions(frame: &mut Frame, app: &mut App, area: Rect, step: u16) {
 
 fn examples(frame: &mut Frame, app: &mut App, area: Rect, step: u16) {
     section(frame, app.theme, area, "Draft a prompt");
-    let tasks = if app.spec.protocol == Protocol::Demo {
+    let tasks = if let Some(target) = app.desktop_only() {
+        if app.spec.protocol == Protocol::Demo {
+            ["/endpoint", "/model", "/cua status"]
+        } else if target.view_only(app.agent.read_only) {
+            [
+                "What windows are visible?",
+                "Read the current message on screen",
+                "Describe the controls in the active window",
+            ]
+        } else {
+            [
+                "What windows are visible?",
+                "Open a text editor and leave it unsaved",
+                "Show me the applications menu",
+            ]
+        }
+    } else if app.spec.protocol == Protocol::Demo {
         [
             "Survey the repo",
             "/plan Show me how to run the tests",
@@ -328,6 +377,27 @@ fn examples(frame: &mut Frame, app: &mut App, area: Rect, step: u16) {
 }
 
 fn attachments(frame: &mut Frame, app: &mut App, area: Rect, step: u16) {
+    if app.desktop_only().is_some() {
+        section(frame, app.theme, area, "Desktop access");
+        for (i, (name, detail)) in [
+            ("cua", "Status"),
+            ("approve", "Permissions"),
+            ("cua off", "Disconnect"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            shortcut(
+                frame,
+                app,
+                row(area, area.y + 2 + (i as u16) * step),
+                &format!("/{name}"),
+                detail,
+                Action::Open(name),
+            );
+        }
+        return;
+    }
     let files = project_files(&app.files, 4);
     if files.is_empty() {
         section(frame, app.theme, area, "Explore");
@@ -376,13 +446,23 @@ fn guide(frame: &mut Frame, app: &App, area: Rect) {
 
 // The plain terminal theme keeps a useful key reference in the row space
 // occupied by the illustrated themes. It also works without colour.
-fn key_reference(frame: &mut Frame, t: Theme, area: Rect) {
+fn key_reference(frame: &mut Frame, app: &App, area: Rect) {
+    let t = app.theme;
+    let desktop = app.desktop_only().is_some();
     let keys = [
         ("Shift+Enter", "Add a line to your prompt"),
-        ("@path", "Include a project file"),
+        if desktop {
+            ("/cua", "Check desktop access")
+        } else {
+            ("@path", "Include a project file")
+        },
         ("Ctrl+F", "Search this conversation"),
         ("Alt+↑↓", "Move between prompts"),
-        ("Ctrl+R", "Review workspace changes"),
+        if desktop {
+            ("/cua off", "Disconnect the desktop")
+        } else {
+            ("Ctrl+R", "Review workspace changes")
+        },
         ("Ctrl+B", "Show or hide side panels"),
     ];
     let width = area.width.min(50);
@@ -462,7 +542,7 @@ pub(super) fn draw(
     if !t.illustrated() && gap >= 14 && main.width >= 46 && available {
         key_reference(
             frame,
-            t,
+            app,
             Rect::new(main.x, main.y + top, main.width, gap - gap / 3),
         );
     }
@@ -530,7 +610,7 @@ pub(super) fn draw(
             } else {
                 "tab select"
             };
-            let line = shortcuts(t, main.width.saturating_sub(2) as usize);
+            let line = shortcuts(app, main.width.saturating_sub(2) as usize);
             let line = if app.home_rows.is_empty() {
                 line.centered()
             } else {
@@ -569,7 +649,12 @@ pub fn identity(app: &App, width: usize, path: &str) -> Line<'static> {
         Vec::new()
     };
     let room = width.saturating_sub(11 + tag.iter().map(Span::width).sum::<usize>());
-    let name = if unicode_width::UnicodeWidthStr::width(path) > room {
+    let desktop = app
+        .desktop_only()
+        .map(|target| format!("Cua / {}", target.name()));
+    let name = if let Some(name) = desktop.as_deref() {
+        name
+    } else if unicode_width::UnicodeWidthStr::width(path) > room {
         app.root
             .file_name()
             .and_then(|s| s.to_str())
@@ -585,7 +670,9 @@ pub fn identity(app: &App, width: usize, path: &str) -> Line<'static> {
         Span::styled("   ", Style::default()),
         Span::styled(clip_width(name, room), Style::default().fg(t.text)),
     ];
-    if let Some(branch) = &app.git_branch {
+    if desktop.is_none()
+        && let Some(branch) = &app.git_branch
+    {
         let available = room.saturating_sub(unicode_width::UnicodeWidthStr::width(name));
         if available >= 9 {
             start.push(Span::styled(

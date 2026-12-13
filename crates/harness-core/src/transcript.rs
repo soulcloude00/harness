@@ -50,10 +50,39 @@ pub enum TranscriptItem {
     },
 }
 
+/// A transient visual observation. Only the current request may contain it.
+/// Never write pixels to transcripts, context files, session events or debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ToolImage {
+    pub media_type: &'static str,
+    pub base64: std::sync::Arc<str>,
+    /// Trusted action feedback kept next to this image, never screen text.
+    pub caption: &'static str,
+    /// Require a readback with no tool calls for this observation.
+    pub review_only: bool,
+}
+
+impl ToolImage {
+    pub(crate) fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.base64)
+    }
+}
+
+impl std::fmt::Debug for ToolImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolImage")
+            .field("media_type", &self.media_type)
+            .field("encoded_bytes", &self.base64.len())
+            .finish()
+    }
+}
+
 /// Ordered conversation items. Every item renders to exactly one context section.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Transcript {
     pub items: Vec<TranscriptItem>,
+    #[serde(skip)]
+    pub image: Option<ToolImage>,
 }
 
 impl Transcript {

@@ -19,6 +19,7 @@ unicode-width = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
+imagesize = "0.13"
 getrandom.workspace = true
 sha2.workspace = true
 

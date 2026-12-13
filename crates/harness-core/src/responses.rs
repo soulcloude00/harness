@@ -138,6 +138,12 @@ pub fn build_request(model: &str, request: &ModelRequest) -> Value {
             }
         }
     }
+    if let Some(image) = &request.transcript.image {
+        input.push(json!({"role":"user","content":[
+            {"type":"input_image","image_url":image.data_url()},
+            {"type":"input_text","text":image.caption}
+        ]}));
+    }
     if !request.task.trim().is_empty() {
         input.push(user(&request.task));
     }
@@ -153,12 +159,23 @@ pub fn build_request(model: &str, request: &ModelRequest) -> Value {
             .tools
             .iter()
             .map(|spec| {
-                json!({
+                let mut tool = json!({
                     "type": "function",
                     "name": spec.name,
                     "description": spec.description,
                     "parameters": spec.schema,
-                })
+                });
+                // Responses can normalize all properties to required. Some
+                // tools use mutually exclusive fields (e.g. click vs type).
+                let required = spec.schema["required"].as_array();
+                if spec.schema["properties"].as_object().is_some_and(|fields| {
+                    fields
+                        .keys()
+                        .any(|key| !required.is_some_and(|keys| keys.iter().any(|k| k == key)))
+                }) {
+                    tool["strict"] = Value::Bool(false);
+                }
+                tool
             })
             .collect();
         body["tools"] = Value::Array(tools);
@@ -371,6 +388,21 @@ mod tests {
             )],
             context: ContextPlan::assemble(Vec::new(), ContextBudget::new(1_000)),
         }
+    }
+
+    #[test]
+    fn preserves_optional_action_fields_when_sending_tool_schemas() {
+        let mut req = request();
+        let schema = json!({
+            "type":"object", "additionalProperties":false, "required":["action"],
+            "properties":{"action":{"type":"string"},"x":{"type":"integer"},"text":{"type":"string"}}
+        });
+        req.tools
+            .push(ToolSpec::new("computer", "Send input", schema.clone()));
+        let tools = &build_request("gpt-x", &req)["tools"];
+        assert!(tools[0].get("strict").is_none());
+        assert_eq!(tools[1]["strict"], false);
+        assert_eq!(tools[1]["parameters"], schema);
     }
 
     #[test]
