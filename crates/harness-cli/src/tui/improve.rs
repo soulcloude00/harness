@@ -11,6 +11,7 @@ use ratatui::{
 
 use crate::agent_cli::AgentArgs;
 use crate::evolve::{BUNDLED_SUITE, CHALLENGE_SUITE, presets, same_harness};
+use crate::plural;
 
 pub const RUNS: usize = 2;
 pub const CANDIDATES: usize = 2;
@@ -202,6 +203,8 @@ impl Suite {
         let turns = turns(agent);
         let base = presets(agent);
         let seeds = base.len() + usize::from(!base.iter().any(|c| same_harness(c, current)));
+        let harnesses = plural(seeds, "harness");
+        let turn_limit = plural(turns, "turn");
         let mut price = agent.max_cost.map_or(String::new(), |dollars| {
             format!(" The ${dollars:.2} spend limit applies per priced run.")
         });
@@ -220,11 +223,13 @@ impl Suite {
             return format!(
                 "**Comparison preview** · {}\n\n\
                  Test the available presets and your active harness (`{}`), counting each configuration once.\n\n\
-                 {seeds} harnesses × {count} tasks × {RUNS} fresh attempts = **{attempts} task runs**. \
-                 Up to {turns} turns per run.{price}\n\n\
+                 {harnesses} × {} × {RUNS} fresh attempts = **{attempts} task runs**. \
+                 Up to {turn_limit} per run.{price}\n\n\
                  Every harness runs both splits when available. No proposals or automatic switch. \
                  `/improve compare{challenge}` starts this comparison.",
-                self.label, current.name
+                self.label,
+                current.name,
+                plural(count, "task")
             );
         }
         let proposed = request.rounds * CANDIDATES;
@@ -234,13 +239,18 @@ impl Suite {
         let cap = search + confirmation + test;
         let mut plan = format!(
             "**Search preview** · {}\n\n\
-            {} search tasks · {} held out · {RUNS} attempts each\n\n\
-            - Start with {seeds} harnesses, including `{}`\n\
-            - Ask for up to {proposed} changes in {} rounds\n\
+            {} · {} held out · {RUNS} attempts each\n\n\
+            - Start with {harnesses}, including `{}`\n\
+            - Ask for up to {proposed} changes in {}\n\
             - Allow up to {search} search runs, {confirmation} fresh confirmation runs and {test} held-out runs\n\n\
-            A fresh study can use **up to {cap} task runs** plus {} proposer runs, with up to {turns} turns each. \
+            A fresh study can use **up to {cap} task runs** plus {}, with up to {turn_limit} each. \
             Resume reuses complete search scores and retries unfinished candidates.",
-            self.label, self.search, self.held, current.name, request.rounds, request.rounds
+            self.label,
+            plural(self.search, "search task"),
+            self.held,
+            current.name,
+            plural(request.rounds, "round"),
+            plural(request.rounds, "proposer run")
         );
         plan.push_str(&price);
         if !self.has_test() {
@@ -318,10 +328,8 @@ impl Board {
         let rows = scored
             .into_iter()
             .map(|(info, search)| {
-                let phases =
-                    [Some(search), info.confirm.as_ref(), info.test.as_ref()].map(|score| {
-                        score.map(|s| (s.runs.iter().filter(|r| r.passed).count(), s.attempts()))
-                    });
+                let phases = [Some(search), info.confirm.as_ref(), info.test.as_ref()]
+                    .map(|score| score.map(|s| (s.solves(), s.attempts())));
                 Row {
                     id: info.id.clone(),
                     name: info
@@ -577,6 +585,7 @@ mod tests {
         let suite = Suite::select(&path, &path, true).unwrap();
         let preview = suite.preview(&request, &HarnessConfig::guided(), &agent);
         assert!(preview.contains("16 task runs") && preview.contains("Read-only"));
+        assert!(preview.contains("1 harness × 8 tasks"));
     }
 
     #[test]
@@ -594,6 +603,8 @@ mod tests {
             },
         );
         assert!(preview.contains("up to 64 task runs") && preview.contains("per priced run"));
+        assert!(preview.contains("2 harnesses") && preview.contains("in 1 round\n"));
+        assert!(preview.contains("plus 1 proposer run,"));
         assert!(preview.contains("/improve challenge 1"));
         let request = Search::parse("plan").unwrap();
         let suite = Suite::select(&path, &path, false).unwrap();

@@ -63,6 +63,11 @@ harness, reliability across attempts and total tokens on each split. The results
 separate study. A later search cannot learn from these traces. Every comparison spends a
 fresh set of model calls. Reopening a report is free of model calls.
 
+If a split has an incomplete attempt, the report marks it `no paired result`. It still
+lists each harness's recorded solves and token usage, with `/improve show` commands for
+the individual attempts. Unmetered runs carry a warning instead of an estimated token
+total. A complete split can still be compared independently.
+
 The background evaluator carries forward the session's tool limits, sandbox choice, approval
 rules and timeout. The `flow` preset needs shell access and is omitted from the default seeds
 in read-only or shell-disabled sessions. Tasks that require writes cannot pass with read-only

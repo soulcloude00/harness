@@ -621,11 +621,11 @@ pub(crate) fn insights(store: &Path) -> Result<String, String> {
         text.push_str("Wins compare each proposal with its parent on search tasks. Missing and rejected proposals count as attempts.\n\n");
         for (policy, row) in policy_stats(&history) {
             text.push_str(&format!(
-                "- **{}** · {}/{} wins · {} rounds · mean reward {:.3}\n",
+                "- **{}** · {}/{} wins · {} · mean reward {:.3}\n",
                 policy.label(),
                 row.wins,
                 row.attempts,
-                row.batches,
+                crate::plural(row.batches, "round"),
                 row.mean()
             ));
         }

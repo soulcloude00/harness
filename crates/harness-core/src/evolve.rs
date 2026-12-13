@@ -146,12 +146,16 @@ impl CandidateScore {
         self.runs.len()
     }
 
+    pub fn solves(&self) -> usize {
+        self.runs.iter().filter(|run| run.passed).count()
+    }
+
     /// Mean per-run success.
     pub fn pass_rate(&self) -> f64 {
         if self.runs.is_empty() {
             return 0.0;
         }
-        self.runs.iter().filter(|run| run.passed).count() as f64 / self.runs.len() as f64
+        self.solves() as f64 / self.attempts() as f64
     }
 
     fn by_task(&self) -> BTreeMap<&str, (usize, usize)> {
@@ -194,7 +198,7 @@ impl CandidateScore {
 
     /// Tokens per solved run. None for missing usage or zero solves.
     pub fn tokens_per_success(&self) -> Option<f64> {
-        let solved = self.runs.iter().filter(|run| run.passed).count();
+        let solved = self.solves();
         let total = self.metered_tokens()?;
         (solved > 0).then(|| total as f64 / solved as f64)
     }

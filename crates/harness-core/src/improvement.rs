@@ -104,7 +104,10 @@ impl Comparison {
     }
 
     pub fn summary(&self) -> String {
-        let mut result = format!("{} → {}/{} solves", self.before, self.after, self.attempts);
+        let mut result = format!(
+            "{}/{} → {}/{} solves",
+            self.before, self.attempts, self.after, self.attempts
+        );
         if let Some(fraction) = self.savings {
             result.push_str(&format!(" · {:+.1}% tokens", -100.0 * fraction));
         }

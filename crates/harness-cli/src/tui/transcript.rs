@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::markdown::{self, wrap};
 use super::theme::Theme;
+use crate::plural;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolState {
@@ -407,14 +408,6 @@ fn seconds(duration: Duration) -> String {
             duration.as_secs() / 60,
             duration.as_secs() % 60
         )
-    }
-}
-
-fn plural(count: usize, word: &str) -> String {
-    if count == 1 {
-        format!("1 {word}")
-    } else {
-        format!("{count} {word}s")
     }
 }
 

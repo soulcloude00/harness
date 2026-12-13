@@ -2990,10 +2990,14 @@ impl App {
         let purpose = if request.compare {
             "Every harness gets fresh attempts. Your active harness stays in place.".to_string()
         } else if suite.has_test() {
-            format!("{iterations} proposal round(s). A verified winner switches in automatically.")
+            format!(
+                "{}. A verified winner switches in automatically.",
+                crate::plural(iterations, "proposal round")
+            )
         } else {
             format!(
-                "{iterations} proposal round(s). Scores only because the suite has no held-out tasks."
+                "{}. Scores only because the suite has no held-out tasks.",
+                crate::plural(iterations, "proposal round")
             )
         };
         let suite_label = suite.label;
@@ -3327,12 +3331,11 @@ impl App {
                 blocks.push(Block::Notice(
                     Notice::Info,
                     format!(
-                        "Search tasks: {} ({} run(s) each){}. Changes are described against \
-                         your harness, {}.",
+                        "Search tasks: {} ({} each){}. Comparing with your harness, {}.",
                         tasks.join(", "),
-                        number("runs"),
+                        crate::plural(number("runs") as usize, "run"),
                         if held > 0 {
-                            format!(", plus {held} held-out task(s)")
+                            format!(", plus {}", crate::plural(held, "held-out task"))
                         } else {
                             String::new()
                         },

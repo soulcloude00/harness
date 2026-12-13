@@ -40,6 +40,7 @@ use harness_core::{
 };
 
 use crate::agent_cli::{AgentArgs, EndpointArgs, Prepared, end_label};
+use crate::plural;
 
 #[derive(Clone, Debug, Args)]
 pub struct EvolveArgs {
@@ -189,8 +190,10 @@ impl SearchUsage {
             return "Reused stored scores. No new model runs.".into();
         }
         let mut text = format!(
-            "{} proposer tokens · {} evaluation tokens · {} new task runs",
-            self.proposer_tokens, self.evaluation_tokens, self.attempts
+            "{} proposer tokens · {} evaluation tokens · {}",
+            self.proposer_tokens,
+            self.evaluation_tokens,
+            plural(self.attempts, "new task run")
         );
         if self.unmetered > 0 {
             text.push_str(&format!(" · incomplete usage on {}", self.unmetered));
@@ -373,11 +376,11 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
         }
     };
     eprintln!(
-        "evolve: {} · {} search / {} test task(s) · {} run(s) each · store {}",
+        "evolve · {} · {} · {} held out · {} each · store {}",
         ctx.spec.describe(),
-        search.len(),
+        plural(search.len(), "search task"),
         test.len(),
-        runs,
+        plural(runs, "run"),
         store.display()
     );
 
@@ -453,7 +456,7 @@ pub fn evolve(endpoint: &EndpointArgs, base: &AgentArgs, args: &EvolveArgs) -> R
             "phase",
             serde_json::json!({
                 "phase": "test",
-                "detail": format!("checking {} harness(es) on held-out tasks", finalists.len()),
+                "detail": format!("checking {} on held-out tasks", plural(finalists.len(), "harness")),
             }),
         );
         let mut test_scores = Vec::new();
@@ -530,7 +533,23 @@ fn comparison_report(infos: &[CandidateInfo], reference: &HarnessConfig) -> Resu
                 continue;
             };
             match Comparison::paired(a, b) {
-                Err(why) => out.push_str(&format!("- {label} · {why}\n")),
+                Err(why) => {
+                    // An invalid pair cannot establish a gain. People still
+                    // need to see what ran, what it cost and where to inspect it.
+                    out.push_str(&format!("- {label} · no paired result · {why}\n"));
+                    for score in [a, b] {
+                        let usage = score.metered_tokens().map_or_else(
+                            || "incomplete token usage".to_string(),
+                            |tokens| format!("{tokens} tokens"),
+                        );
+                        out.push_str(&format!(
+                            "  `/improve show {}` · {}/{} recorded solves · {usage}\n",
+                            score.candidate,
+                            score.solves(),
+                            score.attempts(),
+                        ));
+                    }
+                }
                 Ok(change) => {
                     let tokens = match (a.metered_tokens(), b.metered_tokens()) {
                         (Some(x), Some(y)) => format!("{x} → {y} tokens"),
@@ -816,10 +835,10 @@ impl EvalContext {
             }),
         );
         eprintln!(
-            "    {} {label} · {} · {} turn(s) · {} tokens",
+            "    {} {label} · {} · {} · {} tokens",
             if record.passed { "✓" } else { "✗" },
             record.end,
-            record.turns,
+            plural(record.turns, "turn"),
             record.tokens
         );
         record
@@ -909,10 +928,10 @@ impl EvalContext {
             }),
         );
         eprintln!(
-            "proposer: {} after {} turn(s), {} tool call(s)",
+            "proposer · {} after {} · {}",
             end_label(run.end),
-            run.turns,
-            run.session.tool_call_count()
+            plural(run.turns, "turn"),
+            plural(run.session.tool_call_count(), "tool call")
         );
         self.ensure_running()?;
         let completed = run.end == harness_core::EndReason::Completed;
@@ -1393,13 +1412,15 @@ impl CandidateInfo {
     pub fn label(&self) -> String {
         match &self.search {
             Some(score) => format!(
-                "{} {} · {:.0}% · {} tok/task",
+                "{} {} · {}/{} solves · {} tok/solve",
                 self.id,
                 self.config.name,
-                score.pass_rate() * 100.0,
-                score
-                    .tokens_per_success()
-                    .map_or_else(|| "—".to_string(), |t| format!("{:.1}k", t / 1000.0))
+                score.solves(),
+                score.attempts(),
+                score.tokens_per_success().map_or_else(
+                    || "—".to_string(),
+                    |t| harness_tui::glyphs::tokens(t as u64)
+                )
             ),
             None => format!("{} {} · not scored", self.id, self.config.name),
         }
@@ -1748,6 +1769,38 @@ mod tests {
     }
 
     #[test]
+    fn comparison_keeps_recorded_usage_visible_when_an_attempt_errors() {
+        let base = info(
+            "c000",
+            HarnessConfig::guided(),
+            &[true, false],
+            125,
+            Some(&[true]),
+        );
+        let mut other = info(
+            "c001",
+            HarnessConfig::flow(),
+            &[true, true],
+            50,
+            Some(&[true]),
+        );
+        // Two attempts and one solve cost 250 tokens per solve.
+        assert!(base.label().contains("1/2 solves · 250 tok/solve"));
+        let failed = &mut other.search.as_mut().unwrap().runs[1];
+        failed.passed = false;
+        failed.end = "error".into();
+        failed.incomplete_usage = true;
+        let report = comparison_report(&[base, other], &HarnessConfig::guided()).unwrap();
+        assert!(report.contains("Search · no paired result · c001 has an incomplete run on t1"));
+        assert!(report.contains("/improve show c000` · 1/2 recorded solves · 250 tokens"));
+        assert!(
+            report.contains("/improve show c001` · 1/2 recorded solves · incomplete token usage")
+        );
+        assert!(!report.contains("1/2 →"));
+        assert!(report.contains("Held out · 1/1 → 1/1 solves"));
+    }
+
+    #[test]
     fn adoption_requires_reliability_improvement_and_generalisation() {
         let guided = HarnessConfig::guided();
         let flow = HarnessConfig::flow();
@@ -1775,7 +1828,7 @@ mod tests {
         ];
         let adoption = choose_adoption(&infos, &guided, true).unwrap();
         assert_eq!(adoption.id, "c001");
-        assert!(adoption.summary.contains("confirmation 2 → 2/2"));
+        assert!(adoption.summary.contains("confirmation 2/2 → 2/2"));
         // Already the best: keep.
         assert!(
             choose_adoption(&infos, &flow, true)

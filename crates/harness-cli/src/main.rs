@@ -731,6 +731,18 @@ fn ingest(path: &Path, source: &str, title: Option<String>) -> Result<(), String
     Ok(())
 }
 
+/// Counts for regular English nouns used in CLI reports and the transcript.
+fn plural(count: usize, word: &str) -> String {
+    let suffix = if count == 1 {
+        ""
+    } else if word.ends_with('s') {
+        "es"
+    } else {
+        "s"
+    };
+    format!("{count} {word}{suffix}")
+}
+
 fn title_case(value: &str) -> String {
     value
         .split_whitespace()
