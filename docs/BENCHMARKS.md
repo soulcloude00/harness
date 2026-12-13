@@ -90,6 +90,41 @@ exists before describing the failed edit. These messages do not guarantee a corr
   changed-file diagnostics and stale-file protection. Older results below used a different
   evaluation protocol.
 
+## Transfer check on Qwen3-4B
+
+Would the pilot's verification step help on harder tasks? We ran a
+[fresh comparison](IMPROVEMENT.md#inspect-and-reproduce) of `guided` and the same harness
+with `finish_check` on `transfer.jsonl`. Both ran twice on every task using the pilot's
+model and per-attempt limits. Each task includes a visible example that already passes.
+The evaluator checks additional cases. No harness was installed.
+
+| Harness | Search | Held out | Total task tokens |
+|---|---:|---:|---:|
+| `guided` | 0/8 · 97,861 | 0/8 · 88,357 | 186,218 |
+| `guided` with `finish_check` | 0/8 · 248,546 | 0/8 · 185,393 | 433,939 |
+
+These are raw solve counts and recorded tokens. One `parallel-build` search attempt with
+`finish_check` ended in an error after repeated malformed tool arguments. That split is
+ineligible for a paired verdict. On the complete held-out split, the extra verification
+step used 2.10 times as many tokens and gained no solves. With both scores at zero we
+cannot tell which harness would perform better under a larger budget.
+
+Across all 32 attempts, 16 checks ended with a failed assertion and six with a syntax or
+indentation error. Five runs reached the turn limit. To check the evaluator separately,
+a local fixture used `read_file` and `write_file` to apply the reference solutions. Both
+harnesses passed all eight checks. The scripted demo left the starters unchanged and
+passed none of its 32 attempts. These controls are excluded from the model results.
+
+### Attempt data
+
+The [score table](benchmarks/qwen3-4b.csv) contains all 84 task attempts from the local
+studies. `pilot` covers the original comparison and validation, `tools` the follow-up
+and `transfer` the independent comparison. Candidate ids are local to a study. Attempt
+indices start at zero. Filter by study, candidate and phase, then sum `passed` and
+`tokens` to reproduce the tables. `end` describes how the agent stopped. The evaluator
+decides `passed` separately. The CSV omits raw conversations, file contents and proposer
+calls.
+
 ## Results: cyber-frost-35b (local, vLLM), December 2026
 
 Ten core tasks × 2 runs per harness:

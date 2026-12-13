@@ -1,0 +1,85 @@
+study,candidate,harness,phase,task,attempt,passed,turns,tokens,end
+pilot,c000,flow,search,edit-json-config,0,0,2,1643,completed
+pilot,c000,flow,search,fix-mean,0,0,5,4913,completed
+pilot,c000,flow,search,implement-fizzbuzz,0,0,5,4961,completed
+pilot,c000,flow,search,rename-function,0,0,10,15018,turn limit
+pilot,c000,flow,confirm,edit-json-config,0,0,2,1655,completed
+pilot,c000,flow,confirm,fix-mean,0,0,7,7477,completed
+pilot,c000,flow,confirm,implement-fizzbuzz,0,0,5,4932,completed
+pilot,c000,flow,confirm,rename-function,0,0,5,5895,completed
+pilot,c000,flow,test,count-todos,0,0,3,2667,completed
+pilot,c000,flow,test,fix-off-by-one,0,0,10,12778,turn limit
+pilot,c001,flow-verify,search,edit-json-config,0,0,10,12957,turn limit
+pilot,c001,flow-verify,search,fix-mean,0,0,10,11646,turn limit
+pilot,c001,flow-verify,search,implement-fizzbuzz,0,0,10,11557,turn limit
+pilot,c001,flow-verify,search,rename-function,0,0,10,14869,turn limit
+pilot,c002,flow-portable,search,edit-json-config,0,0,10,19397,turn limit
+pilot,c002,flow-portable,search,fix-mean,0,0,10,25556,turn limit
+pilot,c002,flow-portable,search,implement-fizzbuzz,0,0,2,2122,completed
+pilot,c002,flow-portable,search,rename-function,0,0,10,19207,turn limit
+pilot,c003,guided,search,edit-json-config,0,1,10,20851,turn limit
+pilot,c003,guided,search,fix-mean,0,1,5,8301,completed
+pilot,c003,guided,search,implement-fizzbuzz,0,0,2,3388,completed
+pilot,c003,guided,search,rename-function,0,1,9,15189,completed
+pilot,c004,c003-finish_check,search,edit-json-config,0,1,8,15612,completed
+pilot,c004,c003-finish_check,search,fix-mean,0,1,10,20953,turn limit
+pilot,c004,c003-finish_check,search,implement-fizzbuzz,0,1,9,21421,completed
+pilot,c004,c003-finish_check,search,rename-function,0,1,7,17733,completed
+pilot,c004,c003-finish_check,confirm,edit-json-config,0,0,10,19260,turn limit
+pilot,c004,c003-finish_check,confirm,fix-mean,0,1,10,20953,turn limit
+pilot,c004,c003-finish_check,confirm,implement-fizzbuzz,0,1,8,17325,completed
+pilot,c004,c003-finish_check,confirm,rename-function,0,0,4,7365,completed
+pilot,c004,c003-finish_check,test,count-todos,0,1,8,13646,completed
+pilot,c004,c003-finish_check,test,fix-off-by-one,0,1,5,9230,completed
+pilot,c005,c004-self_managed_context,search,edit-json-config,0,0,10,19246,turn limit
+pilot,c005,c004-self_managed_context,search,fix-mean,0,1,6,10837,completed
+pilot,c005,c004-self_managed_context,search,implement-fizzbuzz,0,0,4,7739,completed
+pilot,c005,c004-self_managed_context,search,rename-function,0,1,10,17579,turn limit
+tools,c000,file-first,search,edit-json-config,0,0,4,3476,completed
+tools,c000,file-first,search,fix-mean,0,1,9,13442,completed
+tools,c000,file-first,search,implement-fizzbuzz,0,0,3,3072,completed
+tools,c000,file-first,search,rename-function,0,1,10,17653,turn limit
+tools,c001,guided,search,edit-json-config,0,0,6,10570,completed
+tools,c001,guided,search,fix-mean,0,1,6,10872,completed
+tools,c001,guided,search,implement-fizzbuzz,0,0,2,3420,completed
+tools,c001,guided,search,rename-function,0,1,5,11296,completed
+tools,c001,guided,test,count-todos,0,1,4,5967,completed
+tools,c001,guided,test,fix-off-by-one,0,1,8,16125,completed
+tools,c002,c001-prompt_appendix,search,edit-json-config,0,0,10,19812,turn limit
+tools,c002,c001-prompt_appendix,search,fix-mean,0,1,6,10814,completed
+tools,c002,c001-prompt_appendix,search,implement-fizzbuzz,0,0,2,3420,completed
+tools,c002,c001-prompt_appendix,search,rename-function,0,0,1,1595,completed
+tools,c002,c001-prompt_appendix,test,count-todos,0,1,4,6008,completed
+tools,c002,c001-prompt_appendix,test,fix-off-by-one,0,1,4,7229,completed
+transfer,c000,guided,search,calendar-gaps,0,0,4,7627,completed
+transfer,c000,guided,search,calendar-gaps,1,0,4,7778,completed
+transfer,c000,guided,search,chunked-frames,0,0,3,6216,completed
+transfer,c000,guided,search,chunked-frames,1,0,4,8399,completed
+transfer,c000,guided,search,parallel-build,0,0,10,42612,turn limit
+transfer,c000,guided,search,parallel-build,1,0,4,9270,completed
+transfer,c000,guided,search,penny-allocation,0,0,4,8320,completed
+transfer,c000,guided,search,penny-allocation,1,0,4,7639,completed
+transfer,c000,guided,test,detached-settings,0,0,4,7833,completed
+transfer,c000,guided,test,detached-settings,1,0,7,19853,completed
+transfer,c000,guided,test,event-replay,0,0,8,15956,completed
+transfer,c000,guided,test,event-replay,1,0,7,13524,completed
+transfer,c000,guided,test,leased-work,0,0,4,7435,completed
+transfer,c000,guided,test,leased-work,1,0,4,7438,completed
+transfer,c000,guided,test,rolling-meter,0,0,4,8293,completed
+transfer,c000,guided,test,rolling-meter,1,0,4,8025,completed
+transfer,c001,guided-verify,search,calendar-gaps,0,0,10,26032,turn limit
+transfer,c001,guided-verify,search,calendar-gaps,1,0,6,13875,completed
+transfer,c001,guided-verify,search,chunked-frames,0,0,10,29316,completed
+transfer,c001,guided-verify,search,chunked-frames,1,0,8,24513,completed
+transfer,c001,guided-verify,search,parallel-build,0,0,9,40970,error
+transfer,c001,guided-verify,search,parallel-build,1,0,10,59807,completed
+transfer,c001,guided-verify,search,penny-allocation,0,0,10,27049,completed
+transfer,c001,guided-verify,search,penny-allocation,1,0,10,26984,completed
+transfer,c001,guided-verify,test,detached-settings,0,0,10,25230,completed
+transfer,c001,guided-verify,test,detached-settings,1,0,6,12586,completed
+transfer,c001,guided-verify,test,event-replay,0,0,7,14103,completed
+transfer,c001,guided-verify,test,event-replay,1,0,10,21534,turn limit
+transfer,c001,guided-verify,test,leased-work,0,0,10,24968,turn limit
+transfer,c001,guided-verify,test,leased-work,1,0,9,27795,completed
+transfer,c001,guided-verify,test,rolling-meter,0,0,10,35568,turn limit
+transfer,c001,guided-verify,test,rolling-meter,1,0,8,23609,completed
