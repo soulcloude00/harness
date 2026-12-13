@@ -194,6 +194,13 @@ fn probe(
                 "The agent finished after a draft without executing a tool. Try direct action.",
             );
         }
+        if signal.unchanged_streak >= 3 && !matches!(config.max_repeated_calls, 1 | 2) {
+            change(
+                "max_repeated_calls",
+                json!(2),
+                "Three or more consecutive calls returned the same result. Allow one recheck before interrupting a loop.",
+            );
+        }
         if signal.overflow_retries > 0 || signal.duplicate_reads > 0 {
             change(
                 "prompt_appendix",
@@ -247,13 +254,6 @@ fn probe(
                     "The model finished without a passing check. Ask for evidence before completion.",
                 );
             }
-            if signal.repeats > 0 {
-                change(
-                    "max_repeated_calls",
-                    json!(1),
-                    "Stop identical calls earlier so the model can try another approach.",
-                );
-            }
             change(
                 "prompt_appendix",
                 guidance(
@@ -263,13 +263,6 @@ fn probe(
             );
         }
         Tactic::Economize => {
-            if signal.repeats > 0 {
-                change(
-                    "max_repeated_calls",
-                    json!(1),
-                    "Avoid paying for repeated identical calls.",
-                );
-            }
             change(
                 "meter",
                 json!(true),
@@ -371,7 +364,7 @@ fn probe(
 #[derive(Default)]
 struct TraceSignal {
     completed: bool,
-    repeats: usize,
+    unchanged_streak: usize,
     failed_tool: Option<String>,
     no_edit: bool,
     unchecked_edit: bool,
@@ -423,6 +416,9 @@ pub(super) fn activity(session: &SessionLog) -> String {
 fn inspect_tools(session: &SessionLog) -> TraceSignal {
     let mut failed = 0;
     let mut calls = BTreeSet::new();
+    let mut pending = None;
+    let mut previous = None;
+    let mut streak = 0;
     let mut example = String::new();
     let mut signal = TraceSignal::default();
     let mut planned = false;
@@ -444,15 +440,40 @@ fn inspect_tools(session: &SessionLog) -> TraceSignal {
             }
             EventKind::Verification { .. } => signal.unchecked_edit = false,
             EventKind::ToolCall {
-                tool, arguments, ..
+                call_id,
+                tool,
+                arguments,
             } => {
-                if !calls.insert((tool, arguments.to_string())) {
-                    signal.repeats += 1;
+                calls.insert((tool, arguments.to_string()));
+                if pending.replace((call_id, tool, arguments)).is_some() {
+                    previous = None;
                 }
             }
             EventKind::ToolResult {
-                tool, ok, output, ..
+                call_id,
+                tool,
+                ok,
+                output,
+                truncated,
             } => {
+                // Rechecking after an edit and polling a changing result are productive.
+                // Count only consecutive pairs with complete, identical observations.
+                if let Some((id, name, args)) = pending.take()
+                    && id == call_id
+                    && name == tool
+                    && !truncated
+                {
+                    let outcome = (tool, args, ok, output);
+                    streak = if previous == Some(outcome) {
+                        streak + 1
+                    } else {
+                        1
+                    };
+                    signal.unchanged_streak = signal.unchanged_streak.max(streak);
+                    previous = Some(outcome);
+                } else {
+                    previous = None;
+                }
                 // A tool name only tells us that a command ran. Never infer
                 // that it tested the right behavior or that the checks passed.
                 if *ok {
@@ -483,11 +504,17 @@ fn inspect_tools(session: &SessionLog) -> TraceSignal {
             _ => {}
         }
     }
+    let total = session.tool_call_count();
     signal.summary = format!(
-        "{} tool calls · {failed} failed · {} repeated{example}",
-        session.tool_call_count(),
-        signal.repeats
+        "{total} tool calls · {failed} failed · {} repeated{example}",
+        total - calls.len()
     );
+    if signal.unchanged_streak >= 3 {
+        signal.summary.push_str(&format!(
+            " · {} identical calls in a row with unchanged results",
+            signal.unchanged_streak
+        ));
+    }
     signal.plan_without_action = planned && signal.completed && calls.is_empty();
     if signal.plan_without_action {
         signal.summary.push_str(" · draft without tool use");
@@ -926,6 +953,74 @@ mod tests {
                 .unwrap()
                 .contains("relevant line ranges")
         );
+    }
+
+    fn command(log: &mut SessionLog, command: &str, output: &str, truncated: bool) {
+        let call_id = log.tool_call_count().to_string();
+        log.record(EventKind::ToolCall {
+            call_id: call_id.clone(),
+            tool: "bash".into(),
+            arguments: json!({"command":command}),
+        });
+        log.record(EventKind::ToolResult {
+            call_id,
+            tool: "bash".into(),
+            ok: true,
+            output: output.into(),
+            truncated,
+        });
+    }
+
+    #[test]
+    fn rechecks_and_changing_or_partial_results_do_not_trigger_a_loop_probe() {
+        let mut log = SessionLog::new();
+        for output in ["running", "running", "done"] {
+            command(&mut log, "status", output, false);
+        }
+        for _ in 0..3 {
+            command(&mut log, "test", "passed", false);
+            command(&mut log, "edit", "saved", false);
+            command(&mut log, "test", "passed", false);
+        }
+        for _ in 0..4 {
+            command(&mut log, "logs", "same prefix", true);
+        }
+        let signal = inspect_tools(&log);
+        assert_eq!(signal.unchanged_streak, 2);
+        assert!(signal.summary.contains("12 repeated"));
+        assert!(!signal.summary.contains("unchanged results"));
+    }
+
+    #[test]
+    fn an_unchanged_command_loop_gets_a_single_focused_probe_before_generic_advice() {
+        let (_root, parent) = setup();
+        let mut log = SessionLog::new();
+        for _ in 0..10 {
+            command(&mut log, "python3 solution.py", "[exit 0]", false);
+        }
+        let mut signal = inspect_tools(&log);
+        signal.no_edit = true;
+        assert!(signal.summary.contains("10 identical calls in a row"));
+        for tactic in [Tactic::Repair, Tactic::Economize] {
+            let plan = Plan {
+                policy: Policy {
+                    tactic,
+                    field: None,
+                },
+                parent: parent.id.clone(),
+                donor: None,
+                learned_from: None,
+                task: "case".into(),
+                run: 0,
+                evidence: signal.summary.clone(),
+            };
+            let edit = probe(&plan, &parent, &[], &signal).unwrap();
+            assert_eq!(edit["changes"], json!({"max_repeated_calls":2}));
+            signal.unchanged_streak = 2;
+            let edit = probe(&plan, &parent, &[], &signal).unwrap();
+            assert!(edit["changes"].get("max_repeated_calls").is_none());
+            signal.unchanged_streak = 10;
+        }
     }
 
     #[test]

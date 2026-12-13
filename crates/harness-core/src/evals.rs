@@ -15,16 +15,20 @@ use crate::cost::cost_per_success;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Attempt {
     pub solved: bool,
-    pub cost: f64,
+    /// None for an unpriced model or an incomplete count. Zero can be a real price.
+    pub cost: Option<f64>,
     pub tokens: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete_usage: bool,
 }
 
 impl Attempt {
     pub fn new(solved: bool, cost: f64, tokens: u64) -> Self {
         Self {
             solved,
-            cost,
+            cost: Some(cost),
             tokens,
+            incomplete_usage: false,
         }
     }
 }
@@ -59,7 +63,22 @@ impl TaskReport {
             .count()
     }
 
+    /// Subtotal of reported costs. Use known_cost for comparisons.
     pub fn total_cost(&self) -> f64 {
+        self.attempts
+            .iter()
+            .filter_map(|attempt| attempt.cost)
+            .sum()
+    }
+
+    pub fn incomplete_usage(&self) -> bool {
+        self.attempts.iter().any(|attempt| attempt.incomplete_usage)
+    }
+
+    pub fn known_cost(&self) -> Option<f64> {
+        if self.incomplete_usage() {
+            return None;
+        }
         self.attempts.iter().map(|attempt| attempt.cost).sum()
     }
 
@@ -76,7 +95,7 @@ impl TaskReport {
     }
 
     pub fn cost_per_success(&self) -> Option<f64> {
-        cost_per_success(self.total_cost(), self.successes())
+        cost_per_success(self.known_cost()?, self.successes())
     }
 }
 
@@ -103,8 +122,17 @@ impl EvalReport {
         self.tasks.iter().map(TaskReport::successes).sum()
     }
 
+    /// Subtotal of reported costs. Use known_cost for comparisons.
     pub fn total_cost(&self) -> f64 {
         self.tasks.iter().map(TaskReport::total_cost).sum()
+    }
+
+    pub fn known_cost(&self) -> Option<f64> {
+        self.tasks.iter().map(TaskReport::known_cost).sum()
+    }
+
+    pub fn incomplete_usage(&self) -> bool {
+        self.tasks.iter().any(TaskReport::incomplete_usage)
     }
 
     pub fn total_tokens(&self) -> u64 {
@@ -122,18 +150,19 @@ impl EvalReport {
     }
 
     pub fn cost_per_success(&self) -> Option<f64> {
-        cost_per_success(self.total_cost(), self.successes())
+        cost_per_success(self.known_cost()?, self.successes())
     }
 
     pub fn summary(&self, k: usize) -> String {
         format!(
-            "{} tasks, {} runs, {} successes | pass@{k} {:.1}% | pass^{k} {:.1}% | ${:.4} total | {} per success",
+            "{} tasks, {} runs, {} successes | pass@{k} {:.1}% | pass^{k} {:.1}% | {} total | {} per success",
             self.tasks.len(),
             self.runs(),
             self.successes(),
             self.mean_pass_at_k(k) * 100.0,
             self.mean_pass_pow_k(k) * 100.0,
-            self.total_cost(),
+            self.known_cost()
+                .map_or_else(|| "n/a".into(), |cost| format!("${cost:.4}")),
             self.cost_per_success()
                 .map_or_else(|| "n/a".to_string(), |cost| format!("${cost:.4}")),
         )
@@ -259,6 +288,29 @@ mod tests {
         assert!((report.mean_pass_at_k(1) - 0.5).abs() < 1e-9);
         assert!((report.cost_per_success().unwrap() - 0.6 / 4.0).abs() < 1e-9);
         assert!(report.summary(2).contains("pass^2"));
+    }
+
+    #[test]
+    fn a_real_zero_price_and_unknown_usage_are_distinct() {
+        let mut task = TaskReport::new("case");
+        task.record(Attempt::new(true, 0.0, 5));
+        assert_eq!(task.cost_per_success(), Some(0.0));
+        task.record(Attempt {
+            solved: false,
+            cost: None,
+            tokens: 50,
+            incomplete_usage: true,
+        });
+        assert_eq!(task.cost_per_success(), None);
+        let mut report = EvalReport::new();
+        report.push(task);
+        assert_eq!(report.total_tokens(), 55);
+        assert!(report.incomplete_usage());
+        assert_eq!(report.known_cost(), None);
+        assert_eq!(report.cost_per_success(), None);
+        assert!(report.summary(1).contains("n/a total"));
+        let json = serde_json::to_string(&report).unwrap();
+        assert_eq!(serde_json::from_str::<EvalReport>(&json).unwrap(), report);
     }
 
     #[test]

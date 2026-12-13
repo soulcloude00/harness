@@ -18,6 +18,43 @@ pub struct Usage {
     pub output_tokens: u64,
 }
 
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, other: Self) {
+        self.input_tokens += other.input_tokens;
+        self.cache_read_tokens += other.cache_read_tokens;
+        self.cache_write_tokens += other.cache_write_tokens;
+        self.output_tokens += other.output_tokens;
+    }
+}
+
+/// An aggregate of provider counts, including the possibility of missing replies.
+/// Complete reports keep the original flat usage ledger format.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageReport {
+    #[serde(flatten)]
+    pub usage: Usage,
+    #[serde(
+        default,
+        rename = "incomplete_usage",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub incomplete: bool,
+}
+
+impl UsageReport {
+    pub fn merge(&mut self, other: Self) {
+        self.usage += other.usage;
+        self.incomplete |= other.incomplete;
+    }
+
+    pub fn cost(&self, profile: &ModelProfile) -> Option<CostBreakdown> {
+        if self.incomplete {
+            return None;
+        }
+        profile.cost(&self.usage)
+    }
+}
+
 impl Usage {
     pub fn total_input(&self) -> u64 {
         self.input_tokens + self.cache_read_tokens + self.cache_write_tokens

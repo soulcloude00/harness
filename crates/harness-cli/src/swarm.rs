@@ -616,6 +616,10 @@ fn apply(
 }
 
 fn apply_event(row: &mut AgentRow, event: &Event, profile: &ModelProfile) {
+    if event.kind.incomplete_usage() {
+        row.incomplete_usage = true;
+        row.cost = None;
+    }
     match &event.kind {
         EventKind::UserMessage { .. } | EventKind::SessionResumed { .. } => {
             row.status = AgentStatus::Working;
@@ -630,13 +634,13 @@ fn apply_event(row: &mut AgentRow, event: &Event, profile: &ModelProfile) {
             if !text.trim().is_empty() {
                 row.push_log(LogKind::Assistant, text.trim());
             }
-            row.input_tokens += usage.input_tokens;
+            row.input_tokens += usage.input_tokens + usage.cache_write_tokens;
             row.output_tokens += usage.output_tokens;
             row.cache_read_tokens += usage.cache_read_tokens;
-            row.push_tokens(
-                (usage.input_tokens + usage.output_tokens + usage.cache_read_tokens) as f64,
-            );
-            if let Some(cost) = profile.cost(usage) {
+            row.push_tokens(usage.total() as f64);
+            if !row.incomplete_usage
+                && let Some(cost) = profile.cost(usage)
+            {
                 *row.cost.get_or_insert(0.0) += cost.total;
             }
         }
@@ -715,8 +719,7 @@ fn summary_report(
         .iter()
         .filter(|outcome| outcome.end == Some(EndReason::Completed))
         .count();
-    let mut total_cost = 0.0;
-    let mut priced = false;
+    let mut total = harness_core::UsageReport::default();
     let mut report = format!(
         "# Swarm summary\n\n{} · {} agent(s) · {completed}/{} completed\n\n\
          | agent | end | turns | tokens | cost | task |\n|---|---|---:|---:|---:|---|\n",
@@ -728,30 +731,34 @@ fn summary_report(
         let session = outcome
             .session_file
             .as_deref()
-            .and_then(|path| SessionLog::load(path).ok())
-            .unwrap_or_default();
-        let usage = session.usage_totals();
+            .and_then(|path| SessionLog::load(path).ok());
+        let missing = session.is_none();
+        let session = session.unwrap_or_default();
+        let mut usage = session.usage_report();
+        usage.incomplete |= missing;
+        total.merge(usage);
         let turns = session
             .events
             .iter()
             .filter(|event| matches!(event.kind, EventKind::TurnStarted { .. }))
             .count();
-        let cost = profile.cost(&usage).map(|cost| cost.total);
-        if let Some(cost) = cost {
-            total_cost += cost;
-            priced = true;
-        }
+        let cost = usage.cost(profile).map(|cost| cost.total);
+        let suffix = if usage.incomplete { "+" } else { "" };
         report.push_str(&format!(
-            "| agent-{} | {} | {turns} | {} | {} | {} |\n",
+            "| agent-{} | {} | {turns} | {}{suffix} | {} | {} |\n",
             index + 1,
             outcome.end.map_or("not finished", end_label),
-            usage.total(),
+            usage.usage.total(),
             cost.map_or_else(|| "—".to_string(), |cost| format!("${cost:.4}")),
             clip(&task.replace('|', "/"), 60)
         ));
     }
-    if priced {
-        report.push_str(&format!("\nTotal cost: ${total_cost:.4}\n"));
+    if total.incomplete {
+        report.push_str(
+            "\nUsage is partial. Counts marked + are lower bounds. Total cost is unknown.\n",
+        );
+    } else if let Some(cost) = total.cost(profile) {
+        report.push_str(&format!("\nTotal cost: ${:.4}\n", cost.total));
     }
     for (index, outcome) in outcomes.iter().enumerate() {
         if outcome.final_text.trim().is_empty() {
@@ -824,6 +831,15 @@ mod tests {
         assert!((row.cost.unwrap() - 4.0).abs() < 1e-9);
         apply_event(
             &mut row,
+            &event(EventKind::UsageGap {
+                request_id: "lost".into(),
+            }),
+            &profile,
+        );
+        assert!(row.incomplete_usage);
+        assert_eq!(row.cost, None);
+        apply_event(
+            &mut row,
             &event(EventKind::ToolCall {
                 call_id: "c".into(),
                 tool: "shell".into(),
@@ -833,6 +849,56 @@ mod tests {
         );
         assert_eq!(row.last_tool.as_deref(), Some("shell"));
         assert!(row.log.iter().any(|line| line.text == "shell ls"));
+    }
+
+    #[test]
+    fn a_partial_agent_preserves_reported_tokens_without_pricing_the_whole_swarm() {
+        let profile = builtin_profile("claude-opus-5-5").unwrap();
+        let spec = EndpointSpec::resolve("demo", None, None, None, true).unwrap();
+        let dir = std::env::temp_dir().join(new_id("swarm-cost"));
+        std::fs::create_dir(&dir).unwrap();
+        let mut log = SessionLog::new();
+        log.record(EventKind::ModelReply {
+            request_id: "r".into(),
+            text: "ok".into(),
+            usage: Usage {
+                input_tokens: 1_000_000,
+                ..Usage::default()
+            },
+            trace: None,
+            tool_calls: vec![],
+            reasoning: String::new(),
+        });
+        let outcomes = ["first", "second"].map(|name| {
+            let path = dir.join(name);
+            log.save(&path).unwrap();
+            Outcome {
+                session_file: Some(path),
+                end: Some(EndReason::Completed),
+                ..Default::default()
+            }
+        });
+        let summary = || {
+            summary_report(
+                &spec,
+                &profile,
+                &["a".into(), "b".into()],
+                &outcomes,
+                Isolation::Shared,
+                &dir,
+            )
+        };
+        assert!(summary().contains("Total cost: $8.0000"));
+        log.record(EventKind::UsageGap {
+            request_id: "r".into(),
+        });
+        log.save(&dir.join("second")).unwrap();
+        let text = summary();
+        assert!(text.contains("1000000+ | —"));
+        assert!(text.contains("$4.0000"));
+        assert!(text.contains("Total cost is unknown"));
+        assert!(!text.contains("Total cost: $"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

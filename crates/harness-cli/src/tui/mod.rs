@@ -372,6 +372,22 @@ mod tests {
     }
 
     #[test]
+    fn missing_usage_is_visible_until_a_new_session_starts() {
+        let (mut app, tx) = app();
+        let clean = app.cost_text();
+        tx.send(event(EventKind::UsageGap {
+            request_id: "req-1".into(),
+        }))
+        .unwrap();
+        app.drain();
+        assert!(app.cost_text().contains("partial usage"));
+        app.command("cost");
+        assert!(at_size(&mut app, 100, 24).contains("partial usage"));
+        app.command("new");
+        assert_eq!(app.cost_text(), clean);
+    }
+
+    #[test]
     fn tour_is_optional_and_only_inserts_drafts() {
         let (mut app, _tx) = app();
         app.on_key(KeyCode::F(1).into());

@@ -20,6 +20,7 @@ struct Fixture {
     proposer_reads: usize,
     proposer_saw_test: bool,
     proposer_had_shell: bool,
+    dropped_reply: bool,
 }
 
 impl Fixture {
@@ -83,14 +84,21 @@ impl Fixture {
             return;
         };
         let reply = self.reply(&request);
-        // On resume, omit usage only on the final reply of each task. The
-        // first reply is still metered, so a nonzero total alone is misleading.
+        // On resume, omit usage on the final reply of three tasks. For the
+        // challenger confirmation, lose the connection once and meter the
+        // successful retry. All four totals must be marked incomplete.
         let partial = self.proposer_reads > 1
             && reply.get("tool_calls").is_none()
             && !request["messages"]
                 .to_string()
                 .contains("You improve an LLM agent harness");
-        let usage = if partial {
+        let text = request["messages"].to_string();
+        let disconnect = partial && text.contains(HINT) && !text.contains(SECRET);
+        if disconnect && !self.dropped_reply {
+            self.dropped_reply = true;
+            return;
+        }
+        let usage = if partial && !disconnect {
             Value::Null
         } else {
             json!({"prompt_tokens":90,"completion_tokens":10,"total_tokens":100})
@@ -248,7 +256,9 @@ fn real_cli_proposes_scores_confirms_and_never_promotes_from_stale_evidence() {
         "cached searches must not be billed twice"
     );
     assert_eq!(usage(&second)["unmetered"], 4);
-    assert!(score("confirm")["runs"][0]["tokens"].as_u64().unwrap() > 0);
+    assert!(fixture.dropped_reply);
+    assert_eq!(score("confirm")["runs"][0]["end"], "completed");
+    assert_eq!(score("confirm")["runs"][0]["tokens"], 200);
     assert_eq!(score("confirm")["runs"][0]["incomplete_usage"], true);
     assert!(old.is_file());
     assert_ne!(score("confirm"), confirmation);

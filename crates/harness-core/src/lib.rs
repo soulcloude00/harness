@@ -45,8 +45,9 @@ pub mod workspace;
 pub use agent::{materialize_command, render_agent_prompt};
 pub use agent_loop::{
     Agent, AgentRun, CancelToken, LoopConfig, LoopHooks, MAX_VERIFY_ROUNDS, ModelClient,
-    ModelReply, ModelRequest, Review, Steering, StreamEvent, append_usage_ledger, backoff_delay,
-    is_retryable_error, parse_context_edit, read_usage_ledger, validate_context,
+    ModelReply, ModelRequest, Review, Steering, StreamEvent, append_usage_ledger,
+    append_usage_report, backoff_delay, is_retryable_error, parse_context_edit, read_usage_ledger,
+    read_usage_report, validate_context,
 };
 pub use anthropic::{AnthropicClient, AnthropicConfig, AnthropicStreamState};
 pub use bench::{BenchmarkReport, BenchmarkScaffold, BenchmarkTask, run_benchmark};
@@ -55,7 +56,7 @@ pub use context::{
     CompactionAction, CompactionPlan, ContextBudget, ContextPlan, ContextSection, SectionKind,
     estimate_tokens, plan_compaction, truncate_middle,
 };
-pub use cost::{CostBreakdown, Usage, cost_per_success};
+pub use cost::{CostBreakdown, Usage, UsageReport, cost_per_success};
 pub use evals::{Attempt, EvalReport, TaskReport, combinations, pass_at_k, pass_pow_k};
 pub use evolve::{
     CandidateScore, RunRecord, SuiteTask, frontier_markdown, load_suite, pareto_front,

@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cost::Usage;
+use crate::cost::{Usage, UsageReport};
 use crate::generation::GenerationTrace;
 use crate::model::unix_now;
 use crate::tools::ApprovalDecision;
@@ -56,6 +56,11 @@ pub enum EventKind {
         context_tokens: usize,
         cacheable_prefix_tokens: usize,
         limit: usize,
+    },
+    /// A provider request may have generated tokens before the transport
+    /// failed. A successful retry cannot account for the first attempt.
+    UsageGap {
+        request_id: String,
     },
     ModelReply {
         request_id: String,
@@ -135,6 +140,13 @@ pub struct Event {
     pub kind: EventKind,
 }
 
+impl EventKind {
+    pub fn incomplete_usage(&self) -> bool {
+        matches!(self, Self::UsageGap { .. })
+            || matches!(self, Self::ModelReply { usage, .. } if usage.total() == 0)
+    }
+}
+
 /// Append-only event log for one agent session.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SessionLog {
@@ -164,18 +176,27 @@ impl SessionLog {
         self.events.is_empty()
     }
 
-    /// Sum of usage across all model replies.
+    /// A gap remains a gap even after another request succeeds.
+    pub fn incomplete_usage(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| event.kind.incomplete_usage())
+    }
+
+    /// Sum of reported usage. With incomplete usage this is a lower bound.
     pub fn usage_totals(&self) -> Usage {
-        let mut totals = Usage::default();
+        self.usage_report().usage
+    }
+
+    pub fn usage_report(&self) -> UsageReport {
+        let mut report = UsageReport::default();
         for event in &self.events {
+            report.incomplete |= event.kind.incomplete_usage();
             if let EventKind::ModelReply { usage, .. } = &event.kind {
-                totals.input_tokens += usage.input_tokens;
-                totals.cache_read_tokens += usage.cache_read_tokens;
-                totals.cache_write_tokens += usage.cache_write_tokens;
-                totals.output_tokens += usage.output_tokens;
+                report.usage += *usage;
             }
         }
-        totals
+        report
     }
 
     pub fn tool_call_count(&self) -> usize {
@@ -288,6 +309,26 @@ mod tests {
         assert_eq!(usage.output_tokens, 20);
         assert_eq!(log.tool_call_count(), 1);
         assert_eq!(log.last_model_text(), Some("looking"));
+    }
+
+    #[test]
+    fn usage_uncertainty_survives_a_metered_reply_and_replay() {
+        let mut log = sample_log();
+        let reported = log.usage_totals();
+        assert!(!log.incomplete_usage());
+        log.record(EventKind::UsageGap {
+            request_id: "lost".into(),
+        });
+        let next = sample_log()
+            .events
+            .into_iter()
+            .find(|e| matches!(e.kind, EventKind::ModelReply { .. }))
+            .unwrap();
+        log.record(next.kind);
+        let restored = SessionLog::from_jsonl(&log.to_jsonl().unwrap()).unwrap();
+        assert!(restored.incomplete_usage());
+        assert!(restored.usage_report().incomplete);
+        assert_eq!(restored.usage_totals().total(), 2 * reported.total());
     }
 
     #[test]

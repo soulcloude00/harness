@@ -132,7 +132,7 @@ fn run_checker(
     .with_observer(&mut observe)
     .with_usage_ledger(prepared.ledger.clone())
     .run(&prompt, &system);
-    crate::agent_cli::report_usage_to_parent(&run.usage, &prepared.ledger);
+    crate::agent_cli::report_usage_to_parent(&run.session, &prepared.ledger);
     let verdict = verdict(&run.final_text).ok_or_else(|| match run.end {
         EndReason::Completed => "no CHECK line in its report".to_string(),
         end => format!("it ended without a verdict ({end:?})"),

@@ -25,7 +25,7 @@ use crate::context::{
     CompactionAction, CompactionPlan, ContextBudget, ContextPlan, ContextSection, SectionKind,
     estimate_tokens, plan_compaction, truncate_middle,
 };
-use crate::cost::{CostBreakdown, Usage};
+use crate::cost::{CostBreakdown, Usage, UsageReport};
 use crate::edit_guidance::EditGuidance;
 use crate::generation::{GenerationRequest, GenerationTrace};
 use crate::model::new_id;
@@ -262,7 +262,7 @@ pub struct AgentRun {
     pub turns: usize,
     pub end: EndReason,
     pub usage: Usage,
-    /// Priced cost of `usage`, when the profile has pricing.
+    /// Cost is available only with complete usage and a priced profile.
     pub cost: Option<CostBreakdown>,
 }
 
@@ -360,7 +360,7 @@ pub struct Agent<'a> {
     /// Recent executed calls as (call signature, result digest), for alternation detection.
     recent: std::collections::VecDeque<(String, u64)>,
     started: Option<Instant>,
-    live_usage: Usage,
+    live_usage: UsageReport,
     last_context: usize,
     /// Server-counted input tokens per estimated token, learned from replies (>= 1). The
     /// estimator runs ~20% low on some text (logs, code), which near a 4M window is the
@@ -404,7 +404,7 @@ impl<'a> Agent<'a> {
             archive: None,
             spill_dir: None,
             started: None,
-            live_usage: Usage::default(),
+            live_usage: UsageReport::default(),
             last_context: 0,
             calibration: 1.0,
             observed_window: None,
@@ -541,24 +541,23 @@ impl<'a> Agent<'a> {
         final_text: String,
         turns: usize,
         end: EndReason,
-        usage: Usage,
     ) -> AgentRun {
         self.executor.end_task();
         session.record(EventKind::SessionFinished { reason: end, turns });
         self.flush(&session);
-        let cost = self.profile.cost(&usage);
         AgentRun {
             session,
             final_text,
             turns,
             end,
-            usage,
-            cost,
+            usage: self.live_usage.usage,
+            cost: self.live_usage.cost(&self.profile),
         }
     }
 
     fn run_session(&mut self, mut session: SessionLog, task: &str, system: &str) -> AgentRun {
         self.emitted = session.events.len();
+        self.live_usage = session.usage_report();
         self.last_call = None;
         self.repeats = 0;
         self.recent.clear();
@@ -595,7 +594,6 @@ impl<'a> Agent<'a> {
                 format!("Refused by a hook: {reason}"),
                 start_turn.saturating_sub(1),
                 EndReason::Error,
-                Usage::default(),
             );
         }
         session.record(EventKind::UserMessage {
@@ -614,8 +612,8 @@ impl<'a> Agent<'a> {
         }
         self.flush(&session);
 
-        let mut usage = session.usage_totals();
-        let previous_cost = self.profile.cost(&usage);
+        // Keep charging known usage against the cap even after a partial response.
+        let previous_cost = self.profile.cost(&self.live_usage.usage);
         let max_cost = self.config.max_cost.filter(|_| previous_cost.is_some());
         let mut spent = previous_cost.map_or(0.0, |cost| cost.total);
         // The transcript retains old answers. A stopped follow-up must never
@@ -626,7 +624,7 @@ impl<'a> Agent<'a> {
 
         let last_turn = turns.saturating_add(self.config.max_turns);
         if start_turn > last_turn {
-            return self.finish(session, final_text, turns, end, usage);
+            return self.finish(session, final_text, turns, end);
         }
 
         let mut verify_rounds = 0usize;
@@ -851,8 +849,8 @@ impl<'a> Agent<'a> {
                     reply.text = rest;
                 }
             }
-            add_usage(&mut usage, &reply.usage);
-            self.live_usage = usage;
+            self.live_usage.usage += reply.usage;
+            self.live_usage.incomplete |= reply.usage.total() == 0;
             let counted = reply.usage.total_input();
             // A count above the window is not a measurement of this request (fakes, proxies
             // that report whole-conversation totals); don't learn from it.
@@ -1216,20 +1214,25 @@ impl<'a> Agent<'a> {
             }
         }
 
-        self.finish(session, final_text, turns, end, usage)
+        self.finish(session, final_text, turns, end)
     }
 
     /// `[harness] turn 3 | context 12400 tokens | total in 80000 (cached 60000) out 2100 | $0.04
     /// | 2 min elapsed`: facts only, never advice.
     pub fn meter_line(&self, turn: usize) -> String {
-        let mut usage = self.live_usage;
+        let mut report = self.live_usage;
         if let Some(ledger) = &self.usage_ledger {
-            add_usage(&mut usage, &read_usage_ledger(ledger));
+            report.merge(read_usage_report(ledger));
         }
-        let spend = self.profile.cost(&usage).map_or_else(
-            || "unpriced".to_string(),
-            |cost| format!("${:.2}", cost.total),
-        );
+        let usage = report.usage;
+        let spend = if report.incomplete {
+            "partial usage".to_string()
+        } else {
+            report.cost(&self.profile).map_or_else(
+                || "unpriced".to_string(),
+                |cost| format!("${:.2}", cost.total),
+            )
+        };
         let minutes = self
             .started
             .map_or(0, |started| started.elapsed().as_secs() / 60);
@@ -1424,10 +1427,13 @@ impl<'a> Agent<'a> {
                     // HTTP error bodies can echo the request, including a
                     // screenshot or a partial base64 string. Keep raw errors
                     // local to retry classification when a frame was sent.
+                    let overflow = crate::context_recovery::overflow(&error);
+                    let rate_limited = is_rate_limited(&error);
+                    let retryable = is_retryable_error(&error);
                     let message = if request.transcript.image.is_some() {
-                        if crate::context_recovery::overflow(&error).is_some() {
+                        if overflow.is_some() {
                             "The request with a screenshot exceeded the model context window."
-                        } else if is_rate_limited(&error) {
+                        } else if rate_limited {
                             "The provider rate-limited the screenshot request."
                         } else {
                             "The screenshot request failed. Check the connection and use a model with image input and tool calling."
@@ -1436,8 +1442,16 @@ impl<'a> Agent<'a> {
                         error.clone()
                     };
                     session.record(EventKind::Error { message });
+                    // A transient failure may lose a generated response. Persist
+                    // that uncertainty before waiting, even on the last attempt.
+                    if retryable && !rate_limited && overflow.is_none() {
+                        self.live_usage.incomplete = true;
+                        session.record(EventKind::UsageGap {
+                            request_id: request_id.clone(),
+                        });
+                    }
                     self.flush(session);
-                    if let Some(overflow) = crate::context_recovery::overflow(&error) {
+                    if let Some(overflow) = overflow {
                         if attempt >= self.config.max_retries
                             || self.cancelled()
                             || !self.recover_context(overflow, request, tools, session)
@@ -1451,7 +1465,7 @@ impl<'a> Agent<'a> {
                     // Rate limits (429, "concurrent requests", overloaded) clear when other
                     // requests finish: wait them out on a longer budget instead of ending the
                     // run, which in a parallel benchmark would turn a busy minute into a failure.
-                    if is_rate_limited(&error) && is_retryable_error(&error) {
+                    if rate_limited && retryable {
                         if throttled >= RATE_LIMIT_RETRIES {
                             return Err(error);
                         }
@@ -1461,7 +1475,7 @@ impl<'a> Agent<'a> {
                         }
                         continue;
                     }
-                    if attempt >= self.config.max_retries || !is_retryable_error(&error) {
+                    if !retryable || attempt >= self.config.max_retries {
                         return Err(error);
                     }
                     attempt += 1;
@@ -1936,22 +1950,44 @@ pub fn validate_context(items: &[TranscriptItem]) -> Result<(), String> {
 
 /// Sum a JSONL usage ledger (`{"input_tokens":..,"output_tokens":..,...}` per line).
 pub fn read_usage_ledger(path: &std::path::Path) -> Usage {
-    let mut total = Usage::default();
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return total;
+    read_usage_report(path).usage
+}
+
+/// Missing ledgers are normal until a child finishes. Unreadable or malformed
+/// ledgers must not make a partial total look complete.
+pub fn read_usage_report(path: &std::path::Path) -> UsageReport {
+    let mut total = UsageReport::default();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            total.incomplete = error.kind() != std::io::ErrorKind::NotFound;
+            return total;
+        }
     };
-    for line in text.lines() {
-        if let Ok(usage) = serde_json::from_str::<Usage>(line) {
-            add_usage(&mut total, &usage);
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        match serde_json::from_str::<UsageReport>(line) {
+            Ok(report) => total.merge(report),
+            Err(_) => total.incomplete = true,
         }
     }
     total
 }
 
-/// Append one usage record to a ledger. Best effort: a sub-call must not fail over accounting.
+/// Append one known usage record to a ledger.
 pub fn append_usage_ledger(path: &std::path::Path, usage: &Usage) {
+    append_usage_report(
+        path,
+        &UsageReport {
+            usage: *usage,
+            incomplete: false,
+        },
+    );
+}
+
+/// Best effort. A sub-call must not fail over accounting.
+pub fn append_usage_report(path: &std::path::Path, report: &UsageReport) {
     use std::io::Write;
-    if let Ok(line) = serde_json::to_string(usage)
+    if let Ok(line) = serde_json::to_string(report)
         && let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -2164,13 +2200,6 @@ fn target_indices(ids: &[String], section_ids: &[String]) -> Vec<usize> {
         .iter()
         .filter_map(|wanted| ids.iter().position(|candidate| candidate == wanted))
         .collect()
-}
-
-fn add_usage(total: &mut Usage, delta: &Usage) {
-    total.input_tokens += delta.input_tokens;
-    total.cache_read_tokens += delta.cache_read_tokens;
-    total.cache_write_tokens += delta.cache_write_tokens;
-    total.output_tokens += delta.output_tokens;
 }
 
 #[cfg(test)]
@@ -2481,6 +2510,12 @@ mod tests {
                 assert_eq!(model.requests.len(), 2);
                 continue;
             }
+            assert!(
+                !run.session
+                    .events
+                    .iter()
+                    .any(|e| matches!(e.kind, EventKind::UsageGap { .. }))
+            );
             let before = &model.requests[1];
             let after = &model.requests[2];
             assert_eq!(before.system, after.system);
@@ -2528,7 +2563,9 @@ mod tests {
         let tools = registry();
         let mut model = FlakyModel {
             failures_left: 1,
-            replies: VecDeque::from(vec![ModelReply::text("recovered")]),
+            replies: VecDeque::from(vec![
+                ModelReply::text("recovered").with_usage(usage(10, 2, 3)),
+            ]),
         };
         let mut executor = RecordingExecutor::new("x");
         let mut approver = DenyAsk;
@@ -2538,18 +2575,35 @@ mod tests {
         };
         let run = {
             let mut agent = Agent::new(
-                generic_autoregressive(),
+                subq_savant_1_4(),
                 config,
                 &tools,
                 &mut model,
                 &mut executor,
                 &mut approver,
             );
-            agent.run("retry", "be helpful")
+            let run = agent.run("retry", "be helpful");
+            assert!(agent.meter_line(2).contains("partial usage"));
+            run
         };
 
         assert_eq!(run.end, EndReason::Completed);
         assert_eq!(run.final_text, "recovered");
+        assert_eq!(run.usage.total(), 15);
+        assert_eq!(run.cost, None);
+        let lost: Vec<_> = run
+            .session
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::UsageGap { request_id } => Some(request_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lost.len(), 1);
+        assert!(run.session.events.iter().any(|e| matches!(
+            &e.kind, EventKind::ModelRequest { request_id, .. } if request_id == lost[0]
+        )));
         assert_eq!(
             run.session
                 .events
@@ -4530,6 +4584,24 @@ mod tests {
             ),
             (15, 2, 4)
         );
+        let legacy = std::fs::read_to_string(&path).unwrap();
+        assert!(!legacy.contains("incomplete_usage"));
+        assert!(!read_usage_report(&path).incomplete);
+        append_usage_report(
+            &path,
+            &UsageReport {
+                usage: usage(4, 0, 2),
+                incomplete: true,
+            },
+        );
+        let report = read_usage_report(&path);
+        assert!(report.incomplete);
+        assert_eq!(report.usage.total(), total.total() + 6);
+        assert_eq!(report.cost(&subq_savant_1_4()), None);
+        std::fs::write(&path, format!("{legacy}invalid\n")).unwrap();
+        assert!(read_usage_report(&path).incomplete);
+        assert_eq!(read_usage_ledger(&path), total);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

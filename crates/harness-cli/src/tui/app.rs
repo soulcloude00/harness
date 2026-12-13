@@ -439,6 +439,7 @@ pub struct App {
     /// Skills the user can run as `/<name>`.
     pub skills: Vec<harness_core::skills::Skill>,
     pub usage: Usage,
+    incomplete_usage: bool,
     pub context: Option<(usize, usize)>,
     pub files: Vec<String>,
     pub git_branch: Option<String>,
@@ -532,6 +533,7 @@ impl App {
             goal: None,
             skills: Vec::new(),
             usage: Usage::default(),
+            incomplete_usage: false,
             context: None,
             files: Vec::new(),
             git_branch: None,
@@ -1122,6 +1124,9 @@ impl App {
     }
 
     pub fn cost_text(&self) -> String {
+        if self.incomplete_usage {
+            return "unknown (partial usage)".into();
+        }
         self.profile
             .cost(&self.usage)
             .map_or_else(|| "unpriced".into(), |cost| format!("${:.4}", cost.total))
@@ -1585,6 +1590,7 @@ impl App {
 
     /// Fold one session event into the transcript.
     pub fn apply_event(&mut self, event: &Event) {
+        self.incomplete_usage |= event.kind.incomplete_usage();
         match &event.kind {
             EventKind::UserMessage { text } if self.replaying => {
                 self.push(Block::User(strip_attachments(text)));
@@ -1610,7 +1616,7 @@ impl App {
                     self.push(Block::Assistant(text.clone()));
                 }
                 if !self.replaying {
-                    add_usage(&mut self.usage, usage);
+                    self.usage += *usage;
                 }
                 for call in tool_calls {
                     self.push(Block::Tool(ToolBlock::new(
@@ -2795,6 +2801,7 @@ impl App {
         self.active_prompt = None;
         self.anchor = None;
         self.usage = Usage::default();
+        self.incomplete_usage = false;
         self.context = None;
         self.scroll = 0;
         self.selection = None;
@@ -4331,6 +4338,7 @@ impl App {
         self.selection = None;
         self.shell_context.clear();
         self.goal = None;
+        self.incomplete_usage = false;
         self.replaying = true;
         for event in &session.events {
             self.apply_event(event);
@@ -4400,13 +4408,6 @@ impl ApprovalMode {
             _ => None,
         }
     }
-}
-
-fn add_usage(total: &mut Usage, delta: &Usage) {
-    total.input_tokens += delta.input_tokens;
-    total.cache_read_tokens += delta.cache_read_tokens;
-    total.cache_write_tokens += delta.cache_write_tokens;
-    total.output_tokens += delta.output_tokens;
 }
 
 const PLAN_PROMPT: &str = "Plan this task before changing anything. Investigate as much as \

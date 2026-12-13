@@ -60,9 +60,9 @@ pub(super) fn study_key(
     comparison: Option<&str>,
 ) -> String {
     let values = serde_json::json!({
-        // Start a new study when agent behavior changes, too. A baseline
-        // recorded before context recovery and log folding is not comparable.
-        "protocol": 5,
+        // A cached score from before transport gaps were recorded could
+        // claim a token win after losing an entire model response.
+        "protocol": 6,
         // A direct comparison measures all seeds afresh. Its held-out results
         // and search traces must never become inputs to another optimization.
         "comparison": comparison,

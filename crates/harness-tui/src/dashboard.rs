@@ -139,6 +139,7 @@ pub struct AgentRow {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cost: Option<f64>,
+    pub incomplete_usage: bool,
     pub started_ms: Option<u128>,
     pub finished_ms: Option<u128>,
     pub last_tool: Option<String>,
@@ -169,6 +170,7 @@ impl AgentRow {
             output_tokens: 0,
             cache_read_tokens: 0,
             cost: None,
+            incomplete_usage: false,
             started_ms: None,
             finished_ms: None,
             last_tool: None,
@@ -384,10 +386,22 @@ impl DashboardState {
         self.agents.iter().map(AgentRow::total_tokens).sum()
     }
 
-    /// Summed cost over agents that report one; `None` when none do.
+    pub fn incomplete_usage(&self) -> bool {
+        self.agents.iter().any(|agent| agent.incomplete_usage)
+    }
+
+    /// Do not present a subtotal as the price of a whole swarm.
     pub fn total_cost(&self) -> Option<f64> {
-        let costs: Vec<f64> = self.agents.iter().filter_map(|a| a.cost).collect();
-        (!costs.is_empty()).then(|| costs.iter().sum())
+        if self.incomplete_usage() {
+            return None;
+        }
+        let mut priced = self
+            .agents
+            .iter()
+            .filter(|a| a.total_tokens() > 0 || a.cost.is_some())
+            .peekable();
+        priced.peek()?;
+        priced.map(|a| a.cost).sum()
     }
 
     /// The agents' token histories summed sample-by-sample, aligned at the newest sample.
@@ -892,6 +906,8 @@ mod tests {
         s.agents[1].cost = Some(0.25);
         assert_eq!(s.total_tokens(), 15);
         assert_eq!(s.total_cost(), Some(0.75));
+        s.agents[1].incomplete_usage = true;
+        assert_eq!(s.total_cost(), None);
         s.agents[0].token_history = vec![1.0, 2.0, 3.0];
         s.agents[1].token_history = vec![10.0];
         assert_eq!(s.throughput(), vec![1.0, 2.0, 13.0]);

@@ -370,25 +370,32 @@ comparison result. See the [protocol and limits](IMPROVEMENT.md) for implementat
 
 ## Measured evidence (controlled ablation)
 
-`cargo test -p harness-core --test harness_comparison -- --nocapture` runs five tasks x three
-repeats through the same loop, the same scripted model policy, and the same SubQ pricing, varying
-only the scaffold: full (tools + bounded retries + six turns) versus baseline (no tools, no
-retries, three turns). The long-context task runs a 2K-token window with compaction enabled.
+Run `cargo test -p harness-core --test harness_comparison -- --nocapture`.
+The five synthetic tasks use the same scripted model policy. The full scaffold
+has tools, bounded retries and six turns. The baseline has three turns without
+tools or retries. Both use a 2K window for the long-context task.
 
-| metric | full | baseline |
+| Three repeats per task | Full | Baseline |
 |---|---:|---:|
-| solved | 12/15 | 3/15 |
+| Solved | 12/15 | 3/15 |
 | pass@3 | 80% | 20% |
 | pass^3 | 80% | 20% |
-| total cost | $0.0086 | $0.0108 |
-| cost per success | $0.0007 | $0.0036 |
+| Reported tokens (lower bound) | 363,600 | 454,500 |
 
-A tool-dependent task, a transient-failure task, and a long-context task (six evidence-gathering
-rounds under a 2K window) flip from unsolved to solved; a direct task is solved by both (the
-baseline is not a strawman); an impossible task is solved by neither (the benchmark is not
-rigged). The full scaffold both solves more and spends less per success, because the baseline
-burns tokens on runs that cannot finish. This is a component ablation on a synthetic suite with
-scripted models - not a leaderboard comparison against other production harnesses.
+Both solved the direct question. Only the full scaffold solved the tool,
+transient-failure and long-context tasks. Neither solved the impossible task.
+The failure simulates a lost provider response, so the complete price is unknown
+for both. Retries recovered the answer without recovering the missing counts.
+
+The second test runs only the four fully metered tasks. These prices come from
+the local SubQ profile applied to scripted token counts.
+
+| Fully metered subset | Full | Baseline |
+|---|---:|---:|
+| Solved | 9/12 | 3/12 |
+| Tokens | 333,300 | 454,500 |
+| Total cost | $0.00792 | $0.01080 |
+| Cost per success | $0.00088 | $0.00360 |
 
 Isolation cost (`cargo test -p harness-core sandbox -- --nocapture`, 10 trivial commands):
 plain process backend 73 ms, Seatbelt backend 83 ms - about 1 ms per command for OS-level write

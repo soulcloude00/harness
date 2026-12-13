@@ -91,7 +91,9 @@ pub struct BenchmarkRun {
     pub turns: usize,
     pub compactions: usize,
     pub tokens: u64,
-    pub cost: f64,
+    pub cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete_usage: bool,
 }
 
 /// Aggregated results of one benchmark run.
@@ -123,6 +125,16 @@ impl BenchmarkReport {
 
     /// Markdown table with per-task metrics and a totals row.
     pub fn markdown(&self) -> String {
+        let price = |cost: Option<f64>| {
+            cost.map_or_else(|| "n/a".to_string(), |cost| format!("${cost:.4}"))
+        };
+        let tokens = |count: u64, partial: bool| {
+            if partial {
+                format!("{count}+")
+            } else {
+                count.to_string()
+            }
+        };
         let mut out = format!(
             "| task | runs | solved | pass@{} | pass^{} | tokens | cost | $/success |\n",
             self.k, self.k
@@ -130,29 +142,32 @@ impl BenchmarkReport {
         out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|\n");
         for task in &self.eval.tasks {
             out.push_str(&format!(
-                "| {} | {} | {} | {:.1}% | {:.1}% | {} | ${:.4} | {} |\n",
+                "| {} | {} | {} | {:.1}% | {:.1}% | {} | {} | {} |\n",
                 task.task_id,
                 task.runs(),
                 task.successes(),
                 task.pass_at_k(self.k) * 100.0,
                 task.pass_pow_k(self.k) * 100.0,
-                task.total_tokens(),
-                task.total_cost(),
-                task.cost_per_success()
-                    .map_or_else(|| "n/a".to_string(), |cost| format!("${cost:.4}")),
+                tokens(task.total_tokens(), task.incomplete_usage()),
+                price(task.known_cost()),
+                price(task.cost_per_success()),
             ));
         }
         out.push_str(&format!(
-            "| **total** | {} | {} | {:.1}% | {:.1}% | {} | ${:.4} | {} |\n",
+            "| **total** | {} | {} | {:.1}% | {:.1}% | {} | {} | {} |\n",
             self.eval.runs(),
             self.eval.successes(),
             self.pass_at_k() * 100.0,
             self.pass_pow_k() * 100.0,
-            self.eval.total_tokens(),
-            self.eval.total_cost(),
-            self.cost_per_success()
-                .map_or_else(|| "n/a".to_string(), |cost| format!("${cost:.4}")),
+            tokens(self.eval.total_tokens(), self.eval.incomplete_usage()),
+            price(self.eval.known_cost()),
+            price(self.cost_per_success()),
         ));
+        if self.eval.incomplete_usage() {
+            out.push_str(
+                "\nToken counts marked + are lower bounds because some usage was missing.\n",
+            );
+        }
         out
     }
 }
@@ -187,9 +202,18 @@ pub fn run_benchmark<S: BenchmarkScaffold>(
                 agent.run(&task.prompt, scaffold.system_prompt())
             };
             let solved = run.end == EndReason::Completed && task.is_solved(&run.final_text);
-            let cost = run.cost.map_or(0.0, |cost| cost.total);
+            let incomplete_usage = run.session.incomplete_usage() || run.usage.total() == 0;
+            let cost = run
+                .cost
+                .filter(|_| !incomplete_usage)
+                .map(|cost| cost.total);
             let tokens = run.usage.total();
-            report.record(Attempt::new(solved, cost, tokens));
+            report.record(Attempt {
+                solved,
+                cost,
+                tokens,
+                incomplete_usage,
+            });
             runs.push(BenchmarkRun {
                 task_id: task.id.clone(),
                 attempt,
@@ -204,6 +228,7 @@ pub fn run_benchmark<S: BenchmarkScaffold>(
                     .count(),
                 tokens,
                 cost,
+                incomplete_usage,
             });
         }
         eval.push(report);
@@ -292,12 +317,14 @@ mod tests {
         assert!(report.runs.iter().all(|run| run.compactions == 0));
         assert!((report.pass_at_k() - 0.5).abs() < 1e-9);
         assert!((report.pass_pow_k() - 0.5).abs() < 1e-9);
-        // Unpriced profile -> zero recorded cost, so cost per success is 0 rather than unknown.
-        assert_eq!(report.eval.total_cost(), 0.0);
-        assert_eq!(report.cost_per_success(), Some(0.0));
+        assert!(report.eval.incomplete_usage());
+        assert_eq!(report.eval.known_cost(), None);
+        assert_eq!(report.cost_per_success(), None);
 
         let table = report.markdown();
         assert!(table.contains("| solve |"));
+        assert!(table.contains("0+ | n/a | n/a |"));
+        assert!(!table.contains("$0.0000"));
         assert!(table.contains("pass^2"));
         assert!(table.contains("**total**"));
     }

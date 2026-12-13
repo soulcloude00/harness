@@ -135,13 +135,6 @@ pub(crate) struct SearchUsage {
     dollars: f64,
 }
 
-fn usage_gap(session: &harness_core::SessionLog) -> bool {
-    session.events.iter().any(|event| {
-        matches!(&event.kind,
-        harness_core::EventKind::ModelReply {usage, ..} if usage.total() == 0)
-    })
-}
-
 impl SearchUsage {
     pub(crate) fn record(
         &mut self,
@@ -766,7 +759,7 @@ impl EvalContext {
             record.end = end_label(run.end).to_string();
             record.turns = run.turns;
             record.tokens = usage.total();
-            record.incomplete_usage = usage_gap(&run.session) || record.tokens == 0;
+            record.incomplete_usage = run.session.incomplete_usage() || record.tokens == 0;
             if record.metered() {
                 record.cost = self.profile.cost(&usage).map(|cost| cost.total);
             }
@@ -888,7 +881,7 @@ impl EvalContext {
             .with_generation(prepared.generation);
             agent.run(&task, PROPOSER_SYSTEM)
         };
-        let incomplete = usage_gap(&run.session) || run.usage.total() == 0;
+        let incomplete = run.session.incomplete_usage() || run.usage.total() == 0;
         let cost = if incomplete {
             None
         } else {

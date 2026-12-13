@@ -118,7 +118,7 @@ pub struct RunRecord {
     pub end: String,
     pub turns: usize,
     pub tokens: u64,
-    /// The token total is a lower bound if even one reply omitted usage.
+    /// A lower bound when usage was missing or a model response was lost.
     #[serde(default)]
     pub incomplete_usage: bool,
     pub cost: Option<f64>,

@@ -244,12 +244,18 @@ fn full_scaffold_beats_baseline_on_tool_and_reliability_tasks() {
         full.pass_pow_k()
     );
     assert!((baseline.pass_pow_k() - 0.2).abs() < 1e-9);
-    assert!(
-        full.cost_per_success().unwrap() < baseline.cost_per_success().unwrap(),
-        "full ${:?} vs baseline ${:?}",
-        full.cost_per_success(),
-        baseline.cost_per_success()
-    );
+    // A lost reply makes the whole price uncertain, even with a successful retry.
+    for report in [&full, &baseline] {
+        assert_eq!(report.cost_per_success(), None);
+        assert_eq!(report.runs.iter().filter(|r| r.incomplete_usage).count(), 3);
+        assert!(
+            report
+                .runs
+                .iter()
+                .all(|r| r.cost.is_none() == (r.task_id == "transient-failure"))
+        );
+        assert!(report.markdown().contains("lower bounds"));
+    }
 
     let task = |report: &harness_core::BenchmarkReport, id: &str| {
         report
@@ -281,4 +287,23 @@ fn full_scaffold_beats_baseline_on_tool_and_reliability_tasks() {
     // A direct task is solved by both: the baseline is not a strawman.
     assert_eq!(task(&full, "direct"), 3);
     assert_eq!(task(&baseline, "direct"), 3);
+}
+
+#[test]
+fn price_comparison_requires_a_fully_metered_suite() {
+    let tasks: Vec<_> = suite()
+        .into_iter()
+        .filter(|task| task.metadata.get("failures_left").is_none())
+        .collect();
+    assert_eq!(tasks.len(), 4);
+    let full = run_benchmark(&tasks, 3, 3, &mut AblationScaffold { full: true });
+    let baseline = run_benchmark(&tasks, 3, 3, &mut AblationScaffold { full: false });
+    assert_eq!(full.eval.successes(), 9);
+    assert_eq!(baseline.eval.successes(), 3);
+    assert!(
+        full.cost_per_success().unwrap() < baseline.cost_per_success().unwrap(),
+        "full ${:?} vs baseline ${:?}",
+        full.cost_per_success(),
+        baseline.cost_per_success()
+    );
 }

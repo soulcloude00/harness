@@ -156,7 +156,9 @@ fn render_header(frame: &mut Frame, area: Rect, s: &DashboardState, p: &Palette,
         counts.push(Span::styled("no agents", Style::default().fg(p.dim)));
     }
     let mut totals = format!("{} tok", glyphs::tokens(s.total_tokens()));
-    if let Some(cost) = s.total_cost() {
+    if s.incomplete_usage() {
+        totals.push_str(" · partial");
+    } else if let Some(cost) = s.total_cost() {
         totals.push_str(&format!(" · {}", glyphs::money(cost)));
     }
     totals.push_str(&format!(
@@ -379,7 +381,9 @@ fn render_detail(frame: &mut Frame, area: Rect, s: &DashboardState, p: &Palette,
     if agent.cache_read_tokens > 0 {
         stats.push(format!("cache {}", glyphs::tokens(agent.cache_read_tokens)));
     }
-    if let Some(cost) = agent.cost {
+    if agent.incomplete_usage {
+        stats.push("partial usage".into());
+    } else if let Some(cost) = agent.cost {
         stats.push(glyphs::money(cost));
     }
     if let Some(ms) = agent.elapsed_ms(now) {

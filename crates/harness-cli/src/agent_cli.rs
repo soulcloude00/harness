@@ -764,17 +764,13 @@ impl EventPrinter {
 }
 
 /// Add this run (and its own sub-calls) to the parent agent's usage ledger, if there is one.
-pub fn report_usage_to_parent(usage: &harness_core::Usage, own_ledger: &Path) {
+pub fn report_usage_to_parent(session: &SessionLog, own_ledger: &Path) {
     let Ok(parent) = std::env::var("ARH_USAGE_FILE") else {
         return;
     };
-    let mut total = *usage;
-    let children = harness_core::read_usage_ledger(own_ledger);
-    total.input_tokens += children.input_tokens;
-    total.cache_read_tokens += children.cache_read_tokens;
-    total.cache_write_tokens += children.cache_write_tokens;
-    total.output_tokens += children.output_tokens;
-    harness_core::append_usage_ledger(Path::new(&parent), &total);
+    let mut report = session.usage_report();
+    report.merge(harness_core::read_usage_report(own_ledger));
+    harness_core::append_usage_report(Path::new(&parent), &report);
 }
 
 pub fn end_label(end: EndReason) -> &'static str {
@@ -788,11 +784,16 @@ pub fn end_label(end: EndReason) -> &'static str {
 }
 
 pub fn usage_line(profile: &ModelProfile, session: &SessionLog) -> String {
-    let usage = session.usage_totals();
-    let cost = profile.cost(&usage).map_or_else(
-        || "unpriced".to_string(),
-        |cost| format!("${:.4}", cost.total),
-    );
+    let report = session.usage_report();
+    let usage = report.usage;
+    let cost = if report.incomplete {
+        "incomplete usage".to_string()
+    } else {
+        profile.cost(&usage).map_or_else(
+            || "unpriced".to_string(),
+            |cost| format!("${:.4}", cost.total),
+        )
+    };
     format!(
         "tokens in {} (cached {}) · out {} · tools {} · {cost}",
         usage.input_tokens,
@@ -1106,7 +1107,7 @@ pub fn print(
     if let Some(path) = session_path {
         harness_core::save_session(&run.session, path)?;
     }
-    report_usage_to_parent(&run.usage, &ledger);
+    report_usage_to_parent(&run.session, &ledger);
     if !json {
         println!();
     }

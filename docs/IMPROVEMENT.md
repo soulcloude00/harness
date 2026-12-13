@@ -44,9 +44,21 @@ solve. Its columns stack in narrow panes. The diamond marks the active harness a
 the report.
 
 The summary separates new proposer tokens from task tokens and excludes cached results. It
-estimates the price when every new run has pricing. Missing usage prevents a token efficiency
-win. Stopping cancels active model requests. A running tool or check may take until its own
-timeout to finish.
+estimates the price when every new run has pricing. A missing usage report or
+a transport failure can leave a gap, even when the retry succeeds. The harness
+keeps the reported tokens as a lower bound, omits the price and disallows a win
+based on token savings. Explicit rate limits and context rejections are handled
+separately. A spend cap uses reported usage and cannot account for missing replies.
+
+`/cost`, headless reports, child-agent ledgers and swarm summaries carry this
+uncertainty forward. The JSON orchestrator sets `incomplete_usage` to true and
+`cost` to null when some usage is missing. Complete records keep their original
+format. In the Rust benchmark API, `Attempt.cost` and `BenchmarkRun.cost` are
+now optional. An explicit zero is still a valid price. Use `known_cost()` for
+comparisons and `total_cost()` only for the reported subtotal.
+
+Stopping cancels active model requests. A running tool or check may take until its
+own timeout to finish.
 
 ## Compare without switching
 
@@ -154,7 +166,10 @@ or use `write_file` under `proposals/`. A small edit can inherit the named paren
 
 A model can also submit a complete config or a folder with `config.json`, `tools/` and `hooks/`.
 If a completed proposal round supplies nothing, the evaluator may spend one unused slot testing
-one setting. The probe is recorded separately. The empty model round still earns zero.
+one setting. For example, three consecutive calls with identical arguments and complete,
+unchanged results can trigger a test of a two-call limit. This leaves room for one recheck.
+Reruns separated by an edit, changing poll results and truncated output do not qualify.
+The probe is recorded separately. The empty model round still earns zero.
 
 This design draws on [Meta-Harness](https://arxiv.org/abs/2603.28052) for trace access and
 [Agentic Harness Engineering](https://arxiv.org/abs/2604.25850) for connecting changes to

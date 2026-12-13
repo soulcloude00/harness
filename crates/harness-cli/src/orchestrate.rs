@@ -14,7 +14,8 @@
 //! - `progress {agent, text}`: a tool call, error or (with `-v`) a reply, for a live view
 //! - `agent_question {id, agent, kind, text}`: a sub-agent asked the orchestrator (informational)
 //! - `question {id, kind, text, options}`: the orchestrator needs the host; answer it on stdin
-//! - `final {ok, end, text, turns, usage, cost, run_dir}`: the last line of a run
+//! - `final {ok, end, text, turns, usage, cost, run_dir}` ends a run. With missing usage,
+//!   `incomplete_usage` is true and `cost` is null.
 //!
 //! stdin, one object per line:
 //! - `{"type":"answer","id":"h1","text":"..."}` answers a `question`
@@ -35,7 +36,7 @@ use std::time::{Duration, Instant};
 use harness_core::{
     Agent, ApprovalDecision, Approver, CancelToken, EndReason, EndpointSpec, Event, EventKind,
     ModelProfile, Permission, SessionLog, Steering, ToolCall, ToolExecutor, ToolSpec, Usage,
-    append_usage_ledger, new_id,
+    UsageReport, append_usage_report, new_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -202,6 +203,8 @@ pub enum Outbound {
         text: String,
         turns: usize,
         usage: Usage,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        incomplete_usage: bool,
         cost: Option<f64>,
         run_dir: String,
     },
@@ -313,7 +316,7 @@ struct State {
     /// The orchestrator is blocked in `wait`, so news reaches it there rather than by steering.
     waiting: bool,
     handles: Vec<JoinHandle<()>>,
-    usage: Usage,
+    usage: UsageReport,
     /// The person holds the computer: actions wait (see `Gated`).
     paused: bool,
 }
@@ -326,7 +329,7 @@ pub type SpawnFn =
 pub struct SubResult {
     pub end: EndReason,
     pub text: String,
-    pub usage: Usage,
+    pub usage: UsageReport,
 }
 
 /// Everything the orchestrator, its sub-agents, and the stdin reader share.
@@ -434,12 +437,12 @@ impl Board {
 
     fn finish(&self, agent: &str, result: SubResult) {
         if let Some(ledger) = &self.ledger {
-            append_usage_ledger(ledger, &result.usage);
+            append_usage_report(ledger, &result.usage);
         }
         let ok = result.end == EndReason::Completed;
         {
             let mut state = self.lock();
-            add_usage(&mut state.usage, &result.usage);
+            state.usage.merge(result.usage);
             // Questions it left open can no longer be answered usefully.
             state.questions.retain(|_, q| q.agent != agent);
             if let Some(member) = state.agents.get_mut(agent) {
@@ -459,7 +462,7 @@ impl Board {
     }
 
     /// Spend of every sub-agent so far.
-    pub fn sub_usage(&self) -> Usage {
+    pub fn sub_usage(&self) -> UsageReport {
         self.lock().usage
     }
 
@@ -889,13 +892,6 @@ impl Board {
             .collect::<Vec<_>>()
             .join("\n")
     }
-}
-
-fn add_usage(total: &mut Usage, more: &Usage) {
-    total.input_tokens += more.input_tokens;
-    total.output_tokens += more.output_tokens;
-    total.cache_read_tokens += more.cache_read_tokens;
-    total.cache_write_tokens += more.cache_write_tokens;
 }
 
 fn render_question(id: &str, agent: &str, kind: Kind, text: &str) -> String {
@@ -1431,13 +1427,13 @@ fn real_spawner(
             Ok(SubResult {
                 end: run.end,
                 text: run.final_text,
-                usage: run.usage,
+                usage: run.session.usage_report(),
             })
         };
         run().unwrap_or_else(|error| SubResult {
             end: EndReason::Error,
             text: format!("could not start: {error}"),
-            usage: Usage::default(),
+            usage: UsageReport::default(),
         })
     })
 }
@@ -1566,7 +1562,6 @@ pub fn run(
     let mut turns = 0;
     let mut end = EndReason::Error;
     let mut text = String::new();
-    let mut usage = Usage::default();
     for round in 0..=MAX_DRAIN_ROUNDS {
         let run = {
             let mut observe = |event: &Event| {
@@ -1603,7 +1598,6 @@ pub fn run(
         turns = run.turns;
         end = run.end;
         text = run.final_text;
-        usage = run.usage;
         let running = board.running();
         if end != EndReason::Completed || running.is_empty() || round == MAX_DRAIN_ROUNDS {
             break;
@@ -1618,16 +1612,18 @@ pub fn run(
     board.stop();
     board.join(Duration::from_secs(3));
     let _ = harness_core::save_session(&session, &run_dir.join("orchestrator.jsonl"));
-    report_usage_to_parent(&usage, &ledger);
-    add_usage(&mut usage, &board.sub_usage());
-    let cost = profile.cost(&usage).map(|c| c.total);
+    report_usage_to_parent(&session, &ledger);
+    let mut report = session.usage_report();
+    report.merge(board.sub_usage());
+    let cost = report.cost(&profile).map(|c| c.total);
     let ok = end == EndReason::Completed;
     board.send(Outbound::Final {
         ok,
         end: end_label(end).to_string(),
         text: text.clone(),
         turns,
-        usage,
+        usage: report.usage,
+        incomplete_usage: report.incomplete,
         cost,
         run_dir: run_dir.display().to_string(),
     });
@@ -1671,10 +1667,13 @@ mod tests {
         SubResult {
             end: EndReason::Completed,
             text: text.into(),
-            usage: Usage {
-                input_tokens: 10,
-                output_tokens: 5,
-                ..Usage::default()
+            usage: UsageReport {
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    ..Usage::default()
+                },
+                incomplete: false,
             },
         }
     }
@@ -1691,7 +1690,11 @@ mod tests {
     fn spawned_agents_report_through_wait() {
         let (board, capture) = board_with(
             Host::Nobody,
-            Arc::new(|_, name, task, _, _| done(&format!("{name} did: {task}"))),
+            Arc::new(|_, name, task, _, _| {
+                let mut result = done(&format!("{name} did: {task}"));
+                result.usage.incomplete = true;
+                result
+            }),
         );
         let mut tools = OrchestratorTools {
             board: Arc::clone(&board),
@@ -1716,7 +1719,8 @@ mod tests {
             .execute(&call("wait", json!({"timeout_secs": 1})))
             .unwrap();
         assert!(!again.contains("counter did"), "{again}");
-        assert_eq!(board.sub_usage().input_tokens, 10);
+        assert_eq!(board.sub_usage().usage.input_tokens, 10);
+        assert!(board.sub_usage().incomplete);
         let lines = capture.lines();
         assert!(matches!(&lines[0], Outbound::AgentStarted { agent, .. } if agent == "counter"));
         assert!(
@@ -2184,7 +2188,7 @@ mod tests {
                 SubResult {
                     end: EndReason::Interrupted,
                     text: String::new(),
-                    usage: Usage::default(),
+                    usage: UsageReport::default(),
                 }
             }),
         );
