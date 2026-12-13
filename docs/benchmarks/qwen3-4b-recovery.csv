@@ -1,0 +1,13 @@
+variant,seed,task,prefix_turns,live_turns,end,passed,prompt_tokens,completion_tokens,first_prompt,first_completion,next_tool,calls,searches,writes,malformed_calls,extra_replies,extra_tokens
+omit-draft,7,surgical-edit,4,1,turn limit,0,3557,1024,3557,1024,none,0,0,0,1,0,0
+omit-draft,42,surgical-edit,4,1,turn limit,0,3561,1024,3561,1024,none,0,0,0,1,0,0
+omit-draft,101,surgical-edit,4,1,turn limit,0,3563,1024,3563,1024,none,0,0,0,1,0,0
+omit-draft,2026,surgical-edit,4,1,turn limit,0,3561,1024,3561,1024,none,0,0,0,1,0,0
+ask-search,7,surgical-edit,4,1,turn limit,0,4590,29,4590,29,grep,1,1,0,0,0,0
+ask-search,42,surgical-edit,4,1,turn limit,0,4594,29,4594,29,grep,1,1,0,0,0,0
+ask-search,101,surgical-edit,4,1,turn limit,0,4596,29,4596,29,grep,1,1,0,0,0,0
+ask-search,2026,surgical-edit,4,1,turn limit,0,4594,29,4594,29,grep,1,1,0,0,0,0
+follow-search,7,surgical-edit,4,6,turn limit,0,37103,4154,4590,29,grep,2,1,0,1,0,0
+follow-search,42,surgical-edit,4,6,turn limit,1,34625,3195,4594,29,grep,3,1,1,1,0,0
+follow-search,101,surgical-edit,4,6,turn limit,0,37139,3163,4596,29,grep,3,2,0,1,2,16034
+follow-search,2026,surgical-edit,4,6,turn limit,0,31562,4154,4594,29,grep,2,1,0,2,0,0

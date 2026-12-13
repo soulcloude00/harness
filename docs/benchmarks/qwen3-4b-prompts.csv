@@ -1,0 +1,8 @@
+task,full_1,full_2,relative_1,relative_2
+buried-failure,412,411,346,346
+cross-module-bug,364,367,304,304
+surgical-edit,373,373,310,310
+implement-cli,323,317,258,258
+stacktrace-root-cause,317,316,253,253
+data-aggregation,279,279,218,218
+perf-rewrite,308,310,246,246

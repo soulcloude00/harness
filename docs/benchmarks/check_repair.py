@@ -1,13 +1,13 @@
 """Recompute the repair tables from public scores, without a model or task execution.
 
 This checks IDs, splits, attempt coverage, the selection rule and arithmetic.
-For the separate diagnostic it also checks seed pairs and generation limits.
+It also checks coverage and budgets for the replay and prompt measurements.
 It cannot verify that the original agent outputs passed the evaluator.
 """
 
 import csv
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from hashlib import sha256
 from pathlib import Path
 
@@ -147,6 +147,94 @@ def check_cutoff(path):
             print(f"  {field:17} {sum(int(r[field]) for r in rows.values()):,}")
 
 
+# Only live responses count toward these totals. Every replay uses a fixed prefix.
+RECOVERY_LIMITS = {"omit-draft": 1, "ask-search": 1, "follow-search": 6}
+ACTIONS = {
+    "none", "edit_file", "glob", "grep", "list_dir", "read_file", "shell", "todo_write", "write_file"
+}
+RECOVERY_COLUMNS = (
+    "variant seed task prefix_turns live_turns end passed prompt_tokens completion_tokens "
+    "first_prompt first_completion next_tool calls searches writes malformed_calls "
+    "extra_replies extra_tokens"
+).split()
+
+
+def count(row, field):
+    value = row[field]
+    if not value.isdecimal():
+        raise ValueError(f"Invalid count for {field}")
+    return int(value)
+
+
+def add_counts(rows, field):
+    return sum(count(row, field) for row in rows)
+
+
+def check_recovery(path):
+    expected = {(name, seed) for name in RECOVERY_LIMITS for seed in ("7", "42", "101", "2026")}
+    variants = defaultdict(list)
+    for row in records(path, RECOVERY_COLUMNS):
+        key = row["variant"], row["seed"]
+        if key not in expected:
+            raise ValueError(f"Unexpected recovery row {key}")
+        expected.remove(key)
+        if row["task"] != "surgical-edit" or count(row, "prefix_turns") != 4:
+            raise ValueError(f"Invalid replay prefix for {key}")
+        turns = count(row, "live_turns")
+        if not 0 < turns <= RECOVERY_LIMITS[row["variant"]]:
+            raise ValueError(f"Invalid turn count for {key}")
+        if row["passed"] not in {"0", "1"} or row["end"] not in {"completed", "error", "turn limit"}:
+            raise ValueError(f"Invalid outcome for {key}")
+        for field in ("prompt", "completion"):
+            first, total = count(row, f"first_{field}"), count(row, f"{field}_tokens")
+            remaining = total - first
+            if first <= 0 or remaining < turns - 1 or (turns == 1 and remaining != 0):
+                raise ValueError(f"Invalid {field} tokens for {key}")
+            if field == "completion" and (first > 1024 or remaining > 1024 * (turns - 1)):
+                raise ValueError(f"Exceeded output limit for {key}")
+        if count(row, "searches") + count(row, "writes") > count(row, "calls"):
+            raise ValueError(f"Invalid tool counts for {key}")
+        action = row["next_tool"]
+        if (
+            action not in ACTIONS
+            or (action != "none" and not count(row, "calls"))
+            or (action == "grep" and not count(row, "searches"))
+        ):
+            raise ValueError(f"Invalid action for {key}")
+        extra, tokens = count(row, "extra_replies"), count(row, "extra_tokens")
+        if (extra == 0 and tokens != 0) or tokens < extra:
+            raise ValueError(f"Invalid retry overhead for {key}")
+        variants[key[0]].append(row)
+    if expected:
+        raise ValueError(f"Missing recovery rows {expected}")
+
+    for name, rows in variants.items():
+        print(name, "first actions", dict(Counter(row["next_tool"] for row in rows)))
+        for field in ["passed", "live_turns", *RECOVERY_COLUMNS[7:11], *RECOVERY_COLUMNS[12:]]:
+            print(f"  {field:17} {add_counts(rows, field):,}")
+
+
+def check_prompts(path):
+    columns = ["task", "full_1", "full_2", "relative_1", "relative_2"]
+    expected = tasks()["hard", "search"].copy()
+    full, relative = 0, 0
+    for row in records(path, columns):
+        task = row["task"]
+        if task not in expected:
+            raise ValueError(f"Unexpected prompt row {task}")
+        expected.remove(task)
+        a, b, x, y = (count(row, key) for key in columns[1:])
+        if min(a, b, x, y) == 0 or x != y:
+            raise ValueError(f"Invalid prompt counts for {task}")
+        full += a + b
+        relative += x + y
+    if expected or not full:
+        raise ValueError(f"Missing prompts {expected}")
+    print(f"System prompt tokens  {full:,} full  {relative:,} relative  {1 - relative / full:.1%} saved")
+
+
 if __name__ == "__main__":
     check(HERE / "qwen3-4b-repair.csv")
     check_cutoff(HERE / "qwen3-4b-cutoff.csv")
+    check_recovery(HERE / "qwen3-4b-recovery.csv")
+    check_prompts(HERE / "qwen3-4b-prompts.csv")

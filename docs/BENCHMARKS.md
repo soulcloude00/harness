@@ -206,7 +206,8 @@ run eventually reread the file and edited it. The revised run spent its
 last five turns searching. On a miss in a named file, the revised tool suggested
 searching the entire workspace. Several tool messages changed
 between builds, and the model can sample different actions. This comparison
-does not isolate the effect of that hint.
+does not isolate the effect of that hint. The CLI now suggests broadening
+the search only for a subdirectory with no candidate files and no glob filter.
 
 The original was a development build from before the revision. Its binary
 SHA-256 was `c336644dbb1220aad95e7b229111a6aa796e4cfba9c7fe9dc434bd14803e4183`.
@@ -241,6 +242,66 @@ build recorded four completions. A better stop reason did not fix the file.
 This replay isolates the next response to one failure. It is separate from
 the full task results.
 
+### Following a cutoff through the edit
+
+We tried two changes to the same restart request on the same four seeds.
+These were exploratory diagnostics. A local relay changed only the fifth
+request from `423c288`. Each row below covers four live calls. We left the
+tool permissions and output limit unchanged.
+
+| Change | Input tokens | Output tokens | First action |
+|---|---:|---:|---|
+| Omit the unfinished draft | 14,242 | 4,096 | All four edits were cut off before the arguments could be parsed. |
+| Keep one copy and suggest a short search | 18,374 | 116 | All four calls searched for the correct function. |
+
+The first change prevented verbatim repetition but still produced no
+executable action. The second used 29 output tokens per call. These eight
+calls had no turns left to finish the repair.
+
+[Build `737d3ea`](https://github.com/soulcloude00/harness/commit/737d3eafcc3033811baf6576762f5cf282abf9eb)
+now suggests a short search when a repeated cutoff follows a partial file
+read and both file reading and search are available. We tested that build
+with the same four recorded responses and four seeds, this time allowing
+up to six live turns within the original ten-turn budget. The relay checked
+that the first live request matched the earlier search experiment.
+
+All four found the right function on the next call. **One of the four
+finished a valid repair.** Seed 42 made a single replacement in the target
+file on turn ten and passed the independent check. Every run reached the
+turn limit and the model produced five malformed tool calls across the four
+runs. This is a diagnostic on a single known failure. We did not use it to
+select a default.
+
+The 24 live turns in these four continuations used 140,429 input and
+14,666 output tokens. During seed 101 the laptop slept. Two calls timed
+out and the test relay mistakenly counted retries as new turns. The
+harness marked the run incomplete. We restored the responses already
+received, verified that the next request matched the interrupted one and
+continued from that point. Both redundant responses had the same content
+as the reply the harness received. Their **16,034 additional tokens** are
+listed separately. Including them, the continuations used 171,129 tokens,
+excluding the original four-response prefix.
+
+### Workspace paths and prompt stability
+
+We recorded the first model request from `mapped` on each of the seven
+`hard` search tasks. Each configuration ran twice on separate copies of each
+task. A local endpoint returned a fixed reply. These 28 requests measure
+prompt construction only.
+
+We changed only [`relative_workspace`](IMPROVEMENT.md#experimental-repair-settings).
+With the default setting, all seven pairs of requests differed in the
+workspace header. With the relative header, all seven pairs matched exactly
+as parsed JSON. Across settings, replacing the header with a shared label
+made the requests identical for each task.
+
+We counted the system message text with the Qwen3-4B tokenizer, without
+special tokens, chat wrappers or tool schemas. The 14 full-path messages
+totaled **4,749 tokens**. The 14 relative messages totaled **3,870**, a
+difference of **18.5%**. Long temporary paths on this machine account for
+much of that difference. Total task costs and solve rates could change
+in either direction. Both presets keep the full path by default.
+
 ### Check these results
 
 Run `python3 -I -B docs/benchmarks/check_repair.py` from this checkout.
@@ -258,7 +319,16 @@ the evaluator.
 - The [eight cutoff calls](benchmarks/qwen3-4b-cutoff.csv) are a separate
   diagnostic. Their token counts cover the live turn only. `duplicate_text`
   means an exact repeat. `executed_tools` counts dispatched calls, including
-  any that failed. All rows omit prompts, source code and model output.
+  any that failed.
+- The [restart comparisons](benchmarks/qwen3-4b-recovery.csv) record the
+  live turns after the fixed prefix. `next_tool` is the first tool dispatched
+  on the first live turn. `malformed_calls` counts rejected argument objects
+  across all live turns. `extra_replies` and `extra_tokens` report transport
+  overhead separately from the accepted responses.
+- The [system message counts](benchmarks/qwen3-4b-prompts.csv) include
+  two independent copies of each task for each workspace setting.
+
+All rows omit prompts, source code and model output.
 
 ## Local Qwen3-4B pilot
 
