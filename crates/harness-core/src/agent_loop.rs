@@ -617,13 +617,14 @@ impl<'a> Agent<'a> {
 
         let mut verify_rounds = 0usize;
         let mut empty_retries = 0usize;
+        let mut malformed_rounds = 0usize;
         let mut truncations = 0usize;
         // Text of replies cut off at the output limit, waiting for their continuation.
         let mut carried = String::new();
-        // A resumed session that was already checked is not checked again.
-        let mut finish_checked = session.events.iter().any(
-            |event| matches!(&event.kind, EventKind::Nudge { reason, .. } if reason == FINISH_CHECK_REASON),
-        );
+        // A new user task gets its own verification opportunity. Earlier tool
+        // use in a resumed conversation must not trigger a check on a plain answer.
+        let mut used_tools = false;
+        let mut finish_checked = false;
         let mut reviewed = session.events.iter().any(|event| match &event.kind {
             EventKind::Nudge { reason, .. } => reason == REVIEW_REASON,
             EventKind::Verification { output, .. } => output.starts_with(REVIEW_REASON),
@@ -748,6 +749,16 @@ impl<'a> Agent<'a> {
             }
             if let Some(cost) = self.profile.cost(&reply.usage) {
                 spent += cost.total;
+            }
+            // Replay providers require an object, even for rejected calls. Keep the
+            // original call id and pair it with a useful error, never execute the
+            // placeholder object or give a hook a chance to rewrite it.
+            let mut malformed = Vec::new();
+            for (i, call) in reply.tool_calls.iter_mut().enumerate() {
+                if !call.arguments.is_object() {
+                    malformed.push(i);
+                    call.arguments = serde_json::json!({});
+                }
             }
             session.record(EventKind::ModelReply {
                 request_id,
@@ -877,10 +888,7 @@ impl<'a> Agent<'a> {
                 && self.config.finish_check
                 && !finish_checked
                 && turn < self.config.max_turns
-                && transcript
-                    .items
-                    .iter()
-                    .any(|item| matches!(item, TranscriptItem::ToolResult { .. }))
+                && used_tools
             {
                 // Unattended runs end on the model's word. Its summary is often confident and
                 // wrong ("complete and verified" with a 160x error), so ask once for evidence.
@@ -987,8 +995,28 @@ impl<'a> Agent<'a> {
                     );
                     break;
                 }
-                self.dispatch(call, &mut session, &mut transcript);
+                if malformed.contains(&index) {
+                    answer(call, false,
+                        "Invalid or truncated tool arguments. Nothing ran for this call. Send a shorter, complete JSON object and split long writes into smaller steps.".into(),
+                        &mut session, &mut transcript);
+                } else {
+                    used_tools = true;
+                    self.dispatch(call, &mut session, &mut transcript);
+                }
                 self.flush(&session);
+            }
+            if malformed.len() == reply.tool_calls.len() && !self.cancelled() {
+                malformed_rounds += 1;
+                if malformed_rounds > self.config.max_retries.min(2) {
+                    session.record(EventKind::Error {
+                        message: "repeated malformed tool arguments after correction".into(),
+                    });
+                    session.record(EventKind::TurnFinished { turn });
+                    end = EndReason::Error;
+                    break;
+                }
+            } else {
+                malformed_rounds = 0;
             }
             self.adopt_context_edits(&mut transcript, snapshot_len, &mut session);
             if self.config.meter {
@@ -1951,6 +1979,84 @@ mod tests {
     }
 
     #[test]
+    fn malformed_model_calls_are_answered_without_dispatch_or_loss_of_usage() {
+        let body = serde_json::json!({
+            "choices":[{"message":{"tool_calls":[
+                {"id":"broken","function":{"name":"write_file","arguments":"{\"path\":\"cut"}},
+                {"id":"ok","function":{"name":"read_file","arguments":"{}"}}
+            ]}}],
+            "usage":{"prompt_tokens":12,"completion_tokens":6}
+        });
+        let first = crate::provider::parse_chat_response(&body.to_string()).unwrap();
+        let mut model = ScriptedModel::new(vec![first, ModelReply::text("done")]);
+        let mut executor = RecordingExecutor::new("content");
+        let run = Agent::new(
+            generic_autoregressive(),
+            LoopConfig::default(),
+            &registry(),
+            &mut model,
+            &mut executor,
+            &mut AutoApprove,
+        )
+        .run("check", "system");
+        assert_eq!(run.end, EndReason::Completed);
+        assert_eq!(run.usage.total(), 18);
+        assert_eq!(executor.calls, vec![call("ok", "read_file")]);
+        let next = &model.requests[1].transcript.items;
+        assert!(next.iter().any(
+            |item| matches!(item, TranscriptItem::Assistant { tool_calls, .. }
+            if tool_calls.len() == 2 && tool_calls[0].arguments.is_object())
+        ));
+        assert!(next.iter().any(
+            |item| matches!(item, TranscriptItem::ToolResult { call_id,ok:false,output,.. }
+            if call_id == "broken" && output.contains("complete JSON object"))
+        ));
+        assert!(next.iter().any(
+            |item| matches!(item, TranscriptItem::ToolResult { call_id,ok:true,.. }
+            if call_id == "ok")
+        ));
+    }
+
+    #[test]
+    fn malformed_rounds_stop_at_the_configured_retry_limit() {
+        let replies = (0..5)
+            .map(|n| {
+                let bad = ToolCall {
+                    arguments: serde_json::Value::Null,
+                    ..call(&format!("bad{n}"), "write_file")
+                };
+                ModelReply::default().with_tool_call(bad)
+            })
+            .collect();
+        let mut model = ScriptedModel::new(replies);
+        let mut executor = RecordingExecutor::new("unreachable");
+        let config = LoopConfig {
+            max_retries: 1,
+            ..Default::default()
+        };
+        let run = Agent::new(
+            generic_autoregressive(),
+            config,
+            &registry(),
+            &mut model,
+            &mut executor,
+            &mut AutoApprove,
+        )
+        .run("check", "system");
+        assert_eq!(run.end, EndReason::Error);
+        assert_eq!(model.requests.len(), 2);
+        assert!(executor.calls.is_empty());
+        assert_eq!(
+            run.session
+                .events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::ToolResult { ok: false, .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn compaction_uses_the_summarizer() {
         let mut tools = ToolRegistry::new();
         tools.register(
@@ -2667,6 +2773,42 @@ mod tests {
         assert!(request.contains("keep working on it rather than finishing"));
         assert_eq!(human_duration(42 * 60 + 5), "42 min");
         assert_eq!(human_duration(2 * 3600 + 5 * 60), "2 h 05 min");
+    }
+
+    #[test]
+    fn a_finish_check_belongs_to_one_user_task_in_a_resumed_session() {
+        let tools = registry();
+        let config = crate::HarnessConfig {
+            finish_check: true,
+            ..crate::HarnessConfig::guided()
+        }
+        .loop_config();
+        let read = |id| ModelReply::default().with_tool_call(call(id, "read_file"));
+        let mut model = ScriptedModel::new(vec![
+            read("one"),
+            ModelReply::text("done"),
+            ModelReply::text("verified once"),
+            ModelReply::text("plain answer"),
+            read("two"),
+            ModelReply::text("done"),
+            ModelReply::text("verified twice"),
+        ]);
+        let mut executor = RecordingExecutor::new("ok");
+        let mut approvals = AutoApprove;
+        let mut agent = Agent::new(
+            generic_autoregressive(),
+            config,
+            &tools,
+            &mut model,
+            &mut executor,
+            &mut approvals,
+        );
+        let first = agent.run("first task", "sys");
+        assert_eq!(first.final_text, "verified once");
+        let plain = agent.resume(first.session, "simple follow-up", "sys");
+        assert_eq!(plain.final_text, "plain answer");
+        let second = agent.resume(plain.session, "another task", "sys");
+        assert_eq!(second.final_text, "verified twice");
     }
 
     #[test]

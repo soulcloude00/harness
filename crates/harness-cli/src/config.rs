@@ -39,6 +39,9 @@ pub struct UserConfig {
     /// here when it adopts a better harness, so improvements are kept per model.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harness: BTreeMap<String, String>,
+    /// Only an automatic adoption can create an undo point.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub previous_harness: BTreeMap<String, HarnessUndo>,
     /// Reasoning effort per `endpoint/model` (unset: the provider's default).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effort: BTreeMap<String, String>,
@@ -54,10 +57,42 @@ pub struct UserConfig {
     pub sidekick: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarnessUndo {
+    pub installed: String,
+    pub previous: String,
+}
+
 /// Effort levels, lowest first.
 pub const EFFORTS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max"];
 
 impl UserConfig {
+    pub fn adopt_harness(&mut self, key: String, previous: String, installed: String) {
+        self.harness.insert(key.clone(), installed.clone());
+        self.previous_harness.insert(
+            key,
+            HarnessUndo {
+                installed,
+                previous,
+            },
+        );
+    }
+
+    pub fn undo_harness(&mut self, key: &str, active: &str) -> Result<String, String> {
+        let undo = self
+            .previous_harness
+            .get(key)
+            .ok_or("no automatic adoption to undo for this model")?;
+        if undo.installed != active || self.harness.get(key) != Some(&undo.installed) {
+            return Err("the active harness has changed since the last adoption".into());
+        }
+        harness_core::HarnessConfig::load(&undo.previous)?;
+        let previous = undo.previous.clone();
+        self.harness.insert(key.to_owned(), previous.clone());
+        self.previous_harness.remove(key);
+        Ok(previous)
+    }
+
     /// Record a model as just used (front of the recent list, at most 6).
     pub fn touch_recent(&mut self, key: &str) {
         self.recent.retain(|entry| entry != key);
@@ -263,13 +298,13 @@ fn save_to(dir: &std::path::Path, config: &UserConfig) -> Result<PathBuf, String
     settings.api_key = None;
     let text =
         serde_json::to_string_pretty(&settings).map_err(|e| format!("encode config: {e}"))?;
-    std::fs::write(&path, text + "\n").map_err(|e| format!("write {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod {}: {e}", path.display()))?;
-    }
+    // A failed save must leave the user's last working harness pointer intact.
+    let temp = dir.join(harness_core::new_id(".settings"));
+    write_private(&temp, &(text + "\n"))?;
+    std::fs::rename(&temp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        format!("save {}: {e}", path.display())
+    })?;
     Ok(path)
 }
 
@@ -331,6 +366,26 @@ pub fn describe(config: &UserConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_is_per_model_persistent_and_only_applies_to_the_adopted_harness() {
+        let dir = std::env::temp_dir().join(harness_core::new_id("arh-undo"));
+        let mut settings = UserConfig::default();
+        let key = "local/a";
+        settings.adopt_harness(key.into(), "guided".into(), "candidate".into());
+        settings.harness.insert("local/b".into(), "flow".into());
+        save_to(&dir, &settings).unwrap();
+        let mut saved = load_from(&dir);
+        assert!(saved.undo_harness("local/b", "flow").is_err());
+        assert!(saved.undo_harness(key, "manual").is_err());
+        assert_eq!(saved.harness[key], "candidate");
+        assert_eq!(saved.undo_harness(key, "candidate").unwrap(), "guided");
+        assert_eq!(saved.harness["local/b"], "flow");
+        assert!(saved.undo_harness(key, "guided").is_err());
+        save_to(&dir, &saved).unwrap();
+        assert_eq!(load_from(&dir).harness[key], "guided");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn keys_never_land_in_config_json() {

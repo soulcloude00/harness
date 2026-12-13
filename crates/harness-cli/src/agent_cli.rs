@@ -130,6 +130,15 @@ pub enum ApprovalMode {
     Never,
 }
 
+/// Fixed at study start. The runtime directory is owned by the evaluator and
+/// gets cleaned up with the study, outside the user's session archive.
+#[derive(Clone, Debug)]
+pub(crate) struct Evaluation {
+    pub protected: Vec<PathBuf>,
+    pub runtime: PathBuf,
+    pub effort: Option<String>,
+}
+
 /// Agent loop and tool options shared by the UI, `-p`, `swarm`, and `evolve`.
 #[derive(Clone, Debug, Args)]
 pub struct AgentArgs {
@@ -183,6 +192,10 @@ pub struct AgentArgs {
     /// (swarm builders). Defaults to the workspace itself.
     #[arg(skip)]
     pub memory_root: Option<PathBuf>,
+    /// Evaluation only. Keep the study and suite out of sandboxed commands and
+    /// do not inherit personal hooks, skills, memory, or sub-call keys.
+    #[arg(skip)]
+    pub evaluation: Option<Evaluation>,
 }
 
 impl Default for AgentArgs {
@@ -203,6 +216,7 @@ impl Default for AgentArgs {
             cross_check: false,
             time_limit: None,
             memory_root: None,
+            evaluation: None,
         }
     }
 }
@@ -279,11 +293,13 @@ impl AgentArgs {
         {
             Some(chosen) if HarnessConfig::load(chosen).is_ok() => chosen.clone(),
             // Flow's one tool is the shell; without one, the typed tools are all there is.
-            _ if self.read_only || self.sandbox == "off" || self.sandbox == "none" => {
-                "guided".to_string()
-            }
+            _ if !self.supports_flow() => "guided".to_string(),
             _ => "flow".to_string(),
         }
+    }
+
+    pub(crate) fn supports_flow(&self) -> bool {
+        !self.read_only && !matches!(self.sandbox.as_str(), "off" | "none")
     }
 
     /// The harness config with command-line overrides applied.
@@ -313,7 +329,14 @@ impl AgentArgs {
         let mut harness = self.harness_config(spec)?;
         // Sub-calls run inside the sandbox, which cannot read stored keys. Share the key only
         // when the user opted in; otherwise don't advertise sub-calls that would fail.
-        let saved = crate::config::load();
+        let isolated = self.evaluation.is_some();
+        let saved = if isolated {
+            harness.decomposition = false;
+            harness.memory = false;
+            crate::config::UserConfig::default()
+        } else {
+            crate::config::load()
+        };
         let key = spec.api_key.clone().or_else(|| {
             spec.api_key_env
                 .as_deref()
@@ -334,8 +357,11 @@ impl AgentArgs {
         if needs_key && shared_key.is_none() && chatgpt_token.is_none() {
             harness.decomposition = false;
         }
-        let live_root = crate::config::data_dir().join("live");
-        if current_depth() == 0 {
+        let live_root = self.evaluation.as_ref().map_or_else(
+            || crate::config::data_dir().join("live"),
+            |run| run.runtime.clone(),
+        );
+        if !isolated && current_depth() == 0 {
             prune_stale(&live_root, std::time::Duration::from_secs(3 * 24 * 3600));
         }
         let live = live_root.join(new_id("run"));
@@ -345,7 +371,9 @@ impl AgentArgs {
             (harness.self_managed_context && !self.no_tools).then(|| live.join("context.json"));
         let mut env = BTreeMap::new();
         env.insert("ARH_DEPTH".to_string(), (current_depth() + 1).to_string());
-        env.insert("ARH_USAGE_FILE".to_string(), ledger.display().to_string());
+        if !isolated {
+            env.insert("ARH_USAGE_FILE".to_string(), ledger.display().to_string());
+        }
         // Fusion: sub-calls run on the sidekick model when one is set.
         let sidekick = saved
             .sidekick
@@ -360,6 +388,7 @@ impl AgentArgs {
                     env.insert("ARH_BASE_URL".to_string(), spec.base_url.clone());
                 }
             }
+            None if isolated => {}
             None => {
                 env.insert("ARH_ENDPOINT".to_string(), spec.endpoint.clone());
                 env.insert("ARH_MODEL".to_string(), spec.model.clone());
@@ -376,11 +405,14 @@ impl AgentArgs {
             env.insert("ARH_CHATGPT_ACCESS_TOKEN".to_string(), token.clone());
         }
         // Sub-calls inherit their parent's archive; otherwise it's this project's sessions.
-        let archive = harness.memory.then(|| self.archive_dir(root));
+        let archive = (harness.memory && !isolated).then(|| self.archive_dir(root));
         if let Some(dir) = &archive {
             env.insert("ARH_ARCHIVE".to_string(), dir.display().to_string());
         }
-        let read_deny = crate::config::secret_paths();
+        let mut read_deny = crate::config::secret_paths();
+        if let Some(run) = &self.evaluation {
+            read_deny.extend(run.protected.iter().cloned());
+        }
         let (mut tools, mut executor) = if self.no_tools {
             (ToolRegistry::new(), ToolRouter::new())
         } else {
@@ -399,7 +431,7 @@ impl AgentArgs {
         };
         let mut system = harness.system_prompt(root);
         // Skills (SKILL.md folders, the format other agents use): listed here, loaded on demand.
-        if !self.no_tools {
+        if !self.no_tools && !isolated {
             let skills =
                 harness_core::skills::discover(root, crate::config::user_home().as_deref());
             let guided = harness.mode == harness_core::HarnessMode::Guided;
@@ -451,7 +483,14 @@ impl AgentArgs {
             std::slice::from_ref(&live),
             live.join("hooks"),
             // Hooks people already wrote for Claude Code (and arh's own hooks.json).
-            harness_core::claude_hooks::HookSet::load(root, crate::config::user_home().as_deref()),
+            if isolated {
+                harness_core::claude_hooks::HookSet::default()
+            } else {
+                harness_core::claude_hooks::HookSet::load(
+                    root,
+                    crate::config::user_home().as_deref(),
+                )
+            },
         )?;
         if let Some(text) = hooks.as_mut().and_then(|runtime| runtime.bootstrap()) {
             system.push_str("\n\n");
@@ -463,10 +502,13 @@ impl AgentArgs {
         };
         let mut generation = GenerationRequest::autoregressive();
         generation.stop.max_tokens = harness.max_tokens;
-        generation.sampling.reasoning_effort = saved
-            .effort
-            .get(&crate::config::harness_key(&spec.endpoint, &spec.model))
-            .cloned();
+        generation.sampling.reasoning_effort = match &self.evaluation {
+            Some(run) => run.effort.clone(),
+            None => saved
+                .effort
+                .get(&crate::config::harness_key(&spec.endpoint, &spec.model))
+                .cloned(),
+        };
         // Without this, adapters never send tool schemas and the model cannot call anything.
         if !tools.is_empty() {
             generation.tool_protocol = ToolProtocol::NativeJson;

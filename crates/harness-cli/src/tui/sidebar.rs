@@ -371,12 +371,68 @@ pub(super) fn change_line(
     )
 }
 
+/// Use the illustration's space for live evidence while a search runs. The
+/// conversation, input and context rows keep their normal widths.
+fn search(job: &super::app::ImproveJob, width: usize, t: Theme) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(t.dim);
+    let mut lines = vec![line_with_end(
+        heading(
+            if job.compare {
+                "Comparison"
+            } else {
+                "Harness search"
+            },
+            t,
+        )
+        .spans,
+        vec![Span::styled("status ↗", dim)],
+        width,
+    )];
+    if let Some((id, name, total, done, passed)) = &job.evaluating {
+        lines.push(pair(
+            &format!("{} {id}", job.split),
+            format!("{done}/{total}"),
+            width,
+            t,
+        ));
+        let filled = (*done as usize * width) / (*total as usize).max(1);
+        let filled = filled.min(width);
+        lines.push(Line::from(vec![
+            Span::styled("━".repeat(filled), Style::default().fg(t.accent)),
+            Span::styled("─".repeat(width - filled), Style::default().fg(t.border)),
+        ]));
+        let counts = format!("{passed}✓  {}✗", done.saturating_sub(*passed));
+        lines.push(pair(
+            &clip_width(name, width.saturating_sub(counts.len() + 1)),
+            counts,
+            width,
+            t,
+        ));
+    } else {
+        let phase = if job.phase.is_empty() {
+            "starting"
+        } else {
+            &job.phase
+        };
+        lines.push(Line::styled(clip_width(phase, width), dim));
+    }
+    if let Some((round, total)) = job.round {
+        lines.push(pair("Proposal round", format!("{round}/{total}"), width, t));
+    }
+    let usage = job.usage.live_totals();
+    if !usage.is_empty() {
+        lines.push(Line::styled(clip_width(&usage, width), dim));
+    }
+    lines.push(Line::default());
+    lines
+}
+
 fn session(frame: &mut Frame, app: &mut App, area: Rect, single: bool) {
     let t = app.theme;
     let dim = Style::default().fg(t.dim);
     let width = area.width as usize;
     let mut y = area.y;
-    if area.height >= 31 && t.illustrated() {
+    if area.height >= 31 && t.illustrated() && app.improve.is_none() {
         let height = (area.width / 5).clamp(5, 9);
         dusk::draw(frame, Rect::new(area.x, y, area.width, height), 0, t);
         y += height + 1;
@@ -391,6 +447,13 @@ fn session(frame: &mut Frame, app: &mut App, area: Rect, single: bool) {
         ),
         Line::default(),
     ];
+    if let Some(job) = &app.improve {
+        app.side_rows.push((
+            row(area, y + lines.len() as u16),
+            Action::Command("improve status"),
+        ));
+        lines.extend(search(job, width, t));
+    }
     if let Some((used, limit)) = app.context.filter(|&(_, n)| n > 0) {
         let fraction = (used as f64 / limit as f64).clamp(0., 1.);
         let filled = (fraction * width as f64).round() as usize;
@@ -470,7 +533,14 @@ fn session(frame: &mut Frame, app: &mut App, area: Rect, single: bool) {
             "review",
         );
     }
-    if single {
+    if let Some(job) = &app.improve {
+        let (label, command) = if job.compare {
+            ("Compare scores", "improve status")
+        } else {
+            ("Search insights", "improve insights")
+        };
+        button(frame, app, row(area, limit + 3), label, "↗", command);
+    } else if single {
         button(
             frame,
             app,

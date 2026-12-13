@@ -25,6 +25,10 @@ pub struct SuiteTask {
     /// Workspace files to create before the run, path -> content.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
+    /// When supplied, only these relative files are transferred to a pristine check workspace.
+    /// This lets a suite expose tests for development without letting edits change the judge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editable_files: Option<Vec<String>>,
     /// Shell command run in the workspace after the agent finishes; exit 0 means solved.
     pub check: String,
     /// `search` (used for selection) or `test` (held out until the end).
@@ -40,6 +44,11 @@ fn default_split() -> String {
 pub fn load_suite(path: &Path) -> Result<Vec<SuiteTask>, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    parse_suite(path, &text)
+}
+
+/// Validate a suite before it is saved or any agent is started.
+pub fn parse_suite(path: &Path, text: &str) -> Result<Vec<SuiteTask>, String> {
     let mut tasks = Vec::new();
     for (number, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -55,8 +64,32 @@ pub fn load_suite(path: &Path) -> Result<Vec<SuiteTask>, String> {
                 number + 1
             ));
         }
-        for file in task.files.keys() {
-            if file.starts_with('/') || file.split('/').any(|part| part == "..") {
+        // IDs become trace and check filenames. Reject aliases even on case-insensitive disks.
+        if task.id.is_empty()
+            || task.id.len() > 160
+            || task.id.starts_with('.')
+            || !task
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(format!(
+                "{}:{}: invalid task id",
+                path.display(),
+                number + 1
+            ));
+        }
+        if task.check.trim().is_empty() {
+            return Err(format!("task {}: empty check", task.id));
+        }
+        for file in task
+            .files
+            .keys()
+            .chain(task.editable_files.iter().flatten())
+        {
+            if file.contains(['\\', '\0', ':'])
+                || file.split('/').any(|part| matches!(part, "" | "." | ".."))
+            {
                 return Err(format!(
                     "task {}: file path `{file}` escapes the workspace",
                     task.id
@@ -65,7 +98,10 @@ pub fn load_suite(path: &Path) -> Result<Vec<SuiteTask>, String> {
         }
         tasks.push(task);
     }
-    let mut ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
+    let mut ids: Vec<_> = tasks
+        .iter()
+        .map(|task| task.id.to_ascii_lowercase())
+        .collect();
     ids.sort_unstable();
     if ids.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err("task ids must be unique".into());
@@ -82,10 +118,19 @@ pub struct RunRecord {
     pub end: String,
     pub turns: usize,
     pub tokens: u64,
+    /// The token total is a lower bound if even one reply omitted usage.
+    #[serde(default)]
+    pub incomplete_usage: bool,
     pub cost: Option<f64>,
     pub seconds: f64,
     /// Trace file, relative to the candidate directory.
     pub trace: String,
+}
+
+impl RunRecord {
+    pub fn metered(&self) -> bool {
+        self.tokens > 0 && !self.incomplete_usage
+    }
 }
 
 /// Evaluator-written scores for one candidate on one split.
@@ -133,7 +178,13 @@ impl CandidateScore {
         self.runs.iter().map(|run| run.tokens).sum()
     }
 
+    /// Only complete token totals can establish an efficiency win.
+    pub fn metered_tokens(&self) -> Option<u64> {
+        (!self.runs.is_empty() && self.runs.iter().all(RunRecord::metered)).then(|| self.tokens())
+    }
+
     pub fn cost(&self) -> Option<f64> {
+        self.metered_tokens()?;
         self.runs.iter().map(|run| run.cost).sum()
     }
 
@@ -141,10 +192,11 @@ impl CandidateScore {
         self.runs.iter().map(|run| run.seconds).sum()
     }
 
-    /// Tokens per solved run; `None` when nothing was solved.
+    /// Tokens per solved run. None for missing usage or zero solves.
     pub fn tokens_per_success(&self) -> Option<f64> {
         let solved = self.runs.iter().filter(|run| run.passed).count();
-        (solved > 0).then(|| self.tokens() as f64 / solved as f64)
+        let total = self.metered_tokens()?;
+        (solved > 0).then(|| total as f64 / solved as f64)
     }
 }
 
@@ -153,14 +205,19 @@ fn mean(values: impl Iterator<Item = f64>) -> f64 {
     if count == 0 { 0.0 } else { sum / count as f64 }
 }
 
+fn token_rank(score: &CandidateScore) -> u64 {
+    score.metered_tokens().unwrap_or(u64::MAX)
+}
+
 /// Candidates not dominated on (higher pass rate, fewer tokens). Ties keep both.
+/// An unmetered result cannot displace a measured one on token usage.
 pub fn pareto_front(scores: &[CandidateScore]) -> Vec<String> {
     let dominated = |a: &CandidateScore| {
         scores.iter().any(|b| {
             b.candidate != a.candidate
                 && b.pass_rate() >= a.pass_rate()
-                && b.tokens() <= a.tokens()
-                && (b.pass_rate() > a.pass_rate() || b.tokens() < a.tokens())
+                && token_rank(b) <= token_rank(a)
+                && (b.pass_rate() > a.pass_rate() || token_rank(b) < token_rank(a))
         })
     };
     scores
@@ -177,7 +234,7 @@ pub fn frontier_markdown(scores: &[CandidateScore], notes: &BTreeMap<String, Str
     sorted.sort_by(|a, b| {
         b.pass_rate()
             .total_cmp(&a.pass_rate())
-            .then_with(|| a.tokens().cmp(&b.tokens()))
+            .then_with(|| token_rank(a).cmp(&token_rank(b)))
     });
     let mut out = String::from(
         "| candidate | frontier | pass | pass^k | runs | tokens | tokens/solve | cost | notes |\n\
@@ -195,7 +252,9 @@ pub fn frontier_markdown(scores: &[CandidateScore], notes: &BTreeMap<String, Str
             score.pass_rate() * 100.0,
             score.pass_pow_k() * 100.0,
             score.attempts(),
-            score.tokens(),
+            score
+                .metered_tokens()
+                .map_or_else(|| "—".into(), |t| t.to_string()),
             score
                 .tokens_per_success()
                 .map_or_else(|| "—".to_string(), |t| format!("{t:.0}")),
@@ -223,6 +282,7 @@ mod tests {
             end: "completed".into(),
             turns: 1,
             tokens,
+            incomplete_usage: false,
             cost: None,
             seconds: 1.0,
             trace: String::new(),
@@ -254,6 +314,19 @@ mod tests {
         assert_eq!(s.tokens(), 600);
         assert_eq!(s.tokens_per_success(), Some(200.0));
         assert_eq!(s.cost(), None);
+    }
+
+    #[test]
+    fn missing_usage_is_not_an_efficiency_win() {
+        let a = score("known", vec![run("a", true, 200), run("b", true, 500)]);
+        let mut b = score("unknown", vec![run("a", true, 100), run("b", true, 0)]);
+        assert_eq!(b.metered_tokens(), None);
+        b.runs[1].tokens = 10;
+        b.runs[1].incomplete_usage = true;
+        assert_eq!(b.metered_tokens(), None);
+        assert_eq!(b.tokens_per_success(), None);
+        assert_eq!(b.cost(), None);
+        assert_eq!(pareto_front(&[a, b]), ["known"]);
     }
 
     #[test]
@@ -289,5 +362,27 @@ mod tests {
         )
         .unwrap();
         assert!(load_suite(&path).unwrap_err().contains("escapes"));
+        for id in ["", ".", "..", "../task", "/tmp/a", "a/b", "a\\b", "a\nb"] {
+            let line = serde_json::json!({"id":id, "prompt":"try", "check":"false"});
+            std::fs::write(&path, line.to_string()).unwrap();
+            assert!(load_suite(&path).is_err(), "{id:?}");
+        }
+        for file in [
+            "",
+            "../outside",
+            "./b",
+            "/absolute",
+            "a//b",
+            "C:\\x",
+            "dir/",
+        ] {
+            let line = serde_json::json!({"id":"safe", "prompt":"try", "editable_files":[file], "check":"false"});
+            std::fs::write(&path, line.to_string()).unwrap();
+            assert!(load_suite(&path).is_err(), "{file:?}");
+        }
+        let task = |id| serde_json::json!({"id":id,"prompt":"try","check":"false"});
+        std::fs::write(&path, format!("{}\n{}", task("Test"), task("test"))).unwrap();
+        assert!(load_suite(&path).unwrap_err().contains("unique"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

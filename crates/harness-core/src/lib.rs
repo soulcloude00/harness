@@ -14,6 +14,7 @@ pub mod evolve;
 pub mod gemini;
 pub mod generation;
 pub mod harness_config;
+pub mod improvement;
 pub mod memory;
 pub mod meta;
 pub mod metrics;

@@ -17,11 +17,25 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 TASKS = []
 
+# The checker starts from the original tree and imports only these solution files.
+# Keep tests, benchmark drivers, sales data, and search fixtures outside this list.
+OUTPUTS = {
+    "data-aggregation": ["summary.json"],
+    "find-the-constant": ["ANSWER.txt"],
+}
+
+
+def editable_files(task_id, files):
+    if task_id in OUTPUTS:
+        return OUTPUTS[task_id]
+    return sorted(p for p in files if p.endswith((".py", ".json"))
+                  and not os.path.basename(p).startswith(("test_", "check_", "bench.")))
+
 
 def task(id, split, prompt, files, check, solution):
     TASKS.append(
         {"id": id, "split": split, "prompt": prompt, "files": files, "check": check,
-         "_solution": solution}
+         "editable_files": editable_files(id, files), "_solution": solution}
     )
 
 
@@ -654,7 +668,17 @@ def main():
             materialise(t, d)
             before = check(t, d)
             solve(t, d)
-            after = check(t, d)
+            # Exercise the same clean-workspace transfer as the CLI.
+            with tempfile.TemporaryDirectory() as clean:
+                materialise(t, clean)
+                for path in t["editable_files"]:
+                    src, dest = os.path.join(d, path), os.path.join(clean, path)
+                    if os.path.exists(src):
+                        with open(src, "rb") as source, open(dest, "wb") as target:
+                            target.write(source.read())
+                    elif os.path.isfile(dest):
+                        os.remove(dest)
+                after = check(t, clean)
         status = "ok" if (not before and after) else "BROKEN"
         ok &= status == "ok"
         print(f"{t['id']:<24} starts failing: {not before!s:<5} reference passes: {after!s:<5} {status}")

@@ -1,15 +1,20 @@
 # Benchmarks
 
-`flow` is the harness formerly called `freehand`; older tables use the old name.
+An attempt starts in a fresh task directory. The evaluator runs an executable check and
+counts a solve only when it exits zero. The bundled suites declare which files carry into
+a clean check directory. See [the evaluation protocol](IMPROVEMENT.md) for promotion rules,
+token accounting and limits. Results below apply to the listed models, budgets and suites.
 
-How the harness performs, measured with its own evaluator: real task workspaces, a sandboxed
-agent run, and an immutable shell `check` that decides success. Numbers are from one model on
-one machine; rerun them for yours (commands below).
+Older experiments call `flow` by its previous name, `freehand`. They predate the clean
+solution overlay and the current search protocol. Treat them as historical measurements.
 
 ## Suites
 
-- `examples/suites/coding.jsonl`: six small coding tasks (the `/improve` default).
-- `examples/suites/hard.jsonl`: thirteen tasks that stress the harness rather than the model:
+- `examples/suites/coding.jsonl` contains four search and two held-out coding tasks.
+- `examples/suites/transfer.jsonl` contains four search and four held-out tasks. Its starter
+  files pass a visible example while failing additional edge cases. Use `/improve challenge`
+  to test this suite independently of the current project's suite.
+- `examples/suites/hard.jsonl` contains the thirteen tasks below.
 
 | Task | Harness capability under stress |
 |---|---|
@@ -27,8 +32,63 @@ one machine; rerun them for yours (commands below).
 | expression-parser | precedence, right-associativity, unary minus, error positions (20 cases) |
 | lru-ttl-cache | LRU eviction with per-entry TTL and an injectable clock: edge cases |
 
-Every task is verified fair by `examples/suites/gen_hard.py`: it fails on the starting files
-and passes with a reference solution.
+The generators for the hard and transfer suites check that each starting implementation
+fails its full check and that a reference solution passes. The transfer generator also
+requires the starter to pass the visible example.
+
+## Local Qwen3-4B pilot
+
+On `coding.jsonl` the search nominated a change to `guided` that enabled `finish_check`.
+This candidate cleared both validation stages against the configured incumbent, `flow`.
+Here are solves and total task tokens for each phase. A dash means the candidate did
+not advance to that phase.
+
+| Harness | Search | Fresh confirmation | Held out |
+|---|---:|---:|---:|
+| `flow` | 0/4 · 26,535 | 0/4 · 19,959 | 0/2 · 15,445 |
+| `flow` with `finish_check` | 0/4 · 51,029 | — | — |
+| `flow` with a portable Python editing hint | 0/4 · 66,282 | — | — |
+| `guided` | 3/4 · 47,729 | — | — |
+| `guided` with `finish_check` | 4/4 · 75,719 | 2/4 · 64,903 | 2/2 · 22,876 |
+| Same, plus self-managed context | 2/4 · 55,401 | — | — |
+
+The first model proposal added a verification pass. It used 59% more tokens than its parent
+on the search tasks. The second enabled self-managed context and lost two solves. The
+evaluator spent 445,878 tokens across 36 attempts, plus 13,634 tokens on two proposer runs.
+Pricing was unavailable. The headless study left the interactive harness unchanged.
+
+The challenger dropped from four solves to two on repeat. Only the incumbent and challenger
+went through confirmation. This small run cannot establish that the verification pass
+improves on `guided` alone. [Try the measured settings](../examples/harnesses/guided-verify/config.json)
+on tasks that represent your workload.
+
+### Follow-up on tool selection
+
+In a second coding study, a smaller setup exposed `read_file`, `write_file`, `list_dir` and
+`shell`, disabled decomposition, limited repeated calls and encouraged whole-file writes.
+It solved 2/4 search tasks in 37,643 tokens. The standard `guided` harness solved the same
+two in 36,158 tokens. The next prompt proposal solved 1/4 and earned zero search reward.
+Both `guided` and the proposal passed the two held-out tasks. The smaller setup did not
+advance to that split.
+
+One whole-file write discarded unrelated JSON settings. Another attempt treated identical
+edit arguments as proof that the desired code already existed, before reading it. Those
+runs motivated two tool changes. Overwriting a small JSON object now reports how many keys
+disappeared. An identical edit now checks whether the file was read and the target text
+exists before describing the failed edit. These messages do not guarantee a correct edit.
+
+### Pilot conditions
+
+- [Qwen3-4B Q4_K_M](https://huggingface.co/Qwen/Qwen3-4B-GGUF/tree/bc640142c66e1fdd12af0bd68f40445458f3869b)
+  on Apple M4 with llama.cpp 12359, one slot, 16,384 context, server seed 42, temperature
+  0.2 and reasoning disabled. Requests ran sequentially. A server seed does not guarantee
+  identical completions across requests or platforms.
+- One attempt per task per phase, ten turns per attempt, 1,024 output tokens per request,
+  Seatbelt and no shell network. The four initial rows were seeds. The proposer had two
+  rounds of one candidate each.
+- The pilot ran during development of the clean solution overlay. Later builds added
+  changed-file diagnostics and stale-file protection. Older results below used a different
+  evaluation protocol.
 
 ## Results: cyber-frost-35b (local, vLLM), December 2026
 
@@ -61,9 +121,11 @@ position-tracking bug. It then spent 35 turns debugging (down to disassembling P
 instead of rewriting 120 lines, hit the 40-turn budget, and used 458K tokens. Its sibling runs
 passed in 4 turns: pass^k exposes this kind of unreliability where pass@k hides it.
 
-The `test-first` plugin harness is guided plus a failures-only `run_tests` tool and a `verify`
-hook. It brought guided to 9/9. Freehand solved the same run in 8 turns and stayed cheapest
-overall, so on this model `/improve` would keep freehand or an evolved variant of it.
+The `test-first` plugin adds a compact `run_tests` tool and a `verify` hook to guided.
+It passed all nine evaluator checks in this run. Freehand also passed all nine and used
+fewer tokens. These scores predate a fix to the example plugin. Its verifier could lose
+a failed runner's exit code when shortening output and could skip Python tests. The
+evaluator checks are independent of that hook. This run cannot isolate the hook's effect.
 
 ## Results: SubQ Savant 1.4 (api.subq.ai), December 2026
 
@@ -94,15 +156,17 @@ near the 4M limit compacts before the server would reject a request.
 ## Reproduce
 
 ```bash
-python3 examples/suites/gen_hard.py          # regenerate and verify the suite
+python3 examples/suites/gen_hard.py
+python3 examples/suites/gen_transfer.py
 arh evolve --store /tmp/bench --suite examples/suites/hard.jsonl \
   --iterations 0 --runs 2 --seed flow --seed guided \
   --seed examples/harnesses/test-first
 arh evolve --store /tmp/bench --show         # the frontier table
 ```
 
-Use `--iterations N` instead of `0` to let the proposer search for better harnesses, which is
-what `/improve` does inside the UI.
+Use `--iterations N` for proposal rounds. Add `--incumbent flow` to repeat the nominated
+comparison on fresh attempts before the held-out check. The research command reports the
+decision. Use `/improve` in the CLI for automatic per-model adoption.
 
 Comparing agents on SubQ (needs `codex` and `opencode` on PATH and `SUBQ_API_KEY` set):
 

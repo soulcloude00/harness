@@ -61,7 +61,15 @@ pub fn completion(frame: &mut Frame, app: &mut App, input: Rect) {
     let first = start(completion.selected, total, rows);
     let dim = Style::default().fg(t.dim);
     let commands = completion.items[0].label.starts_with('/');
-    let title = if commands { " Commands " } else { " Files " };
+    let title = if completion.items[0].label.starts_with("/improve")
+        && !completion.items[0].value.starts_with('/')
+    {
+        " Harness search "
+    } else if commands {
+        " Commands "
+    } else {
+        " Files "
+    };
     let mut block = panel(t).title(Span::styled(title, Style::default().fg(t.heading)));
     if rect.width >= 32 {
         block = block.title_top(

@@ -5,6 +5,7 @@ mod app;
 mod dusk;
 mod find;
 mod home;
+mod improve;
 mod input;
 mod markdown;
 mod menu;
@@ -784,6 +785,36 @@ mod tests {
     }
 
     #[test]
+    fn return_to_latest_keeps_the_running_turn_and_the_draft() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let (mut app, _tx) = app();
+        app.editor.set("keep this draft");
+        for i in 0..60 {
+            app.push(super::transcript::Block::Assistant(format!("Answer {i}")));
+        }
+        app.running = true;
+        for (w, h) in [(20, 8), (86, 24), (178, 45)] {
+            at_size(&mut app, w, h);
+            app.on_key(KeyCode::PageUp.into());
+            let scrolled = at_size(&mut app, w, h);
+            assert!(scrolled.contains("Latest"), "{scrolled}");
+            let target = app.latest_rect;
+            assert!(!target.is_empty());
+            app.on_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: target.x + 1,
+                row: target.y,
+                modifiers: KeyModifiers::NONE,
+            });
+            assert_eq!(app.scroll, 0);
+            assert!(app.running);
+            assert_eq!(app.editor.text(), "keep this draft");
+            at_size(&mut app, w, h);
+            assert!(app.latest_rect.is_empty());
+        }
+    }
+
+    #[test]
     fn scroll_anchor_and_find_survive_new_messages_and_a_resize() {
         let (mut app, _tx) = app();
         for i in 0..50 {
@@ -971,6 +1002,34 @@ mod tests {
         enter(&mut app, "what did that print?");
         assert!(app.shell_context.is_empty());
         assert!(app.running);
+    }
+
+    #[test]
+    fn search_menu_previews_without_starting_a_run_and_preserves_arguments() {
+        let (mut app, _tx) = app();
+        app.agent.harness = Some("flow".into());
+        app.root = std::env::temp_dir().join(harness_core::new_id("search-menu"));
+        app.on_paste("/impr");
+        app.on_key(KeyCode::Tab.into());
+        let menu = at_size(&mut app, 120, 36);
+        assert!(
+            menu.contains("Harness search") && menu.contains("/improve plan"),
+            "{menu}"
+        );
+        app.on_key(KeyCode::Down.into());
+        app.on_key(KeyCode::Enter.into());
+        let preview = at_size(&mut app, 120, 36);
+        assert!(
+            preview.contains("Search preview") && preview.contains("72 task runs"),
+            "{preview}"
+        );
+        assert!(app.improve.is_none() && !app.running);
+        app.on_paste("/improve sh");
+        app.on_key(KeyCode::Enter.into());
+        assert_eq!(app.editor.text(), "/improve show ");
+        app.on_paste("c004");
+        assert_eq!(app.editor.text(), "/improve show c004");
+        assert!(app.completion.is_none());
     }
 
     #[test]

@@ -41,7 +41,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/improve",
-        "Improve the harness itself: prompts, tools, hooks (status · show <id> · history · init · stop)",
+        "Run a harness search · Tab for preview and options",
     ),
     ("/key", "Store an API key for this endpoint"),
     (
@@ -218,14 +218,38 @@ enum Role {
     Summary(Vec<usize>),
 }
 
+/// The pipe is owned by the TUI. Closing it cancels even an in-flight HTTP call.
+/// A pending stop also applies if the child has not finished starting yet.
+#[derive(Default)]
+struct SearchControl {
+    stopped: bool,
+    pipe: Option<std::process::ChildStdin>,
+}
+
+impl SearchControl {
+    fn stop(&mut self) {
+        self.stopped = true;
+        self.pipe.take();
+    }
+}
+
 /// A background self-improvement search.
 pub struct ImproveJob {
     pub started: Instant,
     /// The one-line summary shown under the chat.
     pub status: String,
-    pub pid: Arc<Mutex<Option<u32>>>,
+    control: Arc<Mutex<SearchControl>>,
     pub store: PathBuf,
+    pub compare: bool,
     pub has_test: bool,
+    endpoint: String,
+    model: String,
+    base_url: String,
+    incumbent: String,
+    batch: String,
+    decision: Option<serde_json::Value>,
+    pub(super) usage: crate::evolve::SearchUsage,
+    pub(super) split: String,
     /// What the search is doing now, in words.
     pub phase: String,
     pub round: Option<(u64, u64)>,
@@ -242,19 +266,33 @@ pub struct ImproveJob {
 
 impl ImproveJob {
     fn refresh_status(&mut self) {
+        if self.control.lock().is_ok_and(|state| state.stopped) {
+            self.evaluating = None;
+            self.phase = "stopping".into();
+            self.status = "stopping".into();
+            return;
+        }
         let mut parts = Vec::new();
         if let Some((round, rounds)) = self.round {
             parts.push(format!("round {round}/{rounds}"));
         }
         match &self.evaluating {
             Some((id, name, total, done, passed)) => {
-                parts.push(format!("scoring {id} {name} {done}/{total}"));
+                parts.push(format!(
+                    "{} {id} {done}/{total} · {}",
+                    self.split,
+                    clip(name, 22)
+                ));
                 if *done > 0 {
                     parts.push(format!("{passed}✓ {}✗", done - passed));
                 }
             }
             None if !self.phase.is_empty() => parts.push(self.phase.clone()),
             None => {}
+        }
+        let usage = self.usage.live_totals();
+        if !usage.is_empty() {
+            parts.push(usage);
         }
         if !parts.is_empty() {
             self.status = parts.join(" · ");
@@ -413,6 +451,8 @@ pub struct App {
     pub selection: Option<Selection>,
     /// Transcript geometry from the last frame: screen rect and first content row.
     pub view_rect: ratatui::layout::Rect,
+    /// The return-to-live control, only while painted in the status line.
+    pub latest_rect: ratatui::layout::Rect,
     pub view_start: usize,
     /// Capture the mouse (wheel scroll and in-app selection) instead of leaving it to the
     /// terminal. The event loop applies changes.
@@ -500,6 +540,7 @@ impl App {
             agent,
             selection: None,
             view_rect: ratatui::layout::Rect::default(),
+            latest_rect: ratatui::layout::Rect::default(),
             view_start: 0,
             mouse_capture: true,
             ctrl_c_at: None,
@@ -523,7 +564,7 @@ impl App {
             .tools
             .as_deref()
             .and_then(ToolDisplay::parse)
-            .unwrap_or(ToolDisplay::Full);
+            .unwrap_or(ToolDisplay::Compact);
         self.animations = ui.animations.unwrap_or(true);
         self.smooth = ui.smooth_streaming.unwrap_or(true);
         self.mouse_capture = ui.mouse.unwrap_or(true);
@@ -1868,7 +1909,7 @@ impl App {
                 if self.running {
                     self.interrupt();
                 } else if self.scroll > 0 {
-                    self.scroll = 0;
+                    self.follow_latest();
                 }
             }
             KeyCode::Enter if shift || alt => self.editor.insert("\n"),
@@ -1891,7 +1932,7 @@ impl App {
                 self.view_rect.height.saturating_sub(2).max(1) as usize,
             ),
             KeyCode::Home if ctrl => self.scroll = usize::MAX,
-            KeyCode::End if ctrl => self.scroll = 0,
+            KeyCode::End if ctrl => self.follow_latest(),
             KeyCode::Up => {
                 if self.editor.on_first_line() {
                     self.editor.history_prev();
@@ -2051,6 +2092,13 @@ impl App {
         }
     }
 
+    fn follow_latest(&mut self) {
+        self.scroll = 0;
+        self.anchor = None;
+        self.jump_to = None;
+        self.selection = None;
+    }
+
     // ── mouse selection ──────────────────────────────────────────────
 
     /// Map a screen cell to transcript content coordinates, clamped to the transcript area.
@@ -2145,6 +2193,13 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+        if self.scroll > 0
+            && event.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.latest_rect.contains((event.column, event.row).into())
+        {
+            self.follow_latest();
             return;
         }
         let rect = self.view_rect;
@@ -2258,6 +2313,10 @@ impl App {
                     ..Default::default()
                 })
                 .collect()
+        } else if start == "/improve ".len()
+            && self.editor.text().strip_prefix("/improve ") == Some(token.as_str())
+        {
+            super::improve::choices(&token, self.improve.is_some())
         } else if let Some(query) = token.strip_prefix('@') {
             let query = query.to_lowercase();
             let mut scored: Vec<(i64, &String)> = self
@@ -2289,11 +2348,13 @@ impl App {
         let Some(item) = completion.items.get(completion.selected) else {
             return;
         };
-        let is_command = item.value.starts_with('/');
+        let is_command = item.label.starts_with('/') && !item.value.starts_with('@');
         self.editor.replace_token(&item.value);
         // Enter on a command runs it; commands that need an argument open a picker instead.
-        if is_command && submit_commands {
+        if is_command && submit_commands && item.label != "/improve show" {
             self.submit();
+        } else if item.value == "/improve " {
+            self.refresh_completion();
         }
     }
 
@@ -2501,16 +2562,15 @@ impl App {
                 "init" => self.improve_init(),
                 "status" | "board" | "scores" => self.improve_status(),
                 "history" | "log" => self.improve_history(),
+                "insights" => match crate::evolve::insights(&self.improve_store()) {
+                    Ok(text) => self.push(Block::Output(text)),
+                    Err(error) => self.notice(Notice::Error, error),
+                },
+                "rollback" => self.rollback_improvement(),
                 _ if arg.starts_with("show ") => self.improve_show(arg[5..].trim()),
-                "" => self.start_improve(2),
-                n => match n.parse::<usize>() {
-                    Ok(iterations) if (1..=20).contains(&iterations) => {
-                        self.start_improve(iterations);
-                    }
-                    _ => self.notice(
-                        Notice::Warn,
-                        "usage: /improve [iterations 1-20] | /improve stop",
-                    ),
+                other => match super::improve::Search::parse(other) {
+                    Ok(request) => self.start_improve(request),
+                    Err(usage) => self.notice(Notice::Warn, usage),
                 },
             },
             "key" => self.set_key(arg),
@@ -2818,6 +2878,7 @@ impl App {
         }
         let key = config::harness_key(&self.spec.endpoint, &self.spec.model);
         let mut saved = config::load();
+        saved.previous_harness.remove(&key);
         match &choice {
             Some(spec) => {
                 saved.harness.insert(key, spec.clone());
@@ -2856,8 +2917,8 @@ impl App {
                 ..Default::default()
             },
         ];
-        let store = config::evolve_store(&self.spec.endpoint, &self.spec.model);
-        for info in crate::evolve::candidates(&store) {
+        let root = config::evolve_store(&self.spec.endpoint, &self.spec.model);
+        for info in crate::evolve::candidates(&crate::evolve::active_store(&root)) {
             items.push(Item {
                 label: info.label(),
                 detail: clip(&info.config.notes.replace('\n', " "), 80),
@@ -2889,90 +2950,113 @@ impl App {
     }
 
     /// Start a background harness search for the current model (Meta-Harness RSI).
-    fn start_improve(&mut self, iterations: usize) {
-        if self.improve.is_some() {
+    fn start_improve(&mut self, request: super::improve::Search) {
+        if self.improve.is_some() && !request.preview {
             self.flash("an improvement run is already going (/improve stop)");
             return;
         }
         let store = config::evolve_store(&self.spec.endpoint, &self.spec.model);
-        if let Err(error) = std::fs::create_dir_all(&store) {
-            self.notice(
-                Notice::Error,
-                format!("create {}: {error}", store.display()),
-            );
-            return;
-        }
-        let project_suite = self.root.join(".arh").join("suite.jsonl");
-        if !project_suite.exists() && !on_path("python3") {
-            self.notice(
-                Notice::Warn,
-                "the bundled task suite needs python3, which is not on PATH. Run /improve init \
-                 to create a suite for this project with checks that fit your toolchain.",
-            );
-            return;
-        }
-        let (suite, suite_label) = if project_suite.exists() {
-            (project_suite.clone(), project_suite.display().to_string())
-        } else {
-            let bundled = store.join("bundled-suite.jsonl");
-            if let Err(error) = std::fs::write(&bundled, crate::evolve::BUNDLED_SUITE) {
-                self.notice(Notice::Error, error.to_string());
+        let suite = match super::improve::Suite::select(&self.root, &store, request.challenge) {
+            Ok(suite) => suite,
+            Err(error) => {
+                self.notice(Notice::Error, error);
                 return;
             }
-            (bundled, "the bundled coding suite".to_string())
         };
-        let has_test = std::fs::read_to_string(&suite)
-            .map(|text| text.contains("\"split\": \"test\"") || text.contains("\"split\":\"test\""))
-            .unwrap_or(false);
+        let current = self.current_harness().harness_spec(&self.spec);
+        let iterations = request.rounds;
+        if request.preview {
+            match harness_core::HarnessConfig::load(&current) {
+                Ok(config) => {
+                    self.push(Block::Output(suite.preview(&request, &config, &self.agent)))
+                }
+                Err(error) => self.notice(Notice::Error, error),
+            }
+            return;
+        }
+        if let Some(contents) = suite.bundled {
+            if !on_path("python3") {
+                self.notice(Notice::Warn,
+                    "The bundled suite needs python3. Use /improve init to make a project suite with your own checks.");
+                return;
+            }
+            if let Err(error) =
+                std::fs::create_dir_all(&store).and_then(|()| std::fs::write(&suite.path, contents))
+            {
+                self.notice(Notice::Error, format!("save bundled suite · {error}"));
+                return;
+            }
+        }
+        let purpose = if request.compare {
+            "Every harness gets fresh attempts. Your active harness stays in place.".to_string()
+        } else if suite.has_test() {
+            format!("{iterations} proposal round(s). A verified winner switches in automatically.")
+        } else {
+            format!(
+                "{iterations} proposal round(s). Scores only because the suite has no held-out tasks."
+            )
+        };
+        let suite_label = suite.label;
         let mut args: Vec<String> = vec![
             "evolve".into(),
             "--store".into(),
             store.display().to_string(),
             "--suite".into(),
-            suite.display().to_string(),
-            "--iterations".into(),
-            iterations.to_string(),
-            "--candidates".into(),
-            "2".into(),
+            suite.path.display().to_string(),
             "--runs".into(),
-            "2".into(),
+            super::improve::RUNS.to_string(),
             "--jobs".into(),
-            "4".into(),
-            "--max-turns".into(),
-            "30".into(),
+            if matches!(self.spec.endpoint.as_str(), "local" | "ollama") {
+                "1"
+            } else {
+                "4"
+            }
+            .into(),
             "--endpoint".into(),
             self.spec.endpoint.clone(),
             "--model".into(),
             self.spec.model.clone(),
             "--base-url".into(),
             self.spec.base_url.clone(),
+            "--profile".into(),
+            self.profile.id.clone(),
             "--events".into(),
         ];
-        // Seed with both presets and whatever this model runs today.
-        let current = self.current_harness().harness_spec(&self.spec);
-        args.push("--incumbent".into());
-        args.push(current.clone());
-        let mut seeds = vec!["flow".to_string(), "guided".to_string()];
-        if !seeds.contains(&current) {
-            seeds.push(current);
+        if request.compare {
+            args.push("--compare".into());
+        } else {
+            args.extend([
+                "--iterations".into(),
+                iterations.to_string(),
+                "--candidates".into(),
+                super::improve::CANDIDATES.to_string(),
+            ]);
         }
-        for seed in seeds {
-            args.push("--seed".into());
-            args.push(seed);
-        }
-        let pid = Arc::new(Mutex::new(None));
+        args.extend(super::improve::task_flags(&self.agent));
+        args.extend(super::improve::auth_flags(&self.spec));
+        args.extend(["--incumbent".into(), current.clone()]);
+        let control = Arc::new(Mutex::new(SearchControl::default()));
         let tx = self.misc_tx.clone();
-        let job_pid = Arc::clone(&pid);
+        let job_control = Arc::clone(&control);
         std::thread::spawn(move || {
-            let result = run_improve(&args, &job_pid, &tx);
+            let result = run_improve(&args, job_control, &tx);
             let _ = tx.send(Misc::ImproveDone(result));
         });
         self.improve = Some(ImproveJob {
             started: Instant::now(),
             status: "starting".into(),
-            pid,
+            control,
             store,
-            has_test,
+            compare: request.compare,
+            has_test: false,
+            endpoint: self.spec.endpoint.clone(),
+            model: self.spec.model.clone(),
+            base_url: self.spec.base_url.clone(),
+            incumbent: current,
+            batch: String::new(),
+            decision: None,
+            usage: Default::default(),
+            split: String::new(),
             phase: String::new(),
             round: None,
             evaluating: None,
@@ -2981,27 +3065,27 @@ impl App {
             scores: BTreeMap::new(),
             structured: false,
         });
+        let mode = if request.compare {
+            "Harness comparison"
+        } else {
+            "Harness search"
+        };
         self.push(Block::Output(format!(
-            "**Improving the harness** for `{}` on {suite_label}: {iterations} round(s) of \
-             proposals, each scored by running real tasks. You can keep working; the result \
-             is adopted only if it is at least as reliable, clearly better, and holds up on \
-             held-out tasks. `/improve stop` cancels.",
+            "**{mode}** · `{}` · {suite_label}\n\n\
+             {purpose} `/improve status` shows scores. `/improve stop` cancels.",
             self.spec.model
         )));
     }
 
     fn stop_improve(&mut self) {
-        let Some(job) = &self.improve else {
+        let Some(job) = &mut self.improve else {
             self.notice(Notice::Info, "no improvement run is active");
             return;
         };
-        if let Ok(pid) = job.pid.lock()
-            && let Some(pid) = *pid
-        {
-            let _ = std::process::Command::new("kill")
-                .arg(pid.to_string())
-                .status();
+        if let Ok(mut control) = job.control.lock() {
+            control.stop();
         }
+        job.refresh_status();
         self.flash("stopping the improvement run");
     }
 
@@ -3009,7 +3093,22 @@ impl App {
         let Some(job) = self.improve.take() else {
             return;
         };
-        let minutes = job.started.elapsed().as_secs() / 60;
+        let elapsed = job.started.elapsed().as_secs();
+        let minutes = elapsed / 60;
+        let seconds = elapsed % 60;
+        if job.control.lock().map_or(true, |control| control.stopped) {
+            let usage = job.usage.live_totals();
+            let detail = if usage.is_empty() {
+                String::new()
+            } else {
+                format!(" · {usage}")
+            };
+            self.notice(
+                Notice::Info,
+                format!("Search stopped. Kept your harness and completed scores{detail}"),
+            );
+            return;
+        }
         match result {
             Ok(true) => {}
             Ok(false) => {
@@ -3021,18 +3120,66 @@ impl App {
                 return;
             }
         }
-        let frontier = std::fs::read_to_string(job.store.join("frontier.md")).unwrap_or_default();
-        let infos = crate::evolve::candidates(&job.store);
-        let current = self
-            .current_harness()
-            .harness_config(&self.spec)
-            .unwrap_or_default();
-        let verdict = crate::evolve::choose_adoption(&infos, &current, job.has_test);
-        let _ = frontier;
-        let mut text = format!(
-            "**Harness search finished** ({minutes} min)\n\n```\n{}\n```\n\n",
-            improve_board(&infos, &current)
-        );
+        let store = crate::evolve::active_store(&job.store);
+        let infos = crate::evolve::candidates(&store);
+        if job.compare {
+            if job.batch.is_empty()
+                || std::fs::read_to_string(store.join("batch")).ok().as_ref() != Some(&job.batch)
+            {
+                self.notice(
+                    Notice::Warn,
+                    "The active study changed. No comparison was applied.",
+                );
+                return;
+            }
+            let usage = crate::evolve::last_usage(&store).unwrap_or_default();
+            self.push(Block::Output(format!(
+                "**Comparison finished** · {minutes}m{seconds:02}s\n\n{usage}"
+            )));
+            self.push(Block::SearchBoard(super::improve::Board::new(
+                &infos,
+                &self.improve_reference(),
+            )));
+            self.push(Block::Output("Your harness is unchanged. `/improve insights` compares tasks. `/improve show <id>` opens the checks.".into()));
+            record_improve_history(
+                &job.endpoint,
+                &job.model,
+                minutes,
+                serde_json::json!({
+                    "compared": infos.len(), "usage": usage,
+                }),
+            );
+            return;
+        }
+        let current = match harness_core::HarnessConfig::load(&job.incumbent) {
+            Ok(harness) => harness,
+            Err(error) => {
+                self.notice(
+                    Notice::Warn,
+                    format!("Kept your harness. Could not reload the original · {error}"),
+                );
+                return;
+            }
+        };
+        let verdict = if job.endpoint != self.spec.endpoint
+            || job.model != self.spec.model
+            || job.base_url != self.spec.base_url
+            || self.current_harness().harness_spec(&self.spec) != job.incumbent
+        {
+            Err("the model or active harness changed while the search was running".into())
+        } else if job.batch.is_empty()
+            || std::fs::read_to_string(store.join("batch")).ok().as_ref() != Some(&job.batch)
+        {
+            Err("the active study changed while the search was running".into())
+        } else {
+            crate::evolve::choose_adoption(&infos, &current, job.has_test)
+                .and_then(|winner| winner.verified(job.decision.as_ref(), &job.batch))
+        };
+        let mut headline = format!("**Harness search finished** · {minutes}m{seconds:02}s");
+        if let Some(summary) = crate::evolve::last_usage(&store) {
+            headline.push_str(&format!("\n\n{summary}"));
+        }
+        let mut text = String::new();
         let outcome = match verdict {
             Ok(adoption) => {
                 let changes = infos
@@ -3040,11 +3187,11 @@ impl App {
                     .find(|info| info.id == adoption.id)
                     .map(|info| info.config.changes_from(&current))
                     .unwrap_or_default();
-                match self.adopt(&adoption) {
+                match self.adopt(&adoption, &job.incumbent) {
                     Ok(path) => {
                         text.push_str(&format!(
                             "**Adopted {}** for `{}`. {}\n\nWhat changes for you:\n{}\n\nSaved \
-                             to `{}`; new turns use it now. `/harness` switches back any time.",
+                             to `{}`. New turns use it now. `/improve rollback` restores your previous harness.",
                             adoption.name,
                             self.spec.model,
                             adoption.summary,
@@ -3071,46 +3218,74 @@ impl App {
                 serde_json::json!({"kept": current.name, "reason": reason})
             }
         };
-        text.push_str("\n\n`/improve show <id>` explains any candidate · `/improve history`");
-        record_improve_history(&self.spec.endpoint, &self.spec.model, minutes, outcome);
+        text.push_str("\n\n`/improve show <id>` · `/improve insights` · `/improve history`");
+        record_improve_history(&job.endpoint, &job.model, minutes, outcome);
+        self.push(Block::Output(headline));
+        if !infos.is_empty() {
+            self.push(Block::SearchBoard(super::improve::Board::new(
+                &infos,
+                &self.improve_reference(),
+            )));
+        }
         self.push(Block::Output(text));
     }
 
-    /// Copy the winning harness folder (config plus scripts) to a stable place and make it this
-    /// model's harness.
-    fn adopt(&mut self, adoption: &crate::evolve::Adoption) -> Result<PathBuf, String> {
-        let slug: String = config::harness_key(&self.spec.endpoint, &self.spec.model)
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '.' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        let target = config::harness_dir().join(&slug);
-        let staging = config::harness_dir().join(format!(".{slug}.new"));
-        let _ = std::fs::remove_dir_all(&staging);
-        copy_tree(&adoption.config_path, &staging)?;
-        // Check the copy loads before it replaces anything, so a broken harness never goes live.
-        harness_core::HarnessConfig::load(&staging.display().to_string())?;
-        let _ = std::fs::remove_dir_all(&target);
-        std::fs::rename(&staging, &target).map_err(|e| e.to_string())?;
+    /// Install a new version first, then atomically switch the per-model pointer.
+    /// The previous version remains usable even if copying or saving fails.
+    fn adopt(
+        &mut self,
+        adoption: &crate::evolve::Adoption,
+        previous: &str,
+    ) -> Result<PathBuf, String> {
+        let target = adoption.install(&config::harness_dir())?;
+        let key = config::harness_key(&self.spec.endpoint, &self.spec.model);
+        let previous = match previous {
+            "flow" | "freehand" | "guided" => previous.to_owned(),
+            path => std::fs::canonicalize(path)
+                .map_err(|e| e.to_string())?
+                .display()
+                .to_string(),
+        };
         let mut saved = config::load();
-        saved.harness.insert(
-            config::harness_key(&self.spec.endpoint, &self.spec.model),
-            target.display().to_string(),
-        );
+        saved.adopt_harness(key, previous, target.display().to_string());
         config::save(&saved)?;
         self.agent.harness = None;
         let _ = self.handles.cmds.send(Cmd::Harness(None));
         Ok(target)
     }
 
-    /// Follow the search: keep the status line current and narrate the milestones (what each
-    /// proposal changes and why, how it scored against the current harness, why one was
-    /// rejected) without echoing every task run.
+    fn rollback_improvement(&mut self) {
+        if self.running || self.improve.is_some() {
+            self.flash("finish the active run before rolling back");
+            return;
+        }
+        let key = config::harness_key(&self.spec.endpoint, &self.spec.model);
+        let active = self.agent.harness_spec(&self.spec);
+        let mut saved = config::load();
+        let result = saved
+            .undo_harness(&key, &active)
+            .and_then(|previous| config::save(&saved).map(|_| previous));
+        match result {
+            Ok(previous) => {
+                self.agent.harness = None;
+                let _ = self.handles.cmds.send(Cmd::Harness(None));
+                record_improve_history(
+                    &self.spec.endpoint,
+                    &self.spec.model,
+                    0,
+                    serde_json::json!({"restored": previous}),
+                );
+                self.notice(
+                    Notice::Info,
+                    format!("Restored {previous} for {}", self.spec.model),
+                );
+            }
+            Err(error) => self.notice(Notice::Warn, error),
+        }
+    }
+
+    /// Leave background progress in the status line and sidebar. Narrate
+    /// milestones in full view only when the chat is idle and at the bottom.
     fn on_improve_event(&mut self, event: serde_json::Value) {
         let Some(job) = self.improve.as_mut() else {
             return;
@@ -3126,7 +3301,16 @@ impl App {
         let number = |key: &str| event.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
         let kind = text("type");
         let mut blocks: Vec<Block> = Vec::new();
+        if matches!(kind.as_str(), "run" | "proposer") && event.get("tokens").is_some() {
+            job.usage.record(
+                kind == "proposer",
+                number("tokens"),
+                event["cost"].as_f64(),
+                event["incomplete_usage"].as_bool().unwrap_or(false),
+            );
+        }
         match kind.as_str() {
+            "decision" => job.decision = Some(event.clone()),
             "start" => {
                 let tasks: Vec<String> = event["search_tasks"]
                     .as_array()
@@ -3137,6 +3321,8 @@ impl App {
                     })
                     .unwrap_or_default();
                 let held = event["test_tasks"].as_array().map_or(0, Vec::len);
+                job.has_test = held > 0;
+                job.batch = text("batch");
                 job.phase = "starting".into();
                 blocks.push(Block::Notice(
                     Notice::Info,
@@ -3161,6 +3347,8 @@ impl App {
                     (event["round"].as_u64(), event["rounds"].as_u64())
                 {
                     job.round = Some((round, rounds));
+                } else {
+                    job.round = None;
                 }
                 if matches!(text("phase").as_str(), "propose" | "confirm" | "test") {
                     blocks.push(Block::Notice(
@@ -3181,12 +3369,16 @@ impl App {
                             .collect()
                     })
                     .unwrap_or_default();
-                if text("origin") == "seed" && changes.is_empty() && job.reference.is_none() {
+                if event["reference"].as_bool() == Some(true) {
                     job.reference = Some(id.clone());
                 }
-                if text("origin") == "proposal" {
+                if matches!(text("origin").as_str(), "proposal" | "probe") {
                     let notes = text("notes");
-                    let mut body = format!("**Trying `{name}`** ({id})");
+                    let mut body = format!(
+                        "**Trying `{name}`** ({id}) · {} from `{}`",
+                        text("policy"),
+                        text("parent")
+                    );
                     if !notes.trim().is_empty() {
                         body.push_str(&format!("\n\n*Hypothesis:* {}", notes.trim()));
                     }
@@ -3200,6 +3392,12 @@ impl App {
             "evaluate" => {
                 let id = text("id");
                 let name = job.names.get(&id).cloned().unwrap_or_default();
+                job.split = match text("split").as_str() {
+                    "confirm" => "confirm",
+                    "test" => "held-out",
+                    _ => "search",
+                }
+                .into();
                 job.evaluating = Some((id, name, number("total"), 0, 0));
             }
             "run" => {
@@ -3217,7 +3415,7 @@ impl App {
                 let reference = job
                     .reference
                     .as_ref()
-                    .filter(|reference| **reference != id && split != "test")
+                    .filter(|reference| **reference != id && split == "search")
                     .and_then(|reference| job.scores.get(reference))
                     .cloned();
                 if split == "search" {
@@ -3239,7 +3437,12 @@ impl App {
             }
             "no_proposals" => blocks.push(Block::Notice(
                 Notice::Warn,
-                "The proposer wrote no proposals this round.".to_string(),
+                if event["probe"].as_bool() == Some(true) {
+                    "No model proposal. Using one remaining slot to test a single setting."
+                        .to_string()
+                } else {
+                    "The proposer saved no candidate this round.".to_string()
+                },
             )),
             "rejected" => blocks.push(Block::Notice(
                 Notice::Warn,
@@ -3277,49 +3480,71 @@ impl App {
             _ => {}
         }
         job.refresh_status();
+        let narrate = self.tool_display == ToolDisplay::Full
+            && !self.running
+            && self.scroll == 0
+            && self.find.is_none()
+            && self.editor.text().is_empty();
         for block in blocks {
-            self.push(block);
+            if narrate || matches!(block, Block::Notice(Notice::Warn | Notice::Error, _)) {
+                self.push(block);
+            }
         }
     }
 
     fn improve_store(&self) -> PathBuf {
-        self.improve
+        let root = self
+            .improve
             .as_ref()
             .map(|job| job.store.clone())
-            .unwrap_or_else(|| config::evolve_store(&self.spec.endpoint, &self.spec.model))
+            .unwrap_or_else(|| config::evolve_store(&self.spec.endpoint, &self.spec.model));
+        crate::evolve::active_store(&root)
+    }
+
+    /// Use the stored config for comparisons. Session-specific limits also
+    /// apply to candidates and must not appear as proposed changes.
+    fn improve_reference(&self) -> harness_core::HarnessConfig {
+        let name = self.agent.harness_spec(&self.spec);
+        harness_core::HarnessConfig::load(&name).unwrap_or_default()
     }
 
     /// `/improve status`: every candidate so far, scored, with the current one marked.
     fn improve_status(&mut self) {
         let store = self.improve_store();
         let infos = crate::evolve::candidates(&store);
-        let current = self
-            .current_harness()
-            .harness_config(&self.spec)
-            .unwrap_or_default();
-        let mut text = match &self.improve {
+        let current = self.improve_reference();
+        let text = match &self.improve {
             Some(job) => {
                 let elapsed = job.started.elapsed().as_secs();
                 format!(
-                    "**Improving** `{}` · {}m{:02}s · {}\n\n",
-                    self.spec.model,
+                    "**{}** `{}` · {}m{:02}s · {}",
+                    if job.compare {
+                        "Comparing"
+                    } else {
+                        "Improving"
+                    },
+                    job.model,
                     elapsed / 60,
                     elapsed % 60,
                     job.status
                 )
             }
-            None => format!(
-                "**Harness search for** `{}` · not running (`/improve` starts one)\n\n",
-                self.spec.model
-            ),
+            None => format!("**Harness search** · `{}` · idle", self.spec.model),
         };
-        if infos.is_empty() {
-            text.push_str("No candidates scored yet.");
-        } else {
-            text.push_str(&format!("```\n{}\n```", improve_board(&infos, &current)));
-            text.push_str("\n\n`/improve show <id>` for what a candidate changes, its per-task results, and failures.");
-        }
         self.push(Block::Output(text));
+        if infos.is_empty() && self.improve.is_none() {
+            self.notice(
+                Notice::Info,
+                "No scores yet. Preview the workload with /improve plan.",
+            );
+        } else {
+            self.push(Block::SearchBoard(super::improve::Board::new(
+                &infos, &current,
+            )));
+            self.push(Block::Output(
+                "`/improve show <id>` for task results · `/improve insights` for analysis".into(),
+            ));
+        }
     }
 
     /// `/improve show <id>`: what a candidate is, what it changes, how each task went, and why
@@ -3335,10 +3560,7 @@ impl App {
             self.flash(format!("no candidate {id}; have: {}", ids.join(", ")));
             return;
         };
-        let current = self
-            .current_harness()
-            .harness_config(&self.spec)
-            .unwrap_or_default();
+        let current = self.improve_reference();
         let mut text = format!("**{}** `{}`", info.id, info.config.name);
         if !info.config.notes.trim().is_empty() {
             text.push_str(&format!("\n\n*Notes:* {}", info.config.notes.trim()));
@@ -3365,7 +3587,11 @@ impl App {
         if !scripts.is_empty() {
             text.push_str(&format!("\n\nScripts: {}", scripts.join(", ")));
         }
-        for (label, score) in [("Search", &info.search), ("Held-out", &info.test)] {
+        for (label, score) in [
+            ("Search", &info.search),
+            ("Confirmation", &info.confirm),
+            ("Held-out", &info.test),
+        ] {
             let Some(score) = score else { continue };
             text.push_str(&format!("\n\n{label} runs:\n```\n"));
             for run in &score.runs {
@@ -3376,24 +3602,25 @@ impl App {
                     run.run,
                     clip(&run.end, 10),
                     run.turns,
-                    harness_tui::glyphs::tokens(run.tokens),
+                    if run.metered() {
+                        harness_tui::glyphs::tokens(run.tokens)
+                    } else {
+                        "—".into()
+                    },
                     run.seconds
                 ));
             }
             text.push_str("```");
             for run in score.runs.iter().filter(|run| !run.passed).take(3) {
-                let log = info
-                    .config_path
-                    .join("checks")
-                    .join(format!("{}-{}.log", run.task, run.run));
+                let Some(log) = crate::evolve::check_path(&info.config_path, run) else {
+                    continue;
+                };
                 if let Ok(body) = std::fs::read_to_string(&log) {
-                    let tail: Vec<&str> = body.lines().rev().take(8).collect();
-                    let tail: Vec<&str> = tail.into_iter().rev().collect();
                     text.push_str(&format!(
-                        "\n\nWhy `{}` run {} failed (check output):\n```\n{}\n```",
+                        "\n\n**{}** · failed attempt {}\n```\n{}\n```",
                         run.task,
                         run.run,
-                        tail.join("\n")
+                        super::improve::check_excerpt(&body)
                     ));
                 }
             }
@@ -3432,6 +3659,19 @@ impl App {
                     "adopted **{name}** — {}",
                     entry["outcome"]["summary"].as_str().unwrap_or("")
                 ),
+                None if entry["outcome"]["compared"].is_number() => {
+                    format!(
+                        "compared {} harnesses · {}",
+                        entry["outcome"]["compared"],
+                        entry["outcome"]["usage"].as_str().unwrap_or_default()
+                    )
+                }
+                None if entry["outcome"]["restored"].is_string() => {
+                    format!(
+                        "restored {}",
+                        entry["outcome"]["restored"].as_str().unwrap_or_default()
+                    )
+                }
                 None => format!(
                     "kept {} — {}",
                     entry["outcome"]["kept"]
@@ -4061,105 +4301,14 @@ fn help_text() -> String {
 /// A starter suite for `/improve init`: shell-only checks so it works on any machine.
 const STARTER_SUITE: &str = r#"// One task per line. prompt: what to ask; files: starting files; check: exits 0 on success.
 // Mark some tasks "split": "test" so the search is judged on work it never saw.
-{"id": "greeting", "split": "search", "prompt": "Create hello.sh that prints exactly: hello, world", "files": {}, "check": "test \"$(sh hello.sh)\" = \"hello, world\""}
-{"id": "fix-config", "split": "search", "prompt": "In settings.ini set port to 8080 and keep everything else.", "files": {"settings.ini": "[server]\nhost=0.0.0.0\nport=3000\nworkers=4\n"}, "check": "grep -qx 'port=8080' settings.ini && grep -qx 'workers=4' settings.ini && grep -qx 'host=0.0.0.0' settings.ini"}
-{"id": "count-lines", "split": "test", "prompt": "Write the number of non-empty lines in notes.txt to COUNT.", "files": {"notes.txt": "a\n\nb\nc\n\n"}, "check": "test \"$(tr -d '[:space:]' < COUNT)\" = 3"}
+{"id": "greeting", "split": "search", "editable_files": ["hello.sh"], "prompt": "Create hello.sh that prints exactly: hello, world", "files": {}, "check": "test \"$(sh hello.sh)\" = \"hello, world\""}
+{"id": "fix-config", "split": "search", "editable_files": ["settings.ini"], "prompt": "In settings.ini set port to 8080 and keep everything else.", "files": {"settings.ini": "[server]\nhost=0.0.0.0\nport=3000\nworkers=4\n"}, "check": "grep -qx 'port=8080' settings.ini && grep -qx 'workers=4' settings.ini && grep -qx 'host=0.0.0.0' settings.ini"}
+{"id": "count-lines", "split": "test", "editable_files": ["COUNT"], "prompt": "Write the number of non-empty lines in notes.txt to COUNT.", "files": {"notes.txt": "a\n\nb\nc\n\n"}, "check": "test \"$(tr -d '[:space:]' < COUNT)\" = 3"}
 "#;
 
 fn on_path(program: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
-}
-
-/// Copy a harness folder (config.json plus tools/ and hooks/), skipping caches, traces, and
-/// scores that candidate folders also hold.
-fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(from)
-        .map_err(|e| e.to_string())?
-        .flatten()
-    {
-        let name = entry.file_name();
-        if name == "__pycache__" || name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            if matches!(name.to_str(), Some("tools" | "hooks")) {
-                copy_dir(&path, &to.join(&name))?;
-            }
-        } else if name == "config.json" {
-            std::fs::copy(&path, to.join(&name)).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(from)
-        .map_err(|e| e.to_string())?
-        .flatten()
-    {
-        let name = entry.file_name();
-        if name == "__pycache__" {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            copy_dir(&path, &to.join(&name))?;
-        } else {
-            std::fs::copy(&path, to.join(&name)).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-/// A plain-text leaderboard: every scored candidate, best first, the current harness marked.
-fn improve_board(
-    infos: &[crate::evolve::CandidateInfo],
-    current: &harness_core::HarnessConfig,
-) -> String {
-    let mut rows: Vec<&crate::evolve::CandidateInfo> =
-        infos.iter().filter(|info| info.search.is_some()).collect();
-    let tps = |info: &crate::evolve::CandidateInfo| {
-        info.search
-            .as_ref()
-            .and_then(|s| s.tokens_per_success())
-            .unwrap_or(f64::INFINITY)
-    };
-    rows.sort_by(|a, b| {
-        let pass = |info: &crate::evolve::CandidateInfo| {
-            info.search.as_ref().map_or(0.0, |s| s.pass_rate())
-        };
-        pass(b).total_cmp(&pass(a)).then(tps(a).total_cmp(&tps(b)))
-    });
-    let mut out = format!(
-        "{:<5} {:<20} {:>5} {:>10} {:>8}\n",
-        "id", "harness", "pass", "tok/solved", "held-out"
-    );
-    for info in rows {
-        let Some(search) = &info.search else { continue };
-        let mine = if info.config.changes_from(current).is_empty() {
-            " ← yours"
-        } else {
-            ""
-        };
-        let test = info.test.as_ref().map_or("—".to_string(), |t| {
-            format!("{:.0}%", t.pass_rate() * 100.0)
-        });
-        out.push_str(&format!(
-            "{:<5} {:<20} {:>4.0}% {:>10} {:>8}{mine}\n",
-            info.id,
-            clip(&info.config.name, 20),
-            search.pass_rate() * 100.0,
-            search
-                .tokens_per_success()
-                .map_or("—".to_string(), |t| harness_tui::glyphs::tokens(t as u64)),
-            test,
-        ));
-    }
-    out.trim_end().to_string()
 }
 
 fn bullet_changes(changes: &[String]) -> String {
@@ -4259,36 +4408,52 @@ fn record_improve_history(endpoint: &str, model: &str, minutes: u64, outcome: se
 /// cleanly.
 fn run_improve(
     args: &[String],
-    pid: &Arc<Mutex<Option<u32>>>,
+    control: Arc<Mutex<SearchControl>>,
     tx: &Sender<Misc>,
 ) -> Result<bool, String> {
     use std::io::BufRead;
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe().map_err(|e| format!("locate arh: {e}"))?;
+    if control.lock().map_or(true, |c| c.stopped) {
+        return Ok(false);
+    }
     let mut child = Command::new(exe)
         .args(args)
-        .stdin(Stdio::null())
+        .env("ARH_IMPROVE_CONTROL", "stdin")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("start search: {e}"))?;
-    if let Ok(mut slot) = pid.lock() {
-        *slot = Some(child.id());
+    let pipe = child.stdin.take();
+    if let Ok(mut state) = control.lock()
+        && !state.stopped
+    {
+        state.pipe = pipe;
+    } else {
+        drop(pipe);
     }
+    drop(control);
     let stderr = child.stderr.take();
     let err_tx = tx.clone();
     let reader = std::thread::spawn(move || {
         if let Some(stderr) = stderr {
+            let mut why = None;
             for line in std::io::BufReader::new(stderr)
                 .lines()
                 .map_while(Result::ok)
             {
                 let line = line.trim().to_string();
                 if !line.is_empty() {
+                    if let Some(error) = line.strip_prefix("error: ") {
+                        why = Some(clip(error, 360));
+                    }
                     let _ = err_tx.send(Misc::Improve(line));
                 }
             }
+            return why;
         }
+        None
     });
     if let Some(stdout) = child.stdout.take() {
         for line in std::io::BufReader::new(stdout)
@@ -4303,7 +4468,12 @@ fn run_improve(
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
-    let _ = reader.join();
+    let reason = reader.join().ok().flatten();
+    if !status.success()
+        && let Some(reason) = reason
+    {
+        return Err(reason);
+    }
     Ok(status.success())
 }
 

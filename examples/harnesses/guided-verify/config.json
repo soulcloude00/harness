@@ -1,0 +1,6 @@
+{
+  "name": "guided-verify",
+  "mode": "guided",
+  "finish_check": true,
+  "notes": "Use the guided tools and ask for one verification pass before finishing a task that used tools."
+}

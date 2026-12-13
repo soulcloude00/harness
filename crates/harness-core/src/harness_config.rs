@@ -54,6 +54,9 @@ pub struct HarnessConfig {
     pub bootstrap: bool,
     /// Facts-only status line after each turn.
     pub meter: bool,
+    /// Ask for evidence once before a tool-using task finishes. Unattended
+    /// print mode already requests this independently of the preset.
+    pub finish_check: bool,
     /// Mirror the context to an editable file the model may prune.
     pub self_managed_context: bool,
     /// Tell the model it can decompose work with `arh -p` sub-calls.
@@ -167,6 +170,7 @@ impl HarnessConfig {
             prompt_appendix: String::new(),
             bootstrap: true,
             meter: false,
+            finish_check: false,
             self_managed_context: false,
             decomposition: true,
             memory: true,
@@ -196,6 +200,7 @@ impl HarnessConfig {
             prompt_appendix: String::new(),
             bootstrap: true,
             meter: true,
+            finish_check: false,
             self_managed_context: true,
             decomposition: true,
             memory: true,
@@ -397,6 +402,7 @@ impl HarnessConfig {
             max_repeated_calls: self.max_repeated_calls,
             max_retries: self.max_retries,
             meter: self.meter,
+            finish_check: self.finish_check,
             ..LoopConfig::default()
         }
     }
@@ -714,6 +720,12 @@ impl HarnessConfig {
             "meter line after each turn",
             base.meter,
             self.meter,
+            &mut out,
+        );
+        flag(
+            "verify the work before finishing",
+            base.finish_check,
+            self.finish_check,
             &mut out,
         );
         flag(
@@ -1497,13 +1509,13 @@ impl<S: Sandbox> LoopHooks for PluginRuntime<S> {
 pub fn bash_tool_spec() -> ToolSpec {
     ToolSpec::new(
         "bash",
-        "Run a shell command in the workspace. Returns combined output and the exit code.",
+        "Run a non-interactive shell command in the workspace. No terminal editors. Returns combined output and the exit code.",
         json!({
             "type": "object",
             "properties": {
-                "command": {"type": "string"},
+                "command": {"type": "string", "description": "Command to run. Omit job and kill for a new command."},
                 "timeout_s": {"type": "integer", "minimum": 1, "maximum": 86400},
-                "job": {"type": "integer", "description": "Instead of a command: wait on (or with kill, stop) a background job"},
+                "job": {"type": "integer", "description": "Only to resume a background job. Use the positive id returned by bash."},
                 "kill": {"type": "boolean"}
             }
         }),
@@ -1556,11 +1568,22 @@ impl<S: Sandbox> BashExecutor<S> {
         let timeout = seconds("timeout_s")
             .map(|s| Duration::from_secs(s.clamp(1, 86_400)))
             .unwrap_or(self.policy.timeout);
-        if let Some(id) = seconds("job") {
-            let kill = call
-                .arguments
-                .get("kill")
-                .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+        let command = call
+            .arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let kill = call
+            .arguments
+            .get("kill")
+            .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+        // Some adapters fill optional integers with zero. Jobs start at one.
+        // A kill or positive job id must never fall through to executing a command.
+        let job = seconds("job").filter(|&id| id != 0);
+        if job.is_none() && (kill || command.is_none()) {
+            return Err("supply a command, or a positive job id returned by bash".into());
+        }
+        if let Some(id) = job {
             let Some((job, announced)) = self.jobs.get_mut(&id) else {
                 let running: Vec<String> = self.jobs.keys().map(u64::to_string).collect();
                 return Err(format!(
@@ -1599,11 +1622,7 @@ impl<S: Sandbox> BashExecutor<S> {
             return Ok(finish_text(text, truncated, note));
         }
 
-        let command = call
-            .arguments
-            .get("command")
-            .and_then(Value::as_str)
-            .ok_or("bash requires a string `command`")?;
+        let command = command.ok_or("bash requires a nonempty string command")?;
         let mut policy = self.policy.clone();
         policy.timeout = timeout;
         let request = SandboxRequest {
@@ -1703,6 +1722,25 @@ fn finish_text(mut text: String, truncated: bool, status: String) -> String {
     if truncated {
         text.push_str("[output truncated]\n");
     }
+    // Preserve the actual diagnostics and final status. Give a concrete way
+    // out of a few recurring errors, without rewriting or rerunning the command.
+    if status.starts_with("[exit ") && status != "[exit 0]" {
+        if text.contains("unexpected EOF while looking for matching")
+            || text.contains("Unterminated quoted string")
+        {
+            text.push_str("[hint] Unmatched shell quote. For multiline code, use a quoted heredoc with the closing marker alone on its line, e.g.\npython3 - <<'PY'\n# Python here\nPY\n");
+        } else if text.contains("sed:")
+            && (text.contains("unescaped newline inside substitute pattern")
+                || text.contains("invalid command code"))
+        {
+            text.push_str("[hint] BSD sed needs an extension after -i. For a portable edit use Python pathlib and check the result.\n");
+        } else if text.contains("Vim: Warning: Input is not from a terminal")
+            || text.contains("Incomplete terminfo entry")
+            || text.contains("Error opening terminal:")
+        {
+            text.push_str("[hint] No interactive terminal. Edit with a non-interactive command, e.g. a short Python script using pathlib.\n");
+        }
+    }
     text.push_str(&status);
     text
 }
@@ -1756,6 +1794,55 @@ mod tests {
         };
         BashExecutor::new(crate::sandbox::ProcessSandbox, root.to_path_buf(), policy)
             .with_quiet(Some(Duration::from_millis(quiet_ms)))
+    }
+
+    #[test]
+    fn command_repair_hints_preserve_the_error_and_status() {
+        for (error, hint) in [
+            (
+                "sh: unexpected EOF while looking for matching quote",
+                "heredoc",
+            ),
+            (
+                "sed: unescaped newline inside substitute pattern",
+                "BSD sed",
+            ),
+            (
+                "Vim: Warning: Input is not from a terminal",
+                "non-interactive",
+            ),
+        ] {
+            let output = finish_text(error.into(), false, "[exit 2]".into());
+            assert!(
+                output.starts_with(error) && output.contains(hint) && output.ends_with("[exit 2]")
+            );
+            let success = finish_text(error.into(), false, "[exit 0]".into());
+            assert_eq!(success, format!("{error}\n[exit 0]"));
+        }
+        assert_eq!(
+            finish_text("failed test".into(), false, "[exit 1]".into()),
+            "failed test\n[exit 1]"
+        );
+    }
+
+    #[test]
+    fn placeholder_job_zero_does_not_swallow_a_command_or_execute_a_kill() {
+        let root = temp_root();
+        let mut executor = quiet_executor(&root, 500);
+        for zero in [json!(0), json!("0")] {
+            let call = bash("printf hello", json!({"job": zero}));
+            assert!(executor.execute(&call).unwrap().contains("hello"));
+        }
+        assert!(executor.execute(&job(0)).is_err());
+        for args in [
+            json!({"kill":true}),
+            json!({"job":0,"kill":true}),
+            json!({"job":9}),
+        ] {
+            assert!(executor.execute(&bash("touch unwanted", args)).is_err());
+        }
+        assert!(!root.join("unwanted").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

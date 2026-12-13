@@ -252,10 +252,8 @@ Added in v0.4 (one surface, self-improving):
 - The task is a user turn in the transcript, sent once. Re-appending it after tool results made
   models re-verify finished work. On the coding suite this cut guided-mode tokens about 8x
   (483K to 59K for 8 runs) at an unchanged 100% pass rate.
-- `/improve` is RSI inside the harness. It runs the Meta-Harness search for the current model,
-  then adopts the winner per model, but only when it is no less reliable, clearly better (in pass
-  rate or 10% fewer tokens per solved task), and holds up on held-out tasks
-  (`evolve::choose_adoption`).
+- `/improve` searches for a better harness for the active model. Its current decision rules and
+  evidence are described in [Improving a harness](IMPROVEMENT.md).
 - UI: tool display modes, animations, smooth streaming, 60 fps pacing with synchronized updates,
   in-app text selection with clipboard copy, and a redesigned picker.
 
@@ -266,35 +264,81 @@ Added in v0.5 (code-level self-improvement):
   observations), `context` (rewrite the history, validated by `validate_context`), `verify` (reject
   "done" with feedback, at most two rounds, logged as `Verification` events and replayed), and
   `bootstrap` (extend the system prompt).
-- `/improve` proposals can be folders of code. The proposer may write `proposals/<name>/`
-  (enforced by `ProposalsOnly`). On macOS it also gets a Seatbelt shell confined to `proposals/`
-  for testing. Every proposal passes `check_proposal` before evaluation: config validation,
-  referenced files inside the folder, script syntax, and each tool's `example` smoke run.
-  Adoption copies the folder atomically. One search per store at a time (`StoreLock`), and
-  scratch workspaces are deleted.
+- The proposer may submit scripts in `proposals/<name>/` with a config, as enforced by
+  `ProposalsOnly`. The evaluator validates configurations, checks script paths and syntax,
+  and runs tool examples in a sandbox before scoring. It installs only the evaluated
+  config and scripts after checking their fingerprint again.
 - `examples/suites/hard.jsonl`: 13 harness-stress tasks, each verified fair by `gen_hard.py`.
   `examples/harnesses/test-first` is a reference plugin harness. Results are in
   `docs/BENCHMARKS.md`.
 
-Hardening found by live testing:
-- A live `/improve` run showed the proposer's sandboxed shell could read the config file holding
-  stored API keys (reads were unrestricted), and it copied that file into its proposals.
-  - Keys now live in `keys.json`, and `ToolkitOptions::read_deny` passes it to Seatbelt as a read
-    deny for every agent shell, plugin, and proposer process. This is verified: `cat` returns
-    "Operation not permitted".
-  - Sub-calls get a key only through the opt-in `share_key_with_subcalls` setting; otherwise
-    decomposition is not advertised for keyed endpoints.
-- The same run showed two identical configs differing by about 28% in tokens, enough to pass a
-  10% adoption threshold by luck. `/improve` now rejects duplicate proposals, re-runs a
-  challenger and the incumbent (`--incumbent`, `scores-confirm.json`) before adoption, and
-  requires 20% on the combined runs.
-- The proposer had spent its whole budget running its own evaluations. It now sees the meter,
-  is told the evaluator scores everything, and has a turn budget in its task.
+## Working in a terminal
 
-Roadmap (deliberately not faked in this pass):
-- additional OS-level sandbox backends (Landlock on Linux, container) behind the existing trait;
-- tokenizer-exact counting for providers without a count endpoint;
-- live model evaluation against OpenCode free models (requires `OPENCODE_API_KEY`).
+The composer and transcript share the same column edges from the welcome screen through
+the first reply. The editor grows upward. At 120 columns the session panel fits beside a
+chat at least 84 columns wide. At 150 columns a second panel holds prompt navigation and file
+shortcuts. Short terminals drop the panels to keep room for the conversation. Tests cover
+these transitions with a draft, an active request, a selection and an approval.
+
+Three useful references for this design are the [Codex bottom pane](https://github.com/openai/codex/blob/main/codex-rs/tui/src/bottom_pane/mod.rs)
+for keeping input and status together, [Claude Code fullscreen navigation](https://code.claude.com/docs/en/fullscreen)
+for pausing auto-scroll and returning to the latest output, and [Devin CLI shortcuts](https://docs.devin.ai/cli/reference/keyboard-shortcuts)
+for compact tool summaries with details on demand. The breakpoints and side panel contents
+are specific to arh. See the [fullscreen controls](../README.md#fullscreen-workspace).
+
+### Animation cost
+
+The renderer draws two pixels per terminal cell. Changing one colour channel in either pixel
+can resend both colours and a glyph. The smooth themes now round the moving light to six
+steps between palette stops while keeping the underlying gradients at full precision.
+Aurora drifts more slowly. Starting a draft pauses the scene clock.
+
+| Theme | Previous bytes per frame | Current bytes per frame |
+|---|---:|---:|
+| Dusk + Dither | 1,846 | 1,846 |
+| Dusk | 21,122 | 11,745 |
+| Dither | 363 | 363 |
+| Aurora | 113,856 | 25,702 |
+| Grove | 30,906 | 6,253 |
+| Sakura | 27,231 | 8,105 |
+
+These are mean bytes written by Ratatui's Crossterm backend for the landscape alone in a
+176 × 41 viewport. The baseline was commit `319b4c4`. Each scene ran for 16 frame updates
+at 125 ms intervals starting at 0, 13 and 24.5 seconds, excluding the initial draw at each
+start. The test `fullscreen_motion_preserves_the_palette_with_small_frame_diffs` tracks how
+many cells change and how many colours survive. Actual terminal throughput varies with size
+and frame timing.
+
+## Learning from measured proposals
+
+Each study has a fixed suite, execution settings and model. `harness-core::improvement` compares
+the same tasks and attempt indices, then chooses a parent and a tactic from search data. A win
+attributable to one changed setting can produce a more specific tactic. The new tactic starts
+with zero trials. This gives the optimizer a way to change its own proposal strategy without
+giving it write access to the evaluator or the ability to award itself credit.
+
+The CLI supplies a temporary view of search traces to the proposer. Its tools can read files,
+submit a single change with `submit_change`, or write a scoped proposal bundle. It has no shell.
+The evaluator saves traces and checks per phase and per batch. If a task declares
+`editable_files`, evaluation reconstructs the initial files and copies only the declared
+solution files into a clean directory. Project memory, shared credentials and subcalls are
+disabled for these experiments.
+
+Search freezes one challenger before validation. It must meet the win condition again on fresh
+attempts, with no loss on an individual task, then demonstrate held-out competence. A token win
+requires complete usage data. No alternative challenger is selected using validation scores.
+An adoption preserves the previous harness for `/improve rollback`.
+
+`/improve compare` instead runs a fresh study with no selection step. Every distinct seed runs
+on all available splits. Its report includes task regressions, gains and token use. Comparison
+scores stay separate from the search history, and the interactive client cannot install a
+comparison result. See the [protocol and limits](IMPROVEMENT.md) for implementation details.
+
+### Further work
+
+- Measure on larger, independently authored suites with additional models and random seeds.
+- Add tokenizer-exact accounting for providers without a count endpoint.
+- Extend OS isolation options in environments without Seatbelt or bubblewrap.
 
 ## Measured evidence (controlled ablation)
 

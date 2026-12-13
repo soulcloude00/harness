@@ -655,11 +655,15 @@ pub fn parse_chat_response(body: &str) -> Result<ModelReply, String> {
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "tool call missing name".to_string())?;
-            let arguments = function
+            let input = function
                 .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-            tool_calls.push(ToolCall::parse(id, name, arguments)?);
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            tool_calls.push(ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: ToolCall::model_input(input),
+            });
         }
     }
     let reasoning = message
@@ -766,9 +770,13 @@ impl StreamAccumulator {
                 } else {
                     partial.id
                 };
-                ToolCall::parse(id, partial.name, &partial.arguments)
+                ToolCall {
+                    id,
+                    name: partial.name,
+                    arguments: ToolCall::model_input(Value::String(partial.arguments)),
+                }
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
         Ok(ModelReply {
             text: self.text,
             tool_calls,
@@ -1000,6 +1008,73 @@ impl CurlTransport {
     }
 }
 
+impl CurlTransport {
+    /// Both regular JSON and SSE can block before the first byte. A waiter owns
+    /// the child while the caller drains stdout, so cancellation never relies on
+    /// a shell utility or a PID that could have been reused.
+    fn transfer<T>(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &str,
+        stream: bool,
+        read: impl FnOnce(std::process::ChildStdout) -> Result<T, String>,
+    ) -> Result<(T, std::process::ExitStatus, String), String> {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        if self.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err("cancelled".into());
+        }
+        let body_file = BodyFile::write(body)?;
+        let (mut command, config) = self.command(url, headers, &body_file, stream);
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn curl: {e}"))?;
+        let mut stdin = child.stdin.take().expect("piped curl stdin");
+        let stdout = child.stdout.take().expect("piped curl stdout");
+        let mut stderr = child.stderr.take().expect("piped curl stderr");
+        let writer = std::thread::spawn(move || stdin.write_all(config.as_bytes()));
+        let error_reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        let (done, receiver) = mpsc::channel();
+        let cancel = self.cancel.clone();
+        let waiter = std::thread::spawn(move || {
+            let eof = loop {
+                if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    break false;
+                }
+                match receiver.recv_timeout(std::time::Duration::from_millis(40)) {
+                    Ok(eof) => break eof,
+                    Err(RecvTimeoutError::Disconnected) => break false,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            };
+            if !eof {
+                let _ = child.kill();
+            }
+            child.wait()
+        });
+        let response = read(stdout);
+        let _ = done.send(response.is_ok());
+        let status = waiter
+            .join()
+            .map_err(|_| "curl waiter failed")?
+            .map_err(|e| format!("wait for curl: {e}"))?;
+        let stderr = error_reader.join().unwrap_or_default();
+        let written = writer.join().map_err(|_| "curl config writer failed")?;
+        if self.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err("cancelled".into());
+        }
+        written.map_err(|e| format!("write curl config: {e}"))?;
+        Ok((response?, status, stderr))
+    }
+}
+
 impl HttpTransport for CurlTransport {
     fn post_json(
         &mut self,
@@ -1007,32 +1082,22 @@ impl HttpTransport for CurlTransport {
         headers: &[(String, String)],
         body: &str,
     ) -> Result<String, String> {
-        let body_file = BodyFile::write(body)?;
-        let (mut command, config) = self.command(url, headers, &body_file, false);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|e| format!("spawn curl: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(config.as_bytes())
-                .map_err(|e| format!("write curl config: {e}"))?;
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("wait for curl: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
+        let (response, status, stderr) =
+            self.transfer(url, headers, body, false, |mut stdout| {
+                let mut text = String::new();
+                stdout
+                    .read_to_string(&mut text)
+                    .map_err(|e| format!("read curl response: {e}"))?;
+                Ok(text)
+            })?;
+        if !status.success() {
             return Err(format!(
-                "curl failed ({}): {} {}",
-                output.status,
+                "curl failed ({status}): {} {}",
                 stderr.trim(),
-                stdout.trim()
+                response.trim()
             ));
         }
-        String::from_utf8(output.stdout).map_err(|e| format!("curl returned invalid UTF-8: {e}"))
+        Ok(response)
     }
 
     fn post_json_stream(
@@ -1042,89 +1107,30 @@ impl HttpTransport for CurlTransport {
         body: &str,
         on_line: &mut dyn FnMut(&str) -> Result<(), String>,
     ) -> Result<(), String> {
-        let body_file = BodyFile::write(body)?;
-        let (mut command, config) = self.command(url, headers, &body_file, true);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|e| format!("spawn curl: {e}"))?;
-        let mut stdin = child.stdin.take().ok_or("curl stdin unavailable")?;
-        let writer = std::thread::spawn(move || {
-            let _ = stdin.write_all(config.as_bytes());
-        });
-        let stdout = child.stdout.take().ok_or("curl stdout unavailable")?;
-        // Watch the cancel flag off-thread: a blocked read cannot notice it.
-        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let watcher = self.cancel.clone().map(|cancel| {
-            let finished = std::sync::Arc::clone(&finished);
-            let pid = child.id().to_string();
-            std::thread::spawn(move || {
-                while !finished.load(std::sync::atomic::Ordering::SeqCst) {
-                    if cancel.is_cancelled() {
-                        let _ = Command::new("kill").arg(&pid).status();
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(40));
+        let (error_body, status, stderr) = self.transfer(url, headers, body, true, |stdout| {
+            // An HTTP error body is plain JSON, not SSE. Preserve its explanation.
+            let mut error_body = String::new();
+            for line in BufReader::new(stdout).lines() {
+                let line = line.map_err(|e| format!("read stream: {e}"))?;
+                let trimmed = line.trim_start();
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with("data:")
+                    && !trimmed.starts_with("event:")
+                    && !trimmed.starts_with(':')
+                    && error_body.len() < 2_048
+                {
+                    error_body.push_str(trimmed);
+                    error_body.push('\n');
                 }
-            })
-        });
-        let stderr_reader = child.stderr.take().map(|mut stderr| {
-            std::thread::spawn(move || {
-                let mut text = String::new();
-                let _ = stderr.read_to_string(&mut text);
-                text
-            })
-        });
-
-        let mut callback_error = None;
-        // An HTTP error body is plain JSON, not SSE; keep it so the error says *why*.
-        let mut body = String::new();
-        for line in BufReader::new(stdout).lines() {
-            let line = line.map_err(|e| format!("read stream: {e}"))?;
-            let trimmed = line.trim_start();
-            if !trimmed.is_empty()
-                && !trimmed.starts_with("data:")
-                && !trimmed.starts_with("event:")
-                && !trimmed.starts_with(':')
-                && body.len() < 2_048
-            {
-                body.push_str(trimmed);
-                body.push(' ');
+                on_line(&line)?;
             }
-            if let Err(error) = on_line(&line) {
-                callback_error = Some(error);
-                break;
-            }
-        }
-        if callback_error.is_some() {
-            let _ = child.kill();
-        }
-        let status = child.wait().map_err(|e| format!("wait for curl: {e}"))?;
-        finished.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(watcher) = watcher {
-            let _ = watcher.join();
-        }
-        let _ = writer.join();
-        if self
-            .cancel
-            .as_ref()
-            .is_some_and(|cancel| cancel.is_cancelled())
-        {
-            return Err("cancelled".into());
-        }
-        let stderr = stderr_reader
-            .and_then(|reader| reader.join().ok())
-            .unwrap_or_default();
-        if let Some(error) = callback_error {
-            return Err(error);
-        }
+            Ok(error_body)
+        })?;
         if !status.success() {
             return Err(format!(
-                "curl failed ({}): {} {}",
-                status,
+                "curl failed ({status}): {} {}",
                 stderr.trim(),
-                body.trim()
+                error_body.trim()
             ));
         }
         Ok(())
@@ -1441,6 +1447,21 @@ data: [DONE]
         assert_eq!(reply.usage.input_tokens, 20);
         assert_eq!(reply.usage.cache_read_tokens, 80);
         assert_eq!(reply.usage.output_tokens, 10);
+    }
+
+    #[test]
+    fn a_cut_off_stream_preserves_the_tool_id_for_correction() {
+        let mut accumulator = StreamAccumulator::default();
+        accumulator.apply(&StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("unfinished".into()),
+            name: Some("write_file".into()),
+            arguments: "{\"content\":\"partial".into(),
+        });
+        accumulator.apply(&StreamEvent::Done);
+        let reply = accumulator.finish().unwrap();
+        assert_eq!(reply.tool_calls[0].id, "unfinished");
+        assert!(reply.tool_calls[0].arguments.is_null());
     }
 
     #[test]

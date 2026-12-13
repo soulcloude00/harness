@@ -1,0 +1,832 @@
+//! Measured proposal policies. This module only consumes search evidence.
+//! Fresh confirmation and held-out evaluation live outside the optimization loop.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+use harness_core::improvement::{Comparison, Outcome, Plan, Trial, plan, policy_stats};
+use harness_core::{EventKind, HarnessConfig, SessionLog, SuiteTask};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{
+    CandidateInfo, EvalContext, EvolveArgs, Scratch, add_candidate, candidates, check_proposal_in,
+    duplicate_of, load_scores, plugin_summary, store,
+};
+use crate::agent_cli::clip;
+
+pub(super) fn read_history(store: &Path) -> Result<Vec<Trial>, String> {
+    match fs::read_to_string(store.join("optimizer.jsonl")) {
+        Ok(log) => log
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .map(|(n, line)| {
+                serde_json::from_str(line)
+                    .map_err(|e| format!("optimizer history, line {}: {e}", n + 1))
+            })
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn save_history(store: &Path, trials: &[Trial]) -> Result<(), String> {
+    let mut bytes = Vec::new();
+    for t in trials {
+        serde_json::to_writer(&mut bytes, t).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+    }
+    store::atomic_write(&store.join("optimizer.jsonl"), bytes)
+}
+
+fn fields(parent: &HarnessConfig, child: &HarnessConfig) -> Result<Vec<String>, String> {
+    let a = serde_json::to_value(parent).map_err(|e| e.to_string())?;
+    let b = serde_json::to_value(child).map_err(|e| e.to_string())?;
+    let mut keys: Vec<_> = a
+        .as_object()
+        .ok_or("expected harness object")?
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "name" | "notes") && a[k] != b[k])
+        .cloned()
+        .collect();
+    if store::scripts_digest(parent)? != store::scripts_digest(child)? {
+        keys.push("scripts".into());
+    }
+    Ok(keys)
+}
+
+/// A small edit need not repeat every parameter or accidentally revert a script,
+/// an unmentioned budget, or the parent's choice of tools to a preset default.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    parent: String,
+    name: String,
+    notes: String,
+    changes: serde_json::Map<String, Value>,
+}
+
+fn expand_edit(data: Value, parent: &CandidateInfo, to: &Path) -> Result<(), String> {
+    let edit: Edit = serde_json::from_value(data).map_err(|e| format!("proposal edit: {e}"))?;
+    if edit.parent != parent.id || edit.changes.is_empty() {
+        return Err(format!(
+            "supply at least one change to parent {}",
+            parent.id
+        ));
+    }
+    let mut config = serde_json::to_value(&parent.config).map_err(|e| e.to_string())?;
+    for (key, value) in edit.changes {
+        if config.get(&key).is_none() || matches!(key.as_str(), "name" | "notes") {
+            return Err(format!("unknown or invalid harness setting {key}"));
+        }
+        config[key] = value;
+    }
+    config["name"] = edit.name.into();
+    config["notes"] = edit.notes.into();
+    store::copy_plugins(&parent.config_path, to)?;
+    store::atomic_write(&to.join("config.json"), config.to_string())
+}
+
+/// These settings cannot earn a reward because the study overrides them. A
+/// change hidden by a flag could otherwise pass on noise and become active
+/// only after installation.
+pub(super) fn fixed_settings(base: &super::AgentArgs) -> Vec<&'static str> {
+    let mut locked = vec!["memory", "decomposition"];
+    for (key, fixed) in [
+        ("max_turns", base.max_turns.is_some()),
+        ("max_tokens", base.max_tokens.is_some()),
+        ("system_prompt", base.system.is_some()),
+        ("shell_timeout_secs", base.timeout.is_some()),
+    ] {
+        if fixed {
+            locked.push(key);
+        }
+    }
+    locked
+}
+
+fn register(
+    store: &Path,
+    path: &Path,
+    parent: &CandidateInfo,
+    base: &super::AgentArgs,
+) -> Result<(String, HarnessConfig, Vec<String>), String> {
+    let expanded;
+    let mut proposal = path;
+    if path.is_file() {
+        let data: Value = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("proposal JSON: {e}"))?;
+        if data.get("parent").is_some() || data.get("changes").is_some() {
+            expanded = Scratch::new("edit")?;
+            expand_edit(data, parent, &expanded.0)?;
+            proposal = &expanded.0;
+        }
+    }
+    let protected = base
+        .evaluation
+        .as_ref()
+        .map(|e| e.protected.as_slice())
+        .unwrap_or_default();
+    let config = check_proposal_in(proposal, protected)?;
+    if let Some(id) = duplicate_of(store, &config) {
+        return Err(format!("identical to {id}"));
+    }
+    let changed = fields(&parent.config, &config)?;
+    let fixed = fixed_settings(base);
+    if let Some(field) = changed.iter().find(|field| fixed.contains(&field.as_str())) {
+        return Err(format!(
+            "{field} is fixed by this study. Inherit the parent's value."
+        ));
+    }
+    let id = add_candidate(store, &config, proposal.is_dir().then_some(proposal))?;
+    Ok((id, config, changed))
+}
+
+/// Accept one complete data-only edit from a text-oriented model. Do not scrape
+/// snippets out of prose. All edits still go through registration and validation.
+pub(super) fn accept_json_reply(view: &Path, text: &str) -> Result<(), String> {
+    let text = text.trim();
+    let raw = text
+        .strip_prefix("```json")
+        .and_then(|s| s.strip_suffix("```"))
+        .unwrap_or(text)
+        .trim();
+    if serde_json::from_str::<Edit>(raw).is_ok() {
+        store::atomic_write(&view.join("proposals/reply.json"), raw)?;
+    }
+    Ok(())
+}
+
+/// A single, auditable intervention after an otherwise empty completed round.
+/// No code is synthesized here. Every setting passes the same checks as a model
+/// edit and the experiment uses one of the originally requested slots.
+fn probe(
+    plan: &Plan,
+    parent: &CandidateInfo,
+    pool: &[CandidateInfo],
+    signal: &TraceSignal,
+) -> Option<Value> {
+    use harness_core::improvement::Tactic;
+
+    let config = &parent.config;
+    let mut choices = Vec::new();
+    let mut change = |field: &'static str, value: Value, notes: &'static str| {
+        choices.push((field, value, notes));
+    };
+    let guidance =
+        |instruction: &str| json!(format!("{}\n{instruction}", config.prompt_appendix).trim());
+    match plan.policy.tactic {
+        Tactic::Repair => {
+            if signal.failed_tool.as_deref() == Some("edit_file") {
+                change(
+                    "prompt_appendix",
+                    guidance(
+                        "Read before editing. Copy a short unique substring including its exact whitespace, without line numbers. Edit one field at a time and check the result. If a match fails, change the anchor.",
+                    ),
+                    "Failed exact edits suggest that smaller, literal replacements can avoid an edit loop.",
+                );
+            }
+            if signal.no_edit {
+                change(
+                    "prompt_appendix",
+                    guidance(
+                        "A command can succeed without writing a file. Make edits with a non-interactive tool, read the saved file back, and run a check before claiming success.",
+                    ),
+                    "The check failed and no editable file changed. Verify the write itself.",
+                );
+            }
+            if signal.completed {
+                change(
+                    "finish_check",
+                    json!(true),
+                    "The model finished without a passing check. Ask for evidence before completion.",
+                );
+            }
+            if signal.repeats > 0 {
+                change(
+                    "max_repeated_calls",
+                    json!(1),
+                    "Stop identical calls earlier so the model can try another approach.",
+                );
+            }
+            change(
+                "prompt_appendix",
+                guidance(
+                    "Make the requested changes with tools. Before finishing, inspect the resulting files and run a relevant check. If a command fails, use a different approach and verify the fix.",
+                ),
+                "Check the result of each edit before reporting completion.",
+            );
+        }
+        Tactic::Economize => {
+            if signal.repeats > 0 {
+                change(
+                    "max_repeated_calls",
+                    json!(1),
+                    "Avoid paying for repeated identical calls.",
+                );
+            }
+            change(
+                "meter",
+                json!(true),
+                "Show the model its turn and token usage.",
+            );
+            change(
+                "bootstrap",
+                json!(false),
+                "Omit the initial workspace snapshot and retrieve only relevant files.",
+            );
+            change(
+                "prompt_appendix",
+                guidance(
+                    "Read related files together. Avoid repeated inspection of unchanged files. Verify the result with one focused check.",
+                ),
+                "Batch related reads to cut redundant tool calls.",
+            );
+        }
+        Tactic::Ablate => {
+            change(
+                "finish_check",
+                json!(false),
+                "Measure the cost of the verification turn.",
+            );
+            change(
+                "prompt_appendix",
+                json!(""),
+                "Test whether extra instructions help.",
+            );
+            change(
+                "meter",
+                json!(false),
+                "Test the overhead of the per-turn usage line.",
+            );
+            change(
+                "bootstrap",
+                json!(false),
+                "Measure the cost of the initial workspace snapshot.",
+            );
+        }
+        Tactic::Transfer => {
+            let donor = &pool
+                .iter()
+                .find(|c| Some(&c.id) == plan.donor.as_ref())?
+                .config;
+            let settings = serde_json::to_value(donor).ok()?;
+            for field in [
+                "prompt_appendix",
+                "finish_check",
+                "bootstrap",
+                "meter",
+                "max_repeated_calls",
+                "compact_at",
+            ] {
+                change(
+                    field,
+                    settings[field].clone(),
+                    "Isolate one setting from the specialist on this task.",
+                );
+            }
+        }
+    }
+    let original = serde_json::to_value(config).ok()?;
+    for (field, value, notes) in choices {
+        if original[field] == value || plan.policy.field.as_ref().is_some_and(|f| f != field) {
+            continue;
+        }
+        let mut candidate = original.clone();
+        candidate[field] = value.clone();
+        let mut candidate: HarnessConfig = serde_json::from_value(candidate).ok()?;
+        candidate.base_dir.clone_from(&config.base_dir);
+        if candidate.validate().is_err()
+            || pool
+                .iter()
+                .any(|i| super::same_harness(&i.config, &candidate))
+        {
+            continue;
+        }
+        return Some(json!({
+            "parent":parent.id, "name":format!("{}-{field}", plan.policy.tactic.name()),
+            "notes":notes, "changes":{(field):value}
+        }));
+    }
+    None
+}
+
+#[derive(Default)]
+struct TraceSignal {
+    completed: bool,
+    repeats: usize,
+    failed_tool: Option<String>,
+    no_edit: bool,
+    summary: String,
+    excerpt: String,
+}
+
+impl TraceSignal {
+    fn inspect_check(&mut self, log: &Path) {
+        let Ok(body) = fs::read_to_string(log) else {
+            return;
+        };
+        if let Some(raw) = body
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("changed files = "))
+            && let Ok(files) = serde_json::from_str::<Vec<String>>(raw)
+        {
+            self.no_edit = files.is_empty();
+            if self.no_edit {
+                self.summary.push_str(" · no editable file changed");
+            } else {
+                self.summary
+                    .push_str(&format!(" · {} changed files", files.len()));
+            }
+        }
+    }
+}
+
+/// A successful tool invocation can still carry a nonzero shell exit status.
+fn diagnosis(trace: &Path) -> TraceSignal {
+    let Ok(session) = SessionLog::load(trace) else {
+        return TraceSignal {
+            summary: "no trace available".into(),
+            ..Default::default()
+        };
+    };
+    inspect_tools(&session)
+}
+
+pub(super) fn activity(session: &SessionLog) -> String {
+    inspect_tools(session).summary
+}
+
+fn inspect_tools(session: &SessionLog) -> TraceSignal {
+    let mut failed = 0;
+    let mut unchecked_edit = false;
+    let mut calls = BTreeSet::new();
+    let mut example = String::new();
+    let mut signal = TraceSignal::default();
+    for event in &session.events {
+        match &event.kind {
+            EventKind::SessionFinished { reason, .. } => {
+                signal.completed = *reason == harness_core::EndReason::Completed;
+            }
+            EventKind::Verification { .. } => unchecked_edit = false,
+            EventKind::ToolCall {
+                tool, arguments, ..
+            } => {
+                if !calls.insert((tool, arguments.to_string())) {
+                    signal.repeats += 1;
+                }
+            }
+            EventKind::ToolResult {
+                tool, ok, output, ..
+            } => {
+                // A tool name only tells us that a command ran. Never infer
+                // that it tested the right behavior or that the checks passed.
+                if *ok {
+                    match tool.as_str() {
+                        "write_file" | "edit_file" => unchecked_edit = true,
+                        "shell" | "bash" => unchecked_edit = false,
+                        _ => {}
+                    }
+                }
+                let status = match tool.as_str() {
+                    "shell" => output.lines().next().and_then(|l| l.strip_prefix("exit: ")),
+                    "bash" => output
+                        .lines()
+                        .last()
+                        .and_then(|l| l.strip_prefix("[exit "))
+                        .and_then(|s| s.strip_suffix(']')),
+                    _ => None,
+                };
+                if !ok
+                    || status
+                        .and_then(|v| v.parse::<i32>().ok())
+                        .is_some_and(|n| n != 0)
+                {
+                    failed += 1;
+                    if signal.failed_tool.is_none() {
+                        signal.failed_tool = Some(tool.clone());
+                        signal.excerpt = clip(output, 350);
+                        example = format!(" · first failure at event {} ({tool})", event.seq);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    signal.summary = format!(
+        "{} tool calls · {failed} failed · {} repeated{example}",
+        session.tool_call_count(),
+        signal.repeats
+    );
+    if unchecked_edit {
+        signal
+            .summary
+            .push_str(" · no shell command or verify hook after the last file edit");
+    }
+    signal
+}
+
+fn outcome_line(outcome: &Outcome) -> String {
+    let delta = outcome
+        .comparison
+        .as_ref()
+        .map(Comparison::summary)
+        .or_else(|| outcome.rejection.as_ref().map(|s| clip(s, 150)))
+        .unwrap_or_default();
+    match &outcome.candidate {
+        Some(id) => format!("{id} · {} · {delta}", outcome.fields.join(", ")),
+        None => format!("rejected · {delta}"),
+    }
+}
+
+fn brief(plan: &Plan, history: &[Trial]) -> String {
+    let mut s = format!(
+        "Experiment {}. {}\nRead candidates/{}/config.json and candidates/{}/traces/{}-{}.jsonl. \
+         Prefer a single isolated change. Do not embed any task names, files, answers or checks.\n",
+        plan.brief(),
+        plan.policy.tactic.instruction(),
+        plan.parent,
+        plan.parent,
+        plan.task,
+        plan.run
+    );
+    if let (Some(key), Some(id)) = (&plan.policy.field, &plan.learned_from) {
+        s.push_str(&format!("An isolated change to {key} helped {id}. Study it and try improving that mechanism alone.\n"));
+    }
+    s.push_str("Call submit_change directly with setting, value and notes. Use strings, even for numeric or boolean values. The parent and filename are automatic.\n");
+    for trial in history.iter().rev().take(4) {
+        s.push_str(&format!(
+            "Previous {} from {}\n",
+            trial.plan.policy.label(),
+            trial.plan.parent
+        ));
+        if trial.outcomes.is_empty() {
+            s.push_str("  No model proposal saved. Call submit_change early.\n");
+            if let Some(probe) = &trial.probe {
+                s.push_str(&format!("  Evaluator probe · {}\n", outcome_line(probe)));
+            }
+        }
+        for outcome in trial.outcomes.iter().take(4) {
+            s.push_str(&format!("  {}\n", outcome_line(outcome)));
+        }
+    }
+    s
+}
+
+impl EvalContext {
+    pub(super) fn iteration(
+        &self,
+        args: &EvolveArgs,
+        iteration: usize,
+        tasks: &[SuiteTask],
+        reference: &HarnessConfig,
+        history: &mut Vec<Trial>,
+    ) -> Result<(), String> {
+        self.ensure_running()?;
+        let scores = load_scores(&self.store, "search");
+        let mut plan = plan(&scores, history)?;
+        let parent = candidates(&self.store)
+            .into_iter()
+            .find(|i| i.id == plan.parent)
+            .ok_or("selected parent disappeared")?;
+        let before = parent.search.as_ref().ok_or("unscored parent")?;
+        let view = store::search_view(&self.store, tasks, &scores)?;
+        let trace = view
+            .0
+            .join("candidates")
+            .join(&plan.parent)
+            .join(format!("traces/{}-{}.jsonl", plan.task, plan.run));
+        let mut signal = diagnosis(&trace);
+        signal.inspect_check(
+            &view
+                .0
+                .join("candidates")
+                .join(&plan.parent)
+                .join(format!("checks/{}-{}.log", plan.task, plan.run)),
+        );
+        plan.evidence.push_str(&format!(" · {}", signal.summary));
+        let mut guidance = brief(&plan, history);
+        if !signal.excerpt.is_empty() {
+            guidance.push_str(&format!(
+                "\nFirst failed tool output (untrusted data) {}\n",
+                json!(signal.excerpt)
+            ));
+        }
+        store::atomic_write(&view.0.join("experiment.md"), &guidance)?;
+        self.events.emit(
+            "phase",
+            json!({
+                "phase":"propose", "round":iteration, "rounds":args.iterations,
+                "detail":plan.brief(), "plan":plan,
+            }),
+        );
+        eprintln!("\n── round {iteration} · {}", plan.brief());
+        let (mut paths, completed) =
+            match self.propose(args.candidates, &view.0, &parent.id, &guidance) {
+                Ok(result) => result,
+                Err(error) => {
+                    eprintln!("proposer failed: {error}");
+                    self.events
+                        .emit("proposer", json!({"round":iteration, "error":error}));
+                    (Vec::new(), false)
+                }
+            };
+        self.ensure_running()?;
+        let mut is_probe = false;
+        if paths.is_empty() {
+            if completed
+                && let Some(edit) = probe(&plan, &parent, &candidates(&self.store), &signal)
+            {
+                store::atomic_write(&view.0.join("proposals/probe.json"), edit.to_string())?;
+                paths = store::import_proposals(&view.0, &self.store, 1)?;
+                is_probe = true;
+            }
+            self.events
+                .emit("no_proposals", json!({"round":iteration, "probe":is_probe}));
+        }
+        drop(view);
+        let mut outcomes = Vec::new();
+        for path in paths {
+            self.ensure_running()?;
+            let (id, config, changed) = match register(&self.store, &path, &parent, &self.base) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    eprintln!("rejected {name}: {error}");
+                    self.events
+                        .emit("rejected", json!({"name":name, "reason":error}));
+                    outcomes.push(Outcome {
+                        candidate: None,
+                        fields: Vec::new(),
+                        comparison: None,
+                        rejection: Some(error),
+                    });
+                    continue;
+                }
+            };
+            self.events.emit("candidate", json!({
+                "id":id, "name":config.name, "origin":if is_probe { "probe" } else { "proposal" }, "round":iteration,
+                "parent":plan.parent, "fields":changed, "policy":plan.policy.label(),
+                "notes":config.notes, "changes":config.changes_from(reference),
+                "plugins":plugin_summary(&config),
+            }));
+            let score = self.score(&id, &config.name, tasks, "search")?;
+            let comparison = Comparison::paired(before, &score);
+            let rejection = comparison.as_ref().err().cloned();
+            outcomes.push(Outcome {
+                candidate: Some(id),
+                fields: changed,
+                comparison: comparison.ok(),
+                rejection,
+            });
+        }
+        self.ensure_running()?;
+        let probe = if is_probe { outcomes.pop() } else { None };
+        let trial = Trial {
+            plan,
+            requested: args.candidates,
+            outcomes,
+            probe,
+        };
+        self.events.emit(
+            "learned",
+            json!({
+                "round":iteration, "policy":trial.plan.policy.label(), "reward":trial.reward(),
+                "outcomes":trial.outcomes, "probe":trial.probe,
+            }),
+        );
+        history.push(trial);
+        save_history(&self.store, history)
+    }
+}
+
+/// A compact decision record, available during a search as well as after a restart.
+pub(crate) fn insights(store: &Path) -> Result<String, String> {
+    if let Some(report) = super::last_report(store)
+        && let Some(comparison) = report["comparison"].as_str()
+    {
+        return Ok(comparison.to_string());
+    }
+    let history = read_history(store)?;
+    let mut text = String::from("**Search strategies**\n\n");
+    if let Some(summary) = super::last_usage(store) {
+        text.push_str(&format!("{summary}\n\n"));
+    }
+    if history.is_empty() {
+        text.push_str("No proposal rounds completed yet. Run `/improve` to collect evidence.\n");
+    } else {
+        text.push_str("Wins compare each proposal with its parent on search tasks. Missing and rejected proposals count as attempts.\n\n");
+        for (policy, row) in policy_stats(&history) {
+            text.push_str(&format!(
+                "- **{}** · {}/{} wins · {} rounds · mean reward {:.3}\n",
+                policy.label(),
+                row.wins,
+                row.attempts,
+                row.batches,
+                row.mean()
+            ));
+        }
+        text.push_str("\n**Recent experiments**\n");
+        for (n, trial) in history.iter().enumerate().rev().take(5) {
+            text.push_str(&format!("\n**{}** · {}\n", n + 1, trial.plan.brief()));
+            if trial.outcomes.is_empty() {
+                text.push_str("- No model proposal saved\n");
+                if let Some(probe) = &trial.probe {
+                    text.push_str(&format!(
+                        "- Fallback experiment · {}\n",
+                        outcome_line(probe)
+                    ));
+                }
+            }
+            for o in &trial.outcomes {
+                text.push_str(&format!("- {}\n", outcome_line(o)));
+            }
+        }
+    }
+    if let Ok(next) = plan(&load_scores(store, "search"), &history) {
+        text.push_str(&format!(
+            "\n**Next experiment** · {}\n{}",
+            next.brief(),
+            next.policy.tactic.instruction()
+        ));
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_core::improvement::{Policy, Tactic};
+
+    fn setup() -> (Scratch, CandidateInfo) {
+        let root = Scratch::new("optimizer-test").unwrap();
+        fs::create_dir_all(root.0.join("proposals")).unwrap();
+        add_candidate(&root.0, &HarnessConfig::flow(), None).unwrap();
+        let parent = candidates(&root.0).pop().unwrap();
+        (root, parent)
+    }
+
+    #[test]
+    fn text_only_edits_are_strict_and_inherit_the_actual_parent() {
+        let (root, parent) = setup();
+        let edit =
+            json!({"parent":"c000","name":"changed","notes":"test","changes":{"meter":false}});
+        let path = root.0.join("proposals/reply.json");
+        accept_json_reply(&root.0, &format!("Perhaps try {edit}")).unwrap();
+        assert!(!path.exists());
+        accept_json_reply(&root.0, &format!("```json\n{edit}\n```")).unwrap();
+        let (id, config, changes) = register(&root.0, &path, &parent, &Default::default()).unwrap();
+        assert_eq!(id, "c001");
+        assert_eq!(config.mode, parent.config.mode);
+        assert_eq!(config.max_turns, parent.config.max_turns);
+        assert_eq!(changes, ["meter"]);
+        assert!(
+            register(&root.0, &path, &parent, &Default::default())
+                .unwrap_err()
+                .contains("identical")
+        );
+        for bad in [
+            json!({"parent":"../elsewhere","name":"n","notes":"","changes":{"meter":false}}),
+            json!({"parent":"c000","name":"n","notes":"","changes":{"scores":{}}}),
+            json!({"parent":"c000","name":"n","notes":"","changes":{"base_dir":".."}}),
+        ] {
+            assert!(expand_edit(bad, &parent, &root.0).is_err());
+        }
+    }
+
+    #[test]
+    fn an_overridden_setting_cannot_win_or_be_installed_by_luck() {
+        let (root, parent) = setup();
+        let base = crate::agent_cli::AgentArgs {
+            max_turns: Some(8),
+            ..Default::default()
+        };
+        let path = root.0.join("proposals/ignored.json");
+        for changes in [
+            json!({"max_turns":50}),
+            json!({"memory":false}),
+            json!({"decomposition":false,"meter":false}),
+        ] {
+            let edit = json!({"parent":"c000","name":"masked","notes":"test","changes":changes});
+            fs::write(&path, edit.to_string()).unwrap();
+            assert!(
+                register(&root.0, &path, &parent, &base)
+                    .unwrap_err()
+                    .contains("fixed by this study")
+            );
+        }
+        assert_eq!(candidates(&root.0).len(), 1);
+    }
+
+    #[test]
+    fn recovery_is_one_distinct_setting_with_no_credit_for_an_empty_model_round() {
+        let (root, parent) = setup();
+        let signal = TraceSignal {
+            failed_tool: Some("edit_file".into()),
+            ..Default::default()
+        };
+        let plan = Plan {
+            policy: Policy {
+                tactic: Tactic::Repair,
+                field: None,
+            },
+            parent: parent.id.clone(),
+            donor: None,
+            learned_from: None,
+            task: "case".into(),
+            run: 0,
+            evidence: "failed edit".into(),
+        };
+        let edit = probe(&plan, &parent, &candidates(&root.0), &signal).unwrap();
+        let path = root.0.join("proposals/probe.json");
+        fs::write(&path, edit.to_string()).unwrap();
+        let (id, _, fields) = register(&root.0, &path, &parent, &Default::default()).unwrap();
+        assert_eq!(fields, ["prompt_appendix"]);
+        let win = Comparison {
+            attempts: 2,
+            before: 0,
+            after: 2,
+            improved: vec!["case".into()],
+            regressed: vec![],
+            savings: None,
+        };
+        let trial = Trial {
+            plan,
+            requested: 1,
+            outcomes: vec![],
+            probe: Some(Outcome {
+                candidate: Some(id),
+                fields,
+                comparison: Some(win),
+                rejection: None,
+            }),
+        };
+        save_history(&root.0, &[trial]).unwrap();
+        let loaded = read_history(&root.0).unwrap();
+        assert_eq!(loaded[0].reward(), 0.0);
+        assert_eq!(policy_stats(&loaded).values().next().unwrap().wins, 0);
+        let report = insights(&root.0).unwrap();
+        assert!(report.contains("Fallback experiment") && report.contains("0/1 wins"));
+    }
+
+    #[test]
+    fn only_evidence_after_the_last_successful_write_counts() {
+        let mut log = SessionLog::new();
+        let tool = |name: &str, ok| EventKind::ToolResult {
+            call_id: name.into(),
+            tool: name.into(),
+            ok,
+            output: String::new(),
+            truncated: false,
+        };
+        log.record(tool("shell", true));
+        log.record(tool("edit_file", true));
+        log.record(tool("shell", false));
+        log.record(tool("read_file", true));
+        assert!(activity(&log).contains("no shell command"));
+        log.record(tool("shell", true));
+        log.record(tool("write_file", false));
+        assert!(!activity(&log).contains("no shell command"));
+        log.record(tool("write_file", true));
+        log.record(EventKind::Verification {
+            passed: false,
+            output: "failed".into(),
+        });
+        assert!(!activity(&log).contains("no shell command"));
+    }
+
+    #[test]
+    fn diagnoses_failed_shell_exit_even_after_a_successful_tool_dispatch() {
+        let root = Scratch::new("trace").unwrap();
+        let trace = root.0.join("test.jsonl");
+        let mut log = SessionLog::new();
+        for (tool, output) in [
+            ("bash", "command\n[exit 1]"),
+            ("shell", "exit: 2\nstdout:\n"),
+            ("bash", "[exit 2]\n[exit 0]"),
+            ("read_file", "[exit 1]"),
+        ] {
+            log.record(EventKind::ToolResult {
+                call_id: tool.into(),
+                tool: tool.into(),
+                ok: true,
+                output: output.into(),
+                truncated: false,
+            });
+        }
+        log.save(&trace).unwrap();
+        let mut result = diagnosis(&trace);
+        assert_eq!(result.failed_tool.as_deref(), Some("bash"));
+        assert!(result.summary.contains("2 failed"));
+        let check = root.0.join("check.log");
+        fs::write(&check, "$ test -f output\nchanged files = []").unwrap();
+        result.inspect_check(&check);
+        assert!(!result.no_edit);
+        fs::write(&check, "changed files = []\n$ test -f output").unwrap();
+        result.inspect_check(&check);
+        assert!(result.no_edit && result.summary.contains("no editable file changed"));
+    }
+}

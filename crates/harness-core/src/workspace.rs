@@ -12,16 +12,18 @@
 //! - `todo_write`: an explicit plan the model maintains across turns.
 //!
 //! Every path is confined to the workspace root after resolving `..` and symlinks, and editing or
-//! overwriting an existing file requires reading it first in the same run, which prevents blind
-//! clobbering of content the model has not seen.
+//! overwriting an existing file requires a successful read in the same run. The tools
+//! check for intervening changes before applying an update.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::tools::{Permission, ToolCall, ToolExecutor, ToolSpec};
 
@@ -71,7 +73,7 @@ pub struct TodoItem {
 #[derive(Clone, Debug)]
 pub struct WorkspaceTools {
     root: PathBuf,
-    read: BTreeSet<PathBuf>,
+    revisions: BTreeMap<PathBuf, [u8; 32]>,
     todos: Vec<TodoItem>,
     read_lines: usize,
     /// Folders whose notes file was already shown.
@@ -87,7 +89,7 @@ impl WorkspaceTools {
             .map_err(|e| format!("workspace root {}: {e}", root.display()))?;
         Ok(Self {
             root,
-            read: BTreeSet::new(),
+            revisions: BTreeMap::new(),
             todos: Vec::new(),
             read_lines: DEFAULT_READ_LINES,
             notes_seen: BTreeSet::new(),
@@ -168,7 +170,6 @@ impl WorkspaceTools {
         if looks_binary(&bytes) {
             return Err(format!("`{raw}` looks binary ({} bytes)", bytes.len()));
         }
-        self.read.insert(path.clone());
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
@@ -177,6 +178,7 @@ impl WorkspaceTools {
             .unwrap_or(self.read_lines)
             .clamp(1, 5_000);
         if total == 0 {
+            self.remember(&path, &bytes);
             return Ok(format!("{} is empty", self.display(&path)));
         }
         if offset > total {
@@ -185,6 +187,7 @@ impl WorkspaceTools {
                 self.display(&path)
             ));
         }
+        self.remember(&path, &bytes);
         let end = (offset - 1 + limit).min(total);
         let mut out = String::new();
         for (index, line) in lines[offset - 1..end].iter().enumerate() {
@@ -240,6 +243,45 @@ impl WorkspaceTools {
         None
     }
 
+    fn remember(&mut self, path: &Path, data: &[u8]) {
+        self.revisions
+            .insert(path.to_owned(), Sha256::digest(data).into());
+    }
+
+    /// Use a single descriptor for verification and writing. Opening the path
+    /// again after verification could truncate a different file. This detects
+    /// intervening edits but does not lock out concurrent external writers.
+    fn open_current(&self, path: &Path, raw: &str) -> Result<(fs::File, Vec<u8>), String> {
+        let expected = self
+            .revisions
+            .get(path)
+            .ok_or_else(|| format!("read_file `{raw}` before editing it"))?;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("open {raw}: {e}"))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| format!("read {raw}: {e}"))?;
+        let current: [u8; 32] = Sha256::digest(&bytes).into();
+        if current != *expected {
+            return Err(format!(
+                "`{raw}` changed since your last read. Use read_file again and preserve the new changes."
+            ));
+        }
+        file.rewind().map_err(|e| format!("rewind {raw}: {e}"))?;
+        Ok((file, bytes))
+    }
+
+    fn save_file(&mut self, mut file: fs::File, path: &Path, content: &str) -> Result<(), String> {
+        file.write_all(content.as_bytes())
+            .and_then(|()| file.set_len(content.len() as u64))
+            .map_err(|e| format!("write {}: {e}", self.display(path)))?;
+        self.remember(path, content.as_bytes());
+        Ok(())
+    }
+
     fn write_file(&mut self, args: &Value) -> Result<String, String> {
         let raw = str_arg(args, "path")?;
         let content = args
@@ -251,7 +293,7 @@ impl WorkspaceTools {
             return Err(format!("`{raw}` is a directory"));
         }
         let existed = path.exists();
-        if existed && !self.read.contains(&path) {
+        if existed && !self.revisions.contains_key(&path) {
             return Err(format!(
                 "`{raw}` already exists; read_file it before overwriting, or use edit_file"
             ));
@@ -259,15 +301,113 @@ impl WorkspaceTools {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        fs::write(&path, content).map_err(|e| format!("write {raw}: {e}"))?;
-        self.read.insert(path.clone());
+        let (file, feedback) = if existed {
+            let (file, bytes) = self.open_current(&path, raw)?;
+            (file, Self::overwrite_feedback(&path, &bytes, content))
+        } else {
+            if self.revisions.remove(&path).is_some() {
+                return Err(format!(
+                    "`{raw}` was removed after your last read. Check whether it should be recreated."
+                ));
+            }
+            (
+                fs::File::create_new(&path).map_err(|e| format!("create {raw}: {e}"))?,
+                String::new(),
+            )
+        };
+        self.save_file(file, &path, content)?;
         Ok(format!(
-            "{} {} ({} bytes, {} lines)",
+            "{} {} ({} bytes, {} lines){feedback}",
             if existed { "overwrote" } else { "created" },
             self.display(&path),
             content.len(),
             content.lines().count()
         ))
+    }
+
+    /// A whole-file write can succeed while deleting unrelated settings.
+    /// Report the effect without echoing values or preventing intended deletions.
+    fn overwrite_feedback(path: &Path, before: &[u8], after: &str) -> String {
+        const LIMIT: usize = 256 * 1024;
+        if before == after.as_bytes() {
+            return "\nThe file was already identical. No contents changed.".into();
+        }
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            && before.len().max(after.len()) <= LIMIT
+            && let Ok(Value::Object(old)) = serde_json::from_slice(before)
+        {
+            let new = match serde_json::from_str::<Value>(after) {
+                Ok(Value::Object(map)) => map,
+                Ok(_) => {
+                    return "\nThe file no longer contains a JSON object. Verify the new format."
+                        .into();
+                }
+                Err(e) => {
+                    return format!(
+                        "\nThe saved file is invalid JSON at line {}, column {}. Check it before finishing.",
+                        e.line(),
+                        e.column()
+                    );
+                }
+            };
+            let removed = old.keys().filter(|key| !new.contains_key(*key)).count();
+            if removed > 0 {
+                return format!(
+                    "\nRemoved {removed} of {} top-level JSON keys. Check the original request and restore any unrelated settings.",
+                    old.len()
+                );
+            }
+        }
+        if before.len() > after.len().saturating_mul(2) {
+            return format!(
+                "\nThis replaced a {}-byte file. Verify that the shorter file is complete.",
+                before.len()
+            );
+        }
+        String::new()
+    }
+
+    /// Suggest copyable, exact lines from the file the model has already read.
+    /// Never widen an edit to a fuzzy match. Bound both the scan and the feedback.
+    fn edit_hint(text: &str, old: &str) -> String {
+        let separator = |c: char| !c.is_alphanumeric() && c != '_';
+        let words: std::collections::BTreeSet<_> = old
+            .split(separator)
+            .filter(|w| w.len() > 1)
+            .take(16)
+            .collect();
+        if words.is_empty() {
+            return String::new();
+        }
+        let mut matches = Vec::new();
+        for (n, line) in text.lines().take(20_000).enumerate() {
+            if line.len() > 200 {
+                continue;
+            }
+            let score = line.split(separator).filter(|t| words.contains(t)).count();
+            if score > 0 {
+                matches.push((std::cmp::Reverse(score), n, line));
+                matches.sort_unstable();
+                matches.truncate(3);
+            }
+        }
+        if matches.is_empty() {
+            return String::new();
+        }
+        matches.sort_by_key(|&(_, n, _)| n);
+        let mut hint = String::from(
+            "\nTry a shorter unique match, one change at a time. Related lines as JSON strings",
+        );
+        for (_, n, line) in matches {
+            hint.push_str(&format!(
+                "\nline {}  {}",
+                n + 1,
+                Value::String(line.to_owned())
+            ));
+        }
+        hint
     }
 
     fn edit_file(&mut self, args: &Value) -> Result<String, String> {
@@ -287,31 +427,36 @@ impl WorkspaceTools {
         if old.is_empty() {
             return Err("old_string is empty; use write_file to create a file".into());
         }
-        if old == new {
-            return Err("old_string and new_string are identical; nothing to do".into());
-        }
         let path = self.resolve(raw)?;
         if !path.is_file() {
             return Err(format!(
                 "`{raw}` does not exist; use write_file to create it"
             ));
         }
-        if !self.read.contains(&path) {
-            return Err(format!("read_file `{raw}` before editing it"));
-        }
-        let text = fs::read_to_string(&path).map_err(|e| format!("read {raw}: {e}"))?;
+        let (file, bytes) = self.open_current(&path, raw)?;
+        let text = String::from_utf8(bytes).map_err(|e| format!("read {raw}: {e}"))?;
         let count = text.matches(old).count();
         if count == 0 {
             return Err(format!(
-                "old_string not found in {}; re-read the file and copy the text exactly, \
-                 including whitespace",
-                self.display(&path)
+                "old_string not found in {}. Copy the exact text, including whitespace.{}",
+                self.display(&path),
+                Self::edit_hint(&text, old)
+            ));
+        }
+        if old == new {
+            return Err(format!(
+                "No edit applied to {raw}. The two arguments are identical. Supply the desired replacement as new_string and check the saved file."
             ));
         }
         if count > 1 && !replace_all {
+            let lines = text
+                .match_indices(old)
+                .take(6)
+                .map(|(offset, _)| (text[..offset].matches('\n').count() + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(format!(
-                "old_string matches {count} times in {}; include more surrounding context to \
-                 make it unique, or set replace_all",
+                "old_string matches {count} times in {} (lines {lines}). Include more surrounding context or use replace_all.",
                 self.display(&path)
             ));
         }
@@ -321,7 +466,7 @@ impl WorkspaceTools {
         } else {
             text.replacen(old, new, 1)
         };
-        fs::write(&path, &updated).map_err(|e| format!("write {raw}: {e}"))?;
+        self.save_file(file, &path, &updated)?;
         let line = text[..first].matches('\n').count() + 1;
         let snippet = context_snippet(&updated, line, new.lines().count().max(1), 2);
         Ok(format!(
@@ -643,8 +788,8 @@ pub fn workspace_tool_specs_with(read_lines: usize) -> Vec<ToolSpec> {
         .with_max_result_tokens(4_000),
         ToolSpec::new(
             "edit_file",
-            "Replace an exact, unique string in a file you have read. Fails if old_string is \
-             missing or ambiguous; add surrounding context or set replace_all.",
+            "Use read_file first. Copy a short, exact, unique old_string from the file without \
+             line numbers. Supply different text as new_string. Use replace_all for all matches.",
             json!({
                 "type": "object",
                 "properties": {
@@ -660,7 +805,8 @@ pub fn workspace_tool_specs_with(read_lines: usize) -> Vec<ToolSpec> {
         .with_read_only(false),
         ToolSpec::new(
             "write_file",
-            "Create a file, or overwrite one you have read. Creates parent directories.",
+            "Create a file or replace the ENTIRE contents of one you have read. Include all \
+             unchanged code and settings. Creates parent directories.",
             json!({
                 "type": "object",
                 "properties": {
@@ -969,6 +1115,29 @@ mod tests {
     }
 
     #[test]
+    fn missed_edit_returns_literal_lines_without_changing_the_file() {
+        let root = temp_root("edit-hint");
+        let original = "{\n  \"debug\": false,\n  \"port\": 3000\n}\n";
+        fs::write(root.join("config.json"), original).unwrap();
+        let mut ws = tools(&root);
+        ws.execute(&call("read_file", json!({"path":"config.json"})))
+            .unwrap();
+        let miss = ws.execute(&call("edit_file", json!({
+            "path":"config.json", "old_string":"{\"debug\":false,\"port\":3000}", "new_string":"bad"
+        }))).unwrap_err();
+        assert!(
+            miss.contains("line 2  \"  \\\"debug\\\": false,\""),
+            "{miss}"
+        );
+        assert!(miss.contains("line 3  \"  \\\"port\\\": 3000\""), "{miss}");
+        assert_eq!(
+            fs::read_to_string(root.join("config.json")).unwrap(),
+            original
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn edit_requires_read_and_unique_match() {
         let root = temp_root("edit");
         fs::write(root.join("m.rs"), "fn a() {}\nfn b() {}\nfn a() {}\n").unwrap();
@@ -1003,6 +1172,104 @@ mod tests {
             fs::read_to_string(root.join("m.rs")).unwrap(),
             "fn z() {}\nfn c() {}\nfn z() {}\n"
         );
+    }
+
+    #[test]
+    fn an_identical_edit_is_never_evidence_that_unread_work_was_done() {
+        let root = temp_root("same-edit");
+        fs::write(root.join("task.py"), "raise NotImplementedError\n").unwrap();
+        let mut ws = tools(&root);
+        let same = |value: &str| {
+            call(
+                "edit_file",
+                json!({"path":"task.py","old_string":value,"new_string":value}),
+            )
+        };
+        assert!(ws.execute(&same("pass")).unwrap_err().contains("read_file"));
+        ws.execute(&call("read_file", json!({"path":"task.py"})))
+            .unwrap();
+        assert!(ws.execute(&same("pass")).unwrap_err().contains("not found"));
+        assert!(
+            ws.execute(&same("raise"))
+                .unwrap_err()
+                .contains("No edit applied")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("task.py")).unwrap(),
+            "raise NotImplementedError\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn whole_file_writes_report_dropped_settings_without_disclosing_values() {
+        let root = temp_root("overwrite");
+        let before = r#"{"service":"private","mode":true,"port":3000}"#;
+        fs::write(root.join("service.json"), before).unwrap();
+        let mut ws = tools(&root);
+        ws.execute(&call("read_file", json!({"path":"service.json"})))
+            .unwrap();
+        let write = |content: &str| {
+            call(
+                "write_file",
+                json!({"path":"service.json","content":content}),
+            )
+        };
+        assert!(
+            ws.execute(&write(before))
+                .unwrap()
+                .contains("already identical")
+        );
+        let after = r#"{"port":8000}"#;
+        let result = ws.execute(&write(after)).unwrap();
+        assert!(result.contains("Removed 2 of 3") && !result.contains("private"));
+        assert_eq!(
+            fs::read_to_string(root.join("service.json")).unwrap(),
+            after
+        );
+        assert!(ws.execute(&write("{")).unwrap().contains("invalid JSON"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn intervening_edits_survive_until_the_agent_rereads_the_file() {
+        let root = temp_root("revision");
+        let path = root.join("example.txt");
+        fs::write(&path, "left\noriginal\n").unwrap();
+        let mut ws = tools(&root);
+        let read = call("read_file", json!({"path":"example.txt"}));
+        let write = call(
+            "write_file",
+            json!({"path":"example.txt","content":"short"}),
+        );
+        let edit = call(
+            "edit_file",
+            json!({"path":"example.txt","old_string":"left","new_string":"right"}),
+        );
+        assert!(
+            ws.execute(&call(
+                "read_file",
+                json!({"path":"example.txt","offset":50})
+            ))
+            .is_err()
+        );
+        assert!(ws.execute(&write).is_err());
+        ws.execute(&read).unwrap();
+        // Same size and the exact edit anchor is still present.
+        fs::write(&path, "left\nexternal\n").unwrap();
+        for change in [&edit, &write] {
+            assert!(ws.execute(change).unwrap_err().contains("changed since"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "left\nexternal\n");
+        }
+        ws.execute(&read).unwrap();
+        ws.execute(&edit).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "right\nexternal\n");
+        ws.execute(&write).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "short");
+        fs::remove_file(&path).unwrap();
+        assert!(ws.execute(&write).unwrap_err().contains("removed"));
+        assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

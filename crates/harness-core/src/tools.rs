@@ -248,6 +248,16 @@ pub struct ToolCall {
 }
 
 impl ToolCall {
+    /// Preserve the id and usage of a malformed provider call. The agent rejects
+    /// non-object inputs before hooks and dispatch and sends the provider a paired
+    /// error. Retrying an identical generation as a transport failure loses both.
+    pub(crate) fn model_input(input: serde_json::Value) -> serde_json::Value {
+        match input {
+            serde_json::Value::String(raw) => parse_tool_arguments(&raw).unwrap_or_default(),
+            value => value,
+        }
+    }
+
     /// Build a call from raw argument text, repairing common model formatting mistakes.
     pub fn parse(
         id: impl Into<String>,

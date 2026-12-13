@@ -13,7 +13,7 @@ use crate::agent_loop::{ModelClient, ModelReply, ModelRequest, StreamEvent};
 use crate::cost::Usage;
 use crate::provider::{HttpTransport, StreamAccumulator, sse_data};
 use crate::tokenizer::TokenCounter;
-use crate::tools::{ToolCall, ToolSpec, parse_tool_arguments};
+use crate::tools::{ToolCall, ToolSpec};
 use crate::transcript::TranscriptItem;
 
 /// Endpoint configuration for the Anthropic Messages API.
@@ -147,11 +147,8 @@ impl<T: HttpTransport> AnthropicClient<T> {
                             .get("name")
                             .and_then(Value::as_str)
                             .ok_or_else(|| "tool_use block missing name".to_string())?;
-                        let input = block.get("input").cloned().unwrap_or(Value::Null);
-                        let arguments = match input {
-                            Value::String(raw) => parse_tool_arguments(&raw)?,
-                            other => other,
-                        };
+                        let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                        let arguments = ToolCall::model_input(input);
                         tool_calls.push(ToolCall {
                             id: id.to_string(),
                             name: name.to_string(),

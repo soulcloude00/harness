@@ -86,6 +86,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, now_ms: u128) {
     app.home_rows.clear();
     app.view_rect = Rect::default();
     app.side_rows.clear();
+    app.latest_rect = Rect::default();
     app.shown_approval = None;
     frame
         .buffer_mut()
@@ -387,18 +388,26 @@ fn draw_activity(frame: &mut Frame, app: &App, area: Rect, spinner: &str, now_ms
     }
     if let Some(job) = &app.improve {
         let elapsed = job.started.elapsed().as_secs();
-        let status = clip_width(&job.status, (area.width as usize).saturating_sub(40));
+        let width = area.width as usize;
+        let label = if job.compare { "Compare" } else { "Search" };
+        let clock = format!("{}m{:02}s", elapsed / 60, elapsed % 60);
+        let time = if width >= 42 {
+            format!(" · {clock}")
+        } else {
+            String::new()
+        };
+        let status = clip_width(
+            &job.status,
+            width.saturating_sub(6 + label.len() + time.chars().count()),
+        );
         lines.push(Line::from(vec![
             Span::raw(" "),
             Span::styled(format!("{spinner} "), Style::default().fg(t.accent)),
             Span::styled(
-                "Improving harness…",
+                label,
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!(" ({}m{:02}s · {status})", elapsed / 60, elapsed % 60),
-                Style::default().fg(t.dim),
-            ),
+            Span::styled(format!("{time} · {status}"), Style::default().fg(t.dim)),
         ]));
     }
     if app.running {
@@ -570,7 +579,7 @@ pub fn draw_input(
     ));
 }
 
-pub fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+pub fn draw_status(frame: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
     let dim = Style::default().fg(t.dim);
     let area = Rect::new(area.x + 1, area.y, area.width - 2, 1);
@@ -590,16 +599,26 @@ pub fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             clip_width(hint, available),
             Style::default().fg(t.warn),
         )]
-    } else if app.scroll > 0 && !app.home() && app.find.is_none() {
-        let note = if app.running {
-            "pgdn to follow"
-        } else {
-            "esc to follow"
-        };
-        vec![Span::styled(
-            clip_width(&format!("↓ {} lines · {note}", app.scroll), available),
-            Style::default().fg(t.accent),
-        )]
+    } else if app.scroll > 0 && !app.home() && app.find.is_none() && app.approvals.is_empty() {
+        let button = clip_width(" ↓ Latest ", available);
+        let mut used = button.width();
+        app.latest_rect = Rect::new(area.x, area.y, used as u16, 1);
+        let mut spans = vec![Span::styled(
+            button,
+            Style::default()
+                .bg(t.selected)
+                .fg(t.accent)
+                .add_modifier(Modifier::BOLD),
+        )];
+        let key = if app.running { "ctrl+end" } else { "esc" };
+        for text in [format!("  {} below", app.scroll), format!(" · {key}")] {
+            used += text.width();
+            if used > available {
+                break;
+            }
+            spans.push(Span::styled(text, dim));
+        }
+        spans
     } else {
         let mut spans = vec![Span::styled(
             clip_width(&app.spec.model, available.min(width / 2)),

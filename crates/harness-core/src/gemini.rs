@@ -15,7 +15,7 @@ use crate::generation::ToolProtocol;
 use crate::model_profile::ModelFeature;
 use crate::provider::{HttpTransport, StreamAccumulator, sse_data};
 use crate::tokenizer::TokenCounter;
-use crate::tools::{ToolCall, ToolSpec, parse_tool_arguments};
+use crate::tools::{ToolCall, ToolSpec};
 use crate::transcript::TranscriptItem;
 
 /// Endpoint configuration for the Gemini API.
@@ -155,10 +155,7 @@ impl<T: HttpTransport> GeminiClient<T> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "functionCall missing name".to_string())?;
                 let raw = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                let arguments = match raw {
-                    Value::String(raw) => parse_tool_arguments(&raw)?,
-                    other => other,
-                };
+                let arguments = ToolCall::model_input(raw);
                 tool_calls.push(ToolCall {
                     // Gemini returns no call ids; the index is stable within a response.
                     id: format!("gemini-call-{index}"),

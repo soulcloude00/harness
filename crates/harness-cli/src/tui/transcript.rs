@@ -144,6 +144,8 @@ pub enum Block {
     Notice(Notice, String),
     /// Harness output (command results, help), rendered as indented markdown.
     Output(String),
+    /// Phase scores realign when a sidebar opens or the terminal changes size.
+    SearchBoard(super::improve::Board),
 }
 
 /// Render context shared by every block.
@@ -203,6 +205,7 @@ impl Block {
             }
             Block::Assistant(text) => assistant(text, ctx),
             Block::Tool(tool) => tool_card(tool, ctx),
+            Block::SearchBoard(board) => board.render(ctx.width, t),
             Block::Output(text) => markdown::render(text, ctx.width.saturating_sub(2), t)
                 .into_iter()
                 .map(|mut line| {

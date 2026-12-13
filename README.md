@@ -67,7 +67,8 @@ session. Change **Side panels** in `/settings` to remember your preference.
 | Smaller panes | One column with the same commands and shortcuts |
 
 Jump between prompts with **Alt+↑** and **Alt+↓**, or click a prompt in the left panel.
-Use **Ctrl+F** to find a line. Clicking a project file adds an `@path` to your draft.
+Use **Ctrl+F** to find a line. When scrolled up, click **↓ Latest** or press **Ctrl+End** to
+return to live output without stopping a reply. Clicking a project file adds an `@path` to your draft.
 The right panel shows context usage, the current plan when available, recent commands
 and a file summary when a checkpointed turn finishes.
 
@@ -107,7 +108,11 @@ The offline demo runs a scripted survey.
 | `/key KEY` | store an API key for the current endpoint (per endpoint, file mode 0600, never shown) |
 | `/login`, `/logout` | Sign in with ChatGPT and run on your Plus/Pro plan (endpoint `chatgpt`), or sign out |
 | `/harness` | show or switch the harness: `flow` (default), `guided`, or an evolved one |
-| `/improve [N]` | let the harness improve itself (below); `status` · `show ID` · `history` · `stop` |
+| `/improve plan [challenge] [N]` | Preview the workload without starting any model calls |
+| `/improve [N]` · `/improve challenge [N]` | Search in the background on a project, coding or transfer suite |
+| `/improve compare [challenge]` | Run every harness on both splits without proposals or an automatic switch |
+| `/improve status` · `insights` · `show ID` | Inspect results, search strategies and failed checks |
+| `/improve rollback` · `history` · `init` · `stop` | Restore the previous harness, see decisions, start a suite or cancel |
 | `/memory` | what this project remembers; `search QUERY` · `forget SESSION` · `clear` |
 | `/swarm GOAL` | hand a multi-file build to a background team (below); `/swarm` status · `stop` · `report` · `demo` |
 | `/settings` | Theme, side panels, tool display, animations, smooth streaming, mouse and approvals |
@@ -128,7 +133,8 @@ The offline demo runs a scripted survey.
 
 - `esc` interrupts the agent mid-stream. Send a message while it works to steer the next step.
 - `@` attaches a file (fuzzy completion).
-- `ctrl+t` cycles tool display: full / compact / hidden. `ctrl+o` expands tool output.
+- `ctrl+t` cycles compact, hidden and full tool views. Compact is the initial view.
+  `ctrl+o` expands tool output. Full view also prints search milestones when chat is idle.
 - `shift+enter` adds a new line.
 - In an approval prompt, scroll through the request with **↑** and **↓**. Press `y` once,
   `n` to deny, or `a` to remember the displayed scope for this session.
@@ -155,8 +161,9 @@ The offline demo runs a scripted survey.
 Settings and the active harness per model live in `~/.config/arh/config.json`. API keys live separately in `keys.json` (mode 0600). Sessions live in `~/.local/share/arh/`.
 
 **Security model**
-- The agent's shell, flow's `bash`, every plugin script, and the `/improve` proposer run in a sandbox. On macOS that's Seatbelt, which confines writes to the workspace and **denies reading `keys.json`**, so neither a model nor a prompt injection can read your stored keys.
-- The shell environment never carries credentials.
+- The `/improve` proposer sees a temporary copy of search data through workspace file tools. It can submit changes only under `proposals/`. The evaluator runs task commands and plugin checks separately.
+- On macOS, Seatbelt confines shell and plugin writes and denies reads of the configured credential files. Isolation depends on the selected backend. Review a project's suite and scripts before running them.
+- Shell commands start with a filtered environment. Search evaluations disable credential sharing, cross-session memory and sub-agent delegation.
 - Destructive commands are always denied.
 - `arh -p` sub-calls made from inside the sandbox get a key only if you turn on `/settings` → *Share key with sub-calls*. Otherwise sub-calls are simply not offered for endpoints that need a key.
 - On Linux, arh uses bubblewrap (`bwrap`) when it is installed and allowed to create namespaces: writes are confined to the workspace (plus a private `/tmp`), `keys.json` and `chatgpt.json` are hidden, and networking is cut unless allowed. Otherwise (for example inside Docker's default seccomp profile) it falls back to the process backend, which provides timeouts, a clean environment, and cwd containment but no OS-level confinement, so run agents in a container there. `--sandbox bwrap|process|seatbelt|off` picks a backend explicitly.
@@ -226,38 +233,36 @@ There are two ways in, over the same files:
 Swarm builders and sub-agents share the project's memory. The system prompt also includes the
 workspace's `AGENTS.md` / `CLAUDE.md`.
 
-## The harness improves itself
+## Improve a harness with evidence
 
-`/improve` runs a Meta-Harness search (arXiv 2603.28052) for the model you are using. It can change **anything about the harness that doesn't need recompiling**: prompts and settings, and also **new code**, meaning new tools and loop hooks written as scripts. That's what makes it work the same on any machine where `arh` is installed, with no Rust toolchain.
+Use `/impr` then Tab to browse the options. Start with `/improve plan` to preview the suite,
+the maximum workload for a fresh study and the conditions for changing your harness.
+`/improve 1` runs one proposal round with your current model in the background. You can
+keep chatting. `/improve stop` cancels the search. For an offline walkthrough with Python 3,
+[try the comparison in demo mode](docs/IMPROVEMENT.md#compare-without-switching).
 
-1. **Seeds.** The `flow` and `guided` presets, plus your current harness, run against a task suite with executable checks. The suite is your project's `.arh/suite.jsonl` (`/improve init` writes a starter one), or a bundled coding suite.
-2. **Proposals.** A proposer agent reads every candidate's config, scripts, scores, and raw traces, then writes new harness folders. On macOS it also gets a sandboxed shell, confined to its proposals folder, so it can test its scripts. It can write nothing else.
-3. **Validation gate.** Each proposal must pass before it costs any evaluation:
-   - the config validates;
-   - referenced scripts exist inside the folder;
-   - scripts parse;
-   - every new tool runs its example successfully.
-4. **Scoring.** Survivors run in a sandbox, and the evaluator (which the search cannot change) scores them on a Pareto frontier of pass rate against tokens.
-5. **Confirmation.** If a challenger beats the current harness, both re-run on fresh attempts before anything changes. In testing, two *identical* configs differed by about 30% in tokens between draws, so a single lucky run must not count. Identical proposals are rejected before evaluation.
-6. **Guarded adoption.** The winner is adopted only if, on the combined runs:
-   - its pass rate is at least the current harness's;
-   - it is clearly better (a higher pass rate, or at least 20% fewer tokens per solved task);
-   - it holds up on held-out tasks.
+- **Choose tasks.** `/improve` uses `.arh/suite.jsonl` if present, otherwise six bundled coding tasks.
+  `/improve init` writes a starter suite. `/improve challenge` runs eight transfer tasks with edge cases
+  beyond their visible examples.
+- **Compare without switching.** Use `/improve plan compare` to preview the run, then
+  `/improve compare` to test the available presets and your current harness. Every harness
+  gets fresh attempts on all tasks. `/improve insights` shows where their results differ.
+- **Learn from failures.** The search compares `flow`, `guided` and your current harness. A proposer
+  can inspect search traces, suggest a setting, or submit tools and hooks as scripts. Each round
+  updates which strategies to try next. The model weights stay fixed.
+- **Verify the result.** One challenger must beat your current harness on both search and a fresh
+  repeat. It must solve more attempts or use at least 20% fewer measured tokens at equal solves.
+  Losing solves on any task disqualifies it. Both harnesses also run against held-out tasks.
+  A suite with no held-out tasks can report scores only.
+- **Inspect and undo.** `/improve status` shows search, confirmation and held-out scores.
+  `/improve show c002` opens a candidate's changes and check output. `/improve insights` shows
+  strategy results and the next experiment. `/improve history` lists decisions.
+  `/improve rollback` restores the previous harness for this model after an automatic adoption.
 
-   Adoption copies the whole folder (config and scripts) and swaps it in atomically.
-
-**You can watch it.** While a search runs, the chat shows:
-- what it is doing now (for example "round 1/2 · scoring c4 flow-brief 5/12 · 4✓ 1✗");
-- the proposer's reading of the traces: which tasks fail or waste tokens, and why;
-- each proposal's hypothesis and exactly what it changes compared with your harness;
-- every score next to yours ("+17 pts, 61% fewer tokens"), and every rejection with its reason;
-- the final decision, with the list of changes if a harness is adopted.
-
-`/improve status` shows the leaderboard. `/improve show c4` shows one candidate's changes, its
-per-task runs, and the check output that explains each failure. `/improve history` lists past
-searches and what each decided. The full event log is `events.jsonl` in the search's store.
-
-Adopted harnesses are kept **per model**, and each `/improve` builds on the previous search. One search runs per model at a time (it's locked), and scratch workspaces are cleaned up.
+The search can make many paid calls. A fresh two-round run on the bundled coding suite with a
+preset incumbent can use up to 72 task runs and two proposer runs. `--max-cost` applies per
+priced run. See [the evaluation guide](docs/IMPROVEMENT.md) for the scoring rules, suite
+format, isolation limits, files on disk and a reproducible local example.
 
 ## Write your own harness
 
@@ -290,7 +295,7 @@ Every plugin runs inside the same sandbox as the agent, with a timeout. Scripts 
 
 ## Harness design: three papers
 
-The harness is one declarative `HarnessConfig` (prompt, tools, compaction, meter, context policy), selected with `/harness`, `--harness flow|guided|file.json`, or adopted by `/improve`.
+The harness is a declarative `HarnessConfig` selected with `/harness`, `--harness flow|guided|file.json`, or adopted by `/improve`. The optional `finish_check` setting asks for a verification pass once per tool-using task. Headless `arh -p` already enables this check when tools are available.
 
 - **Freehand** (Microsoft, arXiv 2612.02442). The default harness, `flow` (it was called `freehand`; the old name still works), lets the model decide how to work. It gives the model:
   - one `bash` tool, with a timeout the model chooses for each call;
@@ -298,8 +303,8 @@ The harness is one declarative `HarnessConfig` (prompt, tools, compaction, meter
   - a facts-only meter line after each turn;
   - a self-managed context: the model may edit its history at `$ARH_CONTEXT`, and every edit is validated, logged, and replayable.
 
-  Compaction is last-resort only. The paper reports frontier models doing better with less scaffolding and weaker ones doing worse. In our runs flow matched guided's pass rate at half the tokens or less on both models tested, so it is the default; `guided` (typed tools, prescriptive prompt) remains for weaker models, for `--read-only`, and as an `/improve` seed. On SubQ even flow's short prompt is optional: a no-instructions variant tied it (6.9K vs 7.1K tokens per solve, both 100%).
-- **Meta-Harness** (Stanford/MIT, arXiv 2603.28052): `/improve`, above. The proposer sees raw traces, not summaries, and the evaluator is immutable.
+  `flow` compacts context as a last resort. `guided` offers typed tools, a more prescriptive prompt and earlier compaction. Use [the benchmarks](docs/BENCHMARKS.md) to compare the trade-offs for specific models and tasks.
+- [Meta-Harness](https://arxiv.org/abs/2603.28052) inspired the search over configurations and raw traces. The evaluator owns the checks and scores.
 - **The Mismanaged Geniuses Hypothesis** (Zhang, Li, Khattab, 2026). Decomposition through code:
   - agents can call `arh -p --no-tools "q" < file` (one bounded model call) or `arh -p "subtask"` (a sub-agent) from the shell, and fan them out with `--map` or loops;
   - nesting is capped at depth 3, and sub-call cost rolls into the parent's meter.
